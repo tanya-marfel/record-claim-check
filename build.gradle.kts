@@ -21,7 +21,7 @@ dependencies {
 
     testImplementation(libs.kroxylicious.filter.test.support)
     testImplementation(libs.kroxylicious.integration.test.support)
-    testRuntimeOnly(libs.kroxylicious.runtime)
+    testImplementation(libs.kroxylicious.runtime)
     testImplementation(libs.junit.jupiter)
     testRuntimeOnly(libs.junit.platform.launcher)
 }
