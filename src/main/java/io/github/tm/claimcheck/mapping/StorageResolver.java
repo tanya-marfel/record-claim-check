@@ -40,12 +40,10 @@ public final class StorageResolver implements AutoCloseable {
      */
     public StorageResolver(MappingSource source, List<TopicOwnership> ownershipRules) {
         this.source = Objects.requireNonNull(source, "source");
-        this.ownershipRules = List.copyOf(Objects.requireNonNull(ownershipRules, "ownershipRules"));
-
-        List<RawStorageMapping> initial = Objects.requireNonNull(source.load(), "initial mappings");
-        this.snapshot = new AtomicReference<>(buildAndReport(initial));
-
         try {
+            this.ownershipRules = List.copyOf(Objects.requireNonNull(ownershipRules, "ownershipRules"));
+            List<RawStorageMapping> initial = Objects.requireNonNull(source.load(), "initial mappings");
+            this.snapshot = new AtomicReference<>(buildAndReport(initial));
             source.watch(new SnapshotUpdater());
         } catch (RuntimeException e) {
             try {

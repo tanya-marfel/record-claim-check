@@ -182,7 +182,7 @@ public final class FileMappingSource implements MappingSourceFactory<FileMapping
         }
 
         private static byte[] readBoundedBytes(Path path) {
-            if (!Files.exists(path) || Files.isDirectory(path)) {
+            if (!Files.isRegularFile(path)) {
                 throw new MappingSourceException("mapping file does not exist or is not a regular file");
             }
             try (InputStream in = Files.newInputStream(path);
@@ -201,7 +201,9 @@ public final class FileMappingSource implements MappingSourceFactory<FileMapping
             } catch (MappingSourceException e) {
                 throw e;
             } catch (IOException e) {
-                throw new MappingSourceException("failed to read mapping file", e);
+                // Omit the raw IOException cause so filesystem exceptions cannot expose
+                // the configured file path in stack traces or debug logs (ADR 0010).
+                throw new MappingSourceException("failed to read mapping file (" + e.getClass().getSimpleName() + ")");
             }
         }
 
@@ -236,7 +238,9 @@ public final class FileMappingSource implements MappingSourceFactory<FileMapping
             } catch (MappingSourceException e) {
                 throw e;
             } catch (IOException | RuntimeException e) {
-                throw new MappingSourceException("failed to parse mapping YAML", e);
+                // Omit the raw parser cause so YAML diagnostics cannot expose file contents
+                // (such as externalId) in stack traces or debug logs (ADR 0010).
+                throw new MappingSourceException("failed to parse mapping YAML (" + e.getClass().getSimpleName() + ")");
             }
 
             return List.copyOf(result);

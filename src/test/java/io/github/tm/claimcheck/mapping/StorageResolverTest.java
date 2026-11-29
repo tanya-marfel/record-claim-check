@@ -53,7 +53,7 @@ class StorageResolverTest {
     }
 
     @Test
-    void failsFastWhenInitialLoadThrows() {
+    void failsFastAndClosesSourceWhenInitialLoadThrows() {
         var failingSource = new FakeMappingSource(List.of()) {
             @Override
             public List<RawStorageMapping> load() {
@@ -65,6 +65,21 @@ class StorageResolverTest {
         assertThrows(MappingSourceException.class,
                 () -> new StorageResolver(failingSource, List.of(ordersOwnership())));
         assertEquals(0, failingSource.watchCalls.get());
+        assertTrue(failingSource.closed.get());
+    }
+
+    @Test
+    void closesSourceWhenInitialLoadReturnsNullOrOwnershipRulesAreInvalid() {
+        var nullLoadSource = new FakeMappingSource(null);
+        assertThrows(NullPointerException.class,
+                () -> new StorageResolver(nullLoadSource, List.of(ordersOwnership())));
+        assertEquals(0, nullLoadSource.watchCalls.get());
+        assertTrue(nullLoadSource.closed.get());
+
+        var validSource = new FakeMappingSource(List.of(rawOrdersMapping()));
+        assertThrows(NullPointerException.class,
+                () -> new StorageResolver(validSource, null));
+        assertTrue(validSource.closed.get());
     }
 
     @Test

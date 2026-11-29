@@ -8,16 +8,21 @@
 package io.github.tm.claimcheck.mapping;
 
 import java.io.IOException;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -263,7 +268,10 @@ class FileMappingSourceTest {
                 source.load();
             }
         });
-        assertFalse(brokenEx.getMessage().contains("super-secret-external-id"));
+        assertNull(brokenEx.getCause());
+        String brokenTrace = stackTraceOf(brokenEx);
+        assertFalse(brokenTrace.contains("super-secret-external-id"));
+        assertFalse(brokenTrace.contains(brokenYaml.toString()));
 
         Path scalarRoot = writeYaml("scalar.yaml", "just-a-string\n");
 
@@ -274,6 +282,53 @@ class FileMappingSourceTest {
                 }
             });
         }
+    }
+
+    @Test
+    void omitsFilesystemCauseWhenRegularFileCannotBeRead() throws IOException {
+        Path unreadable = writeYaml("secret-mappings-path.yaml", DOCUMENTED_YAML_LIST);
+        try {
+            Files.setPosixFilePermissions(unreadable, Set.of());
+        } catch (UnsupportedOperationException e) {
+            Assumptions.abort("POSIX file permissions not supported on this filesystem");
+        }
+        try {
+            Assumptions.assumeFalse(Files.isReadable(unreadable), "file remains readable (e.g. running as root)");
+            var factory = new FileMappingSource();
+            MappingSourceException ex = assertThrows(MappingSourceException.class, () -> {
+                try (var source = factory.create(new FileMappingSourceConfig(unreadable.toString()))) {
+                    source.load();
+                }
+            });
+            assertNull(ex.getCause());
+            String trace = stackTraceOf(ex);
+            assertFalse(trace.contains("secret-mappings-path.yaml"));
+            assertFalse(trace.contains(tempDir.toString()));
+        } finally {
+            Files.setPosixFilePermissions(unreadable, PosixFilePermissions.fromString("rw-------"));
+        }
+    }
+
+    @Test
+    void rejectsNonRegularFileWithoutBlocking() throws Exception {
+        Path fifo = tempDir.resolve("mappings.fifo");
+        Process process;
+        try {
+            process = new ProcessBuilder("mkfifo", fifo.toString()).start();
+        } catch (IOException e) {
+            Assumptions.abort("mkfifo is not available on this platform");
+            return;
+        }
+        Assumptions.assumeTrue(process.waitFor(5, TimeUnit.SECONDS) && process.exitValue() == 0,
+                "mkfifo failed to create FIFO");
+
+        var factory = new FileMappingSource();
+        MappingSourceException ex = assertThrows(MappingSourceException.class, () -> {
+            try (var source = factory.create(new FileMappingSourceConfig(fifo.toString()))) {
+                source.load();
+            }
+        });
+        assertFalse(stackTraceOf(ex).contains(fifo.toString()));
     }
 
     @Test
@@ -497,5 +552,11 @@ class FileMappingSourceTest {
         Path file = tempDir.resolve(name);
         Files.writeString(file, content, StandardCharsets.UTF_8);
         return file;
+    }
+
+    private static String stackTraceOf(Throwable throwable) {
+        var sw = new StringWriter();
+        throwable.printStackTrace(new PrintWriter(sw));
+        return sw.toString();
     }
 }

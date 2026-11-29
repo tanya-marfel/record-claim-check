@@ -7,6 +7,7 @@
 
 package io.github.tm.claimcheck.mapping;
 
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -47,7 +48,7 @@ public record StorageMapping(
 ) {
 
     private static final int MAX_STORAGE_ID_LENGTH = 253;
-    private static final int MAX_KEY_PREFIX_LENGTH = 512;
+    private static final int MAX_KEY_PREFIX_BYTES = 512;
     private static final int MIN_EXTERNAL_ID_LENGTH = 2;
     private static final int MAX_EXTERNAL_ID_LENGTH = 1224;
 
@@ -215,7 +216,7 @@ public record StorageMapping(
         if (keyPrefix == null || keyPrefix.isEmpty()) {
             return "";
         }
-        if (keyPrefix.length() > MAX_KEY_PREFIX_LENGTH
+        if (keyPrefix.getBytes(StandardCharsets.UTF_8).length > MAX_KEY_PREFIX_BYTES
                 || keyPrefix.startsWith("/")
                 || keyPrefix.contains("..")
                 || keyPrefix.contains("\\")

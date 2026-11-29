@@ -339,6 +339,38 @@ class StorageMappingTest {
         ));
     }
 
+    @Test
+    void validatesKeyPrefixByUtf8ByteLength() {
+        String maxAscii = "a".repeat(512);
+        var asciiMapping = new StorageMapping(
+                ORDERS_NAMESPACE, ORDERS_STORAGE_ID, List.of("orders.large"), ORDERS_BUCKET, ORDERS_REGION,
+                ORDERS_ROLE_ARN, null, maxAscii, null, MappingState.ACTIVE
+        );
+        assertEquals(maxAscii, asciiMapping.keyPrefix());
+
+        assertThrows(InvalidMappingException.class, () -> new StorageMapping(
+                ORDERS_NAMESPACE, ORDERS_STORAGE_ID, List.of("orders.large"), ORDERS_BUCKET, ORDERS_REGION,
+                ORDERS_ROLE_ARN, null, "a".repeat(513), null, MappingState.ACTIVE
+        ));
+
+        // 170 * 3 UTF-8 bytes = 510 bytes (fits within 512 bytes); 171 * 3 = 513 bytes (exceeds 512 bytes).
+        String validUtf8 = "\u754c".repeat(170);
+        var utf8Mapping = new StorageMapping(
+                ORDERS_NAMESPACE, ORDERS_STORAGE_ID, List.of("orders.large"), ORDERS_BUCKET, ORDERS_REGION,
+                ORDERS_ROLE_ARN, null, validUtf8, null, MappingState.ACTIVE
+        );
+        assertEquals(validUtf8, utf8Mapping.keyPrefix());
+
+        assertThrows(InvalidMappingException.class, () -> new StorageMapping(
+                ORDERS_NAMESPACE, ORDERS_STORAGE_ID, List.of("orders.large"), ORDERS_BUCKET, ORDERS_REGION,
+                ORDERS_ROLE_ARN, null, "\u754c".repeat(171), null, MappingState.ACTIVE
+        ));
+        assertThrows(InvalidMappingException.class, () -> new StorageMapping(
+                ORDERS_NAMESPACE, ORDERS_STORAGE_ID, List.of("orders.large"), ORDERS_BUCKET, ORDERS_REGION,
+                ORDERS_ROLE_ARN, null, "\u754c".repeat(512), null, MappingState.ACTIVE
+        ));
+    }
+
     @ParameterizedTest
     @ValueSource(longs = { 0L, -1L, Long.MIN_VALUE })
     void rejectsNonPositiveThresholdBytes(long threshold) {
