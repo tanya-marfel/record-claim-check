@@ -1,0 +1,94 @@
+# Architecture
+
+This document gives a high-level view of `record-claim-check`: how its components fit together, how data and reloads flow through the proxy, and where trust and extension boundaries sit. For exact behavioral rules and error codes, see [docs/filter.md](filter.md) and [docs/adr](adr).
+
+## Overview
+
+`record-claim-check` is a Kroxylicious filter that offloads large Apache Kafka record values to Amazon S3 on produce and restores them on fetch without changing producers or consumers.
+
+Key architectural principles:
+
+- **Per-topic, team-owned storage ([ADR 0008](adr/0008-team-owned-storage-mappings.md), [ADR 0009](adr/0009-assume-one-role-per-storage-mapping.md)):** Bucket, region, IAM role, key prefix, and threshold come from per-topic storage mappings rather than filter-wide settings.
+- **Kubernetes-free core ([ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md)):** Mapping sources and object stores sit behind Kroxylicious plugin interfaces in `io.github.tm.claimcheck.spi`, so the core filter runs with or without Kubernetes.
+- **Core invariants are fixed:** Envelope format, content-addressed key derivation, mapping validation, namespace topic ownership, fail-closed error codes, size/concurrency bounds, and the no-delete rule live in the core and cannot be overridden by plugins.
+- **Non-blocking hot path ([ADR 0007](adr/0007-shared-nonblocking-object-store.md)):** Filter methods run on Netty event loops; mapping lookups read an immutable in-memory snapshot with zero I/O, and object store calls return `CompletionStage`.
+
+## System Context and Data Flow
+
+```mermaid
+flowchart LR
+    Producer["Kafka Producer"] --> ChainIn["Filter Chain (validation, encryption, claim-check)"]
+    ChainIn -->|"Small values and KRC1 envelopes"| Broker["Kafka Broker"]
+    ChainIn -->|"Offload (over thresholdBytes)"| S3["Team S3 Buckets (per-mapping IAM role)"]
+
+    Broker -->|"Records and KRC1 envelopes"| ChainOut["Filter Chain reverse (claim-check, decryption)"]
+    S3 -->|"Restore and verify size + SHA-256"| ChainOut
+    ChainOut --> Consumer["Kafka Consumer"]
+
+    Source["MappingSource Plugin (FileMappingSource or future K8s source)"] -->|"Load and reload"| Resolver["StorageResolver (immutable MappingSnapshot)"]
+    Resolver -.->|"Lock-free snapshot read"| ChainIn
+    Resolver -.->|"Lock-free snapshot read"| ChainOut
+```
+
+### Filter Chain Ordering
+
+Kroxylicious runs requests through configured filters in list order and responses in reverse order. Place `claim-check` **last**, after validation and encryption filters, so produce encrypts before offloading (buckets hold ciphertext, never plaintext) and fetch restores ciphertext before decryption (see [Filter order](filter.md#filter-order)).
+
+### Produce Path (Target)
+
+1. Resolve the topic against the current `MappingSnapshot` (`StorageResolver.resolveForProduce(topic)`):
+   - `Unmapped` -> pass the batch through unchanged.
+   - `Conflict` (two or more `active` mappings cover the topic) -> fail closed with `REQUEST_TIMED_OUT`.
+   - `Found(mapping)` -> evaluate each record value in the batch.
+2. Leave keys, headers, timestamps, nulls/tombstones, empty values, values `<= thresholdBytes`, control batches, transaction markers, compression, and idempotent/transactional producer fields unchanged ([ADR 0001](adr/0001-offload-record-values-only.md)).
+3. Reject values `> maxValueBytes` with `MESSAGE_TOO_LARGE`.
+4. For values strictly greater than the effective `thresholdBytes`, compute SHA-256, derive object key `{keyPrefix}{topic}/{sha256hex}` ([ADR 0003](adr/0003-content-addressed-object-keys.md)), upload asynchronously via `ObjectStore`, and replace the value with a `KRC1` binary envelope containing the mapping's storage ID ([ADR 0002](adr/0002-binary-claim-check-envelope.md)).
+5. On any upload failure, never forward the original value or an envelope: return a short-circuit `ProduceResponse` (`REQUEST_TIMED_OUT`) when `acks != 0`, or close the connection when `acks == 0` ([ADR 0004](adr/0004-fail-closed-on-storage-errors.md)).
+
+### Fetch Path (Target)
+
+1. Inspect each record value with `EnvelopeCodec.decode`. Values that do not begin with `KRC1` pass through unchanged.
+2. Malformed envelopes or envelopes exceeding `maxValueBytes` fail the affected partition with `CORRUPT_MESSAGE` before allocating a download buffer.
+3. Resolve `(topic, storageId)` via `StorageResolver.resolveForFetch(topic, storageId)` (both `active` and `readOnly` mappings qualify):
+   - `UnknownStorageId` -> partition error `UNKNOWN_SERVER_ERROR` (transient retry on Java consumer).
+   - `TopicNotCovered` -> partition error `CORRUPT_MESSAGE` (prevents cross-topic reference substitution, [ADR 0006](adr/0006-resolve-references-within-configured-storage.md)).
+   - `Found(mapping)` -> derive `{keyPrefix}{topic}/{sha256hex}` and download asynchronously via `ObjectStore`.
+4. Verify downloaded byte length and SHA-256 against the envelope before returning bytes; mismatches or missing objects (404) fail the affected partition with `CORRUPT_MESSAGE`, while transient/auth store errors fail it with `UNKNOWN_SERVER_ERROR`.
+5. Clear records only on the affected partition; unrelated partitions in the same fetch response may still succeed.
+
+## Package Structure and Implementation Status
+
+| Package | Responsibility | Key Types | Status |
+| --- | --- | --- | --- |
+| `io.github.tm.claimcheck.envelope` | Big-endian `KRC1` binary envelope encoding, decoding, and structural validation (zero Kafka or S3 dependencies) | `ClaimCheckEnvelope`, `EnvelopeCodec`, `InvalidEnvelopeException` | Implemented and unit tested |
+| `io.github.tm.claimcheck.spi` | Small, Kubernetes-free Kroxylicious plugin contracts for external extensions | `MappingSourceFactory`, `MappingSource`, `MappingChangeListener`, `RawStorageMapping`, `MappingSourceException` (plus planned `ObjectStore` SPI) | Mapping SPI implemented; `ObjectStore` SPI planned |
+| `io.github.tm.claimcheck.mapping` | Mapping validation, glob matching, topic ownership, immutable snapshots, lock-free resolver, and YAML file plugin | `StorageMapping`, `MappingState`, `TopicMatcher`, `TopicOwnership`, `MappingSnapshot`, `ProduceResolution`, `FetchResolution`, `StorageResolver`, `FileMappingSource`, `FileMappingSourceConfig` | Implemented and unit tested |
+| `io.github.tm.claimcheck` | Kroxylicious filter factory, configuration, and produce/fetch protocol filter | Currently prototype `S3ClaimCheck*` and `S3Service` | Prototype (to be replaced using `ProduceRequestFilter`, `FetchResponseFilter`, `RecordStream`, and `ObjectStore`) |
+
+## Plugin and Extension Architecture
+
+External implementations plug into Kroxylicious via `java.util.ServiceLoader`, `@Plugin(configType = ...)`, and `FilterFactoryContext.pluginInstance(...)` ([ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md)):
+
+- **Factory + live handle separation:** Because Kroxylicious instantiates plugins via a no-arg constructor and binds configuration separately via `@PluginImplConfig`, the plugin interface (`MappingSourceFactory<C>`) is stateless and creates a configured, `AutoCloseable` live handle (`MappingSource`). This avoids half-initialized state and keeps plugin config generics out of core resolution code.
+- **Unvalidated input at the SPI boundary:** Any `MappingSource` delivers `RawStorageMapping` records verbatim. `MappingSnapshot.build` validates each entry individually into `StorageMapping`, enforces `TopicOwnership`, and rejects invalid, unauthorized, or duplicate-ID entries without blocking valid sibling mappings.
+- **Built-in file plugin:** `FileMappingSource` is registered in `META-INF/services/io.github.tm.claimcheck.spi.MappingSourceFactory`, parses YAML lists, multi-document streams, or Kubernetes `items:` lists, and watches for changes via bounded content polling (handling Kubernetes ConfigMap symlink swaps).
+
+## Concurrency, Reloading, and Lifecycle
+
+- **Startup:** `FilterFactory.initialize` creates shared components (`StorageResolver`, `ObjectStore`, caches). `StorageResolver` runs `MappingSource.load()` synchronously so missing or unparseable mapping sources fail proxy startup fast; if initialization fails at any stage, the source is closed immediately.
+- **Atomic snapshot reload:** `MappingSource.watch(...)` runs on a background daemon thread and delivers updates via `MappingChangeListener`. `StorageResolver` builds a new immutable `MappingSnapshot` off the filter thread and swaps it into an `AtomicReference`. On reload failure, the previous snapshot remains active and the error is logged.
+- **Shutdown:** `FilterFactory.close` closes `StorageResolver` (which closes `MappingSource` and stops background watchers) as well as all cached `ObjectStore` clients and STS credentials providers.
+
+## Security and Trust Boundaries
+
+- **Untrusted input validation:** Record envelopes, mapping files, and configuration are treated as untrusted. `FileMappingSource` enforces regular files (`Files.isRegularFile`, blocking FIFOs/devices), a 4 MiB file cap, and hardened SnakeYAML `LoaderOptions` (disallowing duplicate keys, recursive keys, and excessive aliases). `StorageMapping` validates storage IDs, topic patterns, S3 bucket rules, known regional AWS regions, `arn:aws:iam::{12-digit}:role/{path/name}` ARNs, STS external IDs, and UTF-8 byte-bounded `keyPrefix` values (<= 512 UTF-8 bytes to keep derived S3 keys within AWS's 1,024-byte limit).
+- **Ownership and isolation:** `TopicMatcher.covers` uses fail-closed NFA glob containment to ensure a namespace can only register topics and glob patterns strictly covered by its configured `TopicOwnership` rules. Duplicate storage IDs are rejected across all conflicting entries. Fetch rejects any storage ID whose mapping does not cover the topic being read.
+- **Least-privilege IAM and retention:** The proxy identity holds only `sts:AssumeRole` and never accesses team buckets directly ([ADR 0009](adr/0009-assume-one-role-per-storage-mapping.md)). Each S3 call assumes the mapping's role, sends the `roleArn` account ID as expected bucket owner, and uses TLS with certificate verification in production. The filter never deletes S3 objects; bucket lifecycle expiration covers topic retention ([ADR 0005](adr/0005-retain-objects-with-topic-retention.md)).
+- **Data redaction:** Logs, `toString()` methods, and exception chains omit payloads, full object keys, URLs, credentials, `externalId`, configured file paths, and raw YAML snippets.
+
+## Related Documents
+
+- [Target behavior and operator notes](filter.md)
+- [Technology stack and dependencies](tech-stack.md)
+- [Architecture Decision Records (0001-0010)](adr)
+- [Binary arithmetic guide for the envelope codec](guides/binary-arithmetic.md)

@@ -1,0 +1,69 @@
+# Tech Stack
+
+This document summarizes the language, build toolchain, libraries, testing tools, and deployment targets used by `record-claim-check`. Dependency coordinates and versions live in [gradle/libs.versions.toml](../gradle/libs.versions.toml); dependency declarations live in [build.gradle.kts](../build.gradle.kts).
+
+## Language and Build Toolchain
+
+| Component | Version / Tool | Purpose |
+| --- | --- | --- |
+| Java | **JDK 21** (LTS) | Language runtime, enforced via Gradle Java toolchain (`records`, sealed interfaces, pattern matching `switch`) |
+| Gradle Wrapper | **9.8.2** (`./gradlew` / `gradlew.bat`) | Reproducible builds with Kotlin DSL (`build.gradle.kts`), version catalog (`gradle/libs.versions.toml`), and configuration cache |
+| Foojay Toolchain Plugin | **1.0.0** (`settings.gradle.kts`) | Automatic JDK 21 toolchain resolution when not pre-installed |
+
+Conventions:
+
+- Declare all dependencies in `build.gradle.kts` and keep coordinates and versions in `gradle/libs.versions.toml`.
+- Align proxy and AWS dependencies through `io.kroxylicious:kroxylicious-bom` and `software.amazon.awssdk:bom`.
+
+## Core Proxy and Runtime Dependencies
+
+| Library | Version | Scope | Role |
+| --- | --- | --- | --- |
+| `io.kroxylicious:kroxylicious-bom` | `0.25.0` | `implementation(platform(...))` | Aligns all Kroxylicious API, runtime, and test-support artifacts |
+| `io.kroxylicious:kroxylicious-api` | `0.25.0` (BOM) | `compileOnly` | Filter interfaces (`ProduceRequestFilter`, `FetchResponseFilter`, `FilterFactory`), plugin annotations (`@Plugin`, `@PluginImplName`, `@PluginImplConfig`), and `FilterFactoryContext` |
+| `io.kroxylicious:kroxylicious-kafka-message-tools` | `0.25.0` (BOM) | `compileOnly` | `RecordStream` for batch-preserving produce/fetch record rewrites |
+| `org.apache.kafka:kafka-clients` | `4.3.1` | `compileOnly` | Kafka protocol data types, record batches, and error codes (error behavior verified against 4.3.1 in [ADR 0004](adr/0004-fail-closed-on-storage-errors.md)) |
+| `com.fasterxml.jackson.dataformat:jackson-dataformat-yaml` | `2.22.3` | `compileOnly` | YAML parsing for `FileMappingSource` (with SnakeYAML `2.5` hardened `LoaderOptions`); version matches `kroxylicious-runtime:0.25.0` |
+| `org.slf4j:slf4j-api` | `2.0.20` (transitive) | Provided by proxy / AWS SDK | Logging facade; concrete logging backend is supplied by the Kroxylicious proxy runtime |
+
+### Why `compileOnly` for Proxy Libraries
+
+Kroxylicious loads filter plugins into a proxy runtime that already supplies `kroxylicious-api`, `kafka-clients`, Jackson/YAML (`2.22.3`), and SLF4J. Marking them `compileOnly` avoids packaging duplicate proxy libraries while keeping them available at test runtime via `kroxylicious-runtime`. Packaging and plugin distribution layout (for `classpath-plugins/` and AWS SDK bundling) will be finalized in the plugin-packaging step.
+
+## Cloud Storage and IAM Dependencies
+
+| Library | Version | Scope | Role |
+| --- | --- | --- | --- |
+| `software.amazon.awssdk:bom` | `2.33.0` | `implementation(platform(...))` | Aligns AWS SDK v2 modules |
+| `software.amazon.awssdk:s3` | `2.33.0` (BOM) | `implementation` | S3 object uploads/downloads and AWS `Region` metadata for mapping validation |
+| `software.amazon.awssdk:sts` | `2.33.0` (BOM) | `implementation` | Per-mapping `sts:AssumeRole` credentials providers ([ADR 0009](adr/0009-assume-one-role-per-storage-mapping.md)) |
+| `software.amazon.awssdk:url-connection-client` | `2.33.0` (BOM) | `implementation` | HTTP client used by the prototype synchronous S3 client; target `S3ObjectStore` prefers non-blocking `S3AsyncClient` ([ADR 0007](adr/0007-shared-nonblocking-object-store.md)) |
+
+### No Kubernetes Dependency in Core
+
+Per [ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md), the core artifact intentionally has **no** Kubernetes client dependency. Kubernetes integration uses either a controller projecting `StorageMapping` CRDs to the file read by `FileMappingSource`, or a separate optional module implementing `io.github.tm.claimcheck.spi.MappingSourceFactory`.
+
+## Testing Stack
+
+| Library | Version | Scope | Role |
+| --- | --- | --- | --- |
+| `org.junit.jupiter:junit-jupiter` | `6.1.3` | `testImplementation` | Unit and integration test framework (`@Test`, `@ParameterizedTest`, `@TempDir`) |
+| `org.junit.platform:junit-platform-launcher` | `6.1.3` | `testRuntimeOnly` | JUnit Platform test execution under Gradle |
+| `io.kroxylicious:kroxylicious-filter-test-support` | `0.25.0` (BOM) | `testImplementation` | Unit test helpers and assertions for Kafka protocol filters |
+| `io.kroxylicious:kroxylicious-integration-test-support` | `0.25.0` (BOM) | `testImplementation` | In-VM Kroxylicious proxy and real Kafka producer/consumer integration tests (also brings in Netty, AssertJ, Awaitility, and Testcontainers) |
+| `io.kroxylicious:kroxylicious-runtime` | `0.25.0` (BOM) | `testRuntimeOnly` (and transitive test compile via integration test support) | Runs real Kroxylicious plugin discovery (`ServiceBasedPluginFactoryRegistry`, `NettyFilterContext`, `ConfigParser`) and YAML parsing during tests |
+
+Tests must remain deterministic and must never require production AWS credentials or a personal AWS account. Future S3 store integration tests will target disposable local MinIO or LocalStack containers.
+
+## Target Local and Deployment Stack (Planned)
+
+- **Local end-to-end cluster:** `kind` (Kubernetes in Docker) with Strimzi (single KRaft Kafka broker), MinIO (multiple buckets with lifecycle expiration rules), and Kroxylicious running with this filter JAR and a ConfigMap-mounted mappings file.
+- **Cloud verification:** Amazon EKS with IAM Roles for Service Accounts (IRSA) for the proxy role (`sts:AssumeRole` only) and team-owned IAM roles and encrypted S3 buckets.
+
+## Upgrade Verification Checklist
+
+When upgrading `kroxylicious` or `kafka-clients` in `gradle/libs.versions.toml`:
+
+1. Re-verify Kafka Java producer/consumer handling of `REQUEST_TIMED_OUT`, `MESSAGE_TOO_LARGE`, `UNKNOWN_SERVER_ERROR`, and `CORRUPT_MESSAGE` ([ADR 0004](adr/0004-fail-closed-on-storage-errors.md)).
+2. Keep `jackson-dataformat-yaml` aligned with the Jackson version provided by `kroxylicious-runtime`.
+3. Re-run `./gradlew check` and verify plugin discovery (`FileMappingSourceTest`) and `RecordStream` compatibility.
