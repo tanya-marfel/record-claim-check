@@ -40,6 +40,7 @@ Check changed code against these non-negotiable requirements:
 - Target Java 21; enforce immutability and defensive copies for mutable fields (arrays, lists, maps) in records and snapshots, and verify thread safety on concurrent hot paths.
 - Ensure resources (watchers, executors, clients, credentials providers) are always closed cleanly, including on partial initialization failures.
 - Keep dependencies declared in `build.gradle.kts` and coordinates/versions in `gradle/libs.versions.toml`, aligned with the Kroxylicious and AWS SDK BOMs.
+- Flag PRs that change packages, components, data flow, plugin/SPI boundaries, concurrency/lifecycle, security boundaries, or implementation status without updating `docs/architecture.md`, or that change the Java/Gradle toolchain, dependencies, scopes, testing stack, or deployment targets without updating `docs/tech-stack.md`.
 
 ## 4. Test Quality and Review Focus
 
