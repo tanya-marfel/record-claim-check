@@ -13,6 +13,7 @@ dependencies {
     compileOnly(libs.kroxylicious.api)
     compileOnly(libs.kafka.clients)
     compileOnly(libs.kroxylicious.kafka.message.tools)
+    compileOnly(libs.jackson.dataformat.yaml)
 
     implementation(platform(libs.awssdk.bom))
     implementation(libs.awssdk.s3)

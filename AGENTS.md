@@ -98,5 +98,6 @@ When creating commits, use the Conventional Commits format:
 ## Documentation and completion
 
 - Update the README or relevant documentation when changing configuration, setup, dependencies, public behavior, or operational requirements.
+- Update `docs/architecture.md` whenever changing packages, components, data flow, plugin/SPI boundaries, concurrency/lifecycle, security boundaries, or implementation status, and update `docs/tech-stack.md` whenever changing the Java/Gradle toolchain, dependencies, dependency scopes, testing stack, or deployment targets.
 - Document new configuration defaults, validation rules, failure behavior, and compatibility implications. Include migration guidance for breaking changes to configuration or stored reference formats.
 - Keep security requirements enforceable in code or infrastructure where possible; prose alone is not a substitute for validation, permissions, or tests.
