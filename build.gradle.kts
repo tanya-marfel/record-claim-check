@@ -12,7 +12,7 @@ dependencies {
     implementation(platform(libs.kroxylicious.bom))
     compileOnly(libs.kroxylicious.api)
     compileOnly(libs.kafka.clients)
-    compileOnly(libs.kroxylicious.kafka.message.tools)
+    implementation(libs.kroxylicious.kafka.message.tools)
     compileOnly(libs.jackson.dataformat.yaml)
 
     implementation(platform(libs.awssdk.bom))
@@ -23,6 +23,7 @@ dependencies {
     testImplementation(libs.kroxylicious.filter.test.support)
     testImplementation(libs.kroxylicious.integration.test.support)
     testRuntimeOnly(libs.kroxylicious.runtime)
+    testRuntimeOnly(libs.kafka.broker)
     testImplementation(libs.junit.jupiter)
     testRuntimeOnly(libs.junit.platform.launcher)
 }
