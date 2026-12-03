@@ -20,7 +20,6 @@ import io.kroxylicious.proxy.plugin.Plugin;
 
 import io.github.tm.claimcheck.spi.ObjectStore;
 import io.github.tm.claimcheck.spi.ObjectStoreException;
-import io.github.tm.claimcheck.spi.ObjectStoreFailureKind;
 import io.github.tm.claimcheck.spi.ObjectStoreFactory;
 import io.github.tm.claimcheck.spi.StorageTarget;
 
@@ -89,12 +88,12 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
 
         private final ConcurrentHashMap<ObjectId, byte[]> objects = new ConcurrentHashMap<>();
         private final ConcurrentHashMap<ObjectId, byte[]> corruptedReads = new ConcurrentHashMap<>();
-        private final ConcurrentHashMap<ObjectId, ObjectStoreFailureKind> putKeyFailures = new ConcurrentHashMap<>();
-        private final ConcurrentHashMap<ObjectId, ObjectStoreFailureKind> getKeyFailures = new ConcurrentHashMap<>();
-        private final ConcurrentHashMap<String, ObjectStoreFailureKind> putBucketFailures = new ConcurrentHashMap<>();
-        private final ConcurrentHashMap<String, ObjectStoreFailureKind> getBucketFailures = new ConcurrentHashMap<>();
-        private final Queue<ObjectStoreFailureKind> nextPutFailures = new ConcurrentLinkedQueue<>();
-        private final Queue<ObjectStoreFailureKind> nextGetFailures = new ConcurrentLinkedQueue<>();
+        private final ConcurrentHashMap<ObjectId, ObjectStoreException.Reason> putKeyFailures = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<ObjectId, ObjectStoreException.Reason> getKeyFailures = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<String, ObjectStoreException.Reason> putBucketFailures = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<String, ObjectStoreException.Reason> getBucketFailures = new ConcurrentHashMap<>();
+        private final Queue<ObjectStoreException.Reason> nextPutFailures = new ConcurrentLinkedQueue<>();
+        private final Queue<ObjectStoreException.Reason> nextGetFailures = new ConcurrentLinkedQueue<>();
         private final Queue<PendingOp<?>> pendingPuts = new ConcurrentLinkedQueue<>();
         private final Queue<PendingOp<?>> pendingGets = new ConcurrentLinkedQueue<>();
 
@@ -102,8 +101,8 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
         private final AtomicInteger putCount = new AtomicInteger(0);
         private final AtomicInteger getCount = new AtomicInteger(0);
 
-        private volatile ObjectStoreFailureKind globalPutFailure;
-        private volatile ObjectStoreFailureKind globalGetFailure;
+        private volatile ObjectStoreException.Reason globalPutFailure;
+        private volatile ObjectStoreException.Reason globalGetFailure;
         private volatile boolean delayPuts;
         private volatile boolean delayGets;
 
@@ -115,7 +114,7 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
 
             if (closed.get()) {
                 return CompletableFuture.failedStage(
-                        new ObjectStoreException(ObjectStoreFailureKind.OTHER, "object store is closed"));
+                        new ObjectStoreException(ObjectStoreException.Reason.OTHER, "object store is closed"));
             }
 
             putCount.incrementAndGet();
@@ -141,7 +140,7 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
 
             if (closed.get()) {
                 return CompletableFuture.failedStage(
-                        new ObjectStoreException(ObjectStoreFailureKind.OTHER, "object store is closed"));
+                        new ObjectStoreException(ObjectStoreException.Reason.OTHER, "object store is closed"));
             }
 
             getCount.incrementAndGet();
@@ -192,56 +191,56 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
             return getCount.get();
         }
 
-        public void failAllPuts(ObjectStoreFailureKind kind) {
-            this.globalPutFailure = kind;
+        public void failAllPuts(ObjectStoreException.Reason reason) {
+            this.globalPutFailure = reason;
         }
 
-        public void failAllGets(ObjectStoreFailureKind kind) {
-            this.globalGetFailure = kind;
+        public void failAllGets(ObjectStoreException.Reason reason) {
+            this.globalGetFailure = reason;
         }
 
-        public void failPutForBucket(String bucketName, ObjectStoreFailureKind kind) {
+        public void failPutForBucket(String bucketName, ObjectStoreException.Reason reason) {
             Objects.requireNonNull(bucketName, "bucketName");
-            if (kind == null) {
+            if (reason == null) {
                 putBucketFailures.remove(bucketName);
             } else {
-                putBucketFailures.put(bucketName, kind);
+                putBucketFailures.put(bucketName, reason);
             }
         }
 
-        public void failGetForBucket(String bucketName, ObjectStoreFailureKind kind) {
+        public void failGetForBucket(String bucketName, ObjectStoreException.Reason reason) {
             Objects.requireNonNull(bucketName, "bucketName");
-            if (kind == null) {
+            if (reason == null) {
                 getBucketFailures.remove(bucketName);
             } else {
-                getBucketFailures.put(bucketName, kind);
+                getBucketFailures.put(bucketName, reason);
             }
         }
 
-        public void failPut(String bucketName, String objectKey, ObjectStoreFailureKind kind) {
+        public void failPut(String bucketName, String objectKey, ObjectStoreException.Reason reason) {
             ObjectId id = new ObjectId(bucketName, objectKey);
-            if (kind == null) {
+            if (reason == null) {
                 putKeyFailures.remove(id);
             } else {
-                putKeyFailures.put(id, kind);
+                putKeyFailures.put(id, reason);
             }
         }
 
-        public void failGet(String bucketName, String objectKey, ObjectStoreFailureKind kind) {
+        public void failGet(String bucketName, String objectKey, ObjectStoreException.Reason reason) {
             ObjectId id = new ObjectId(bucketName, objectKey);
-            if (kind == null) {
+            if (reason == null) {
                 getKeyFailures.remove(id);
             } else {
-                getKeyFailures.put(id, kind);
+                getKeyFailures.put(id, reason);
             }
         }
 
-        public void failNextPut(ObjectStoreFailureKind kind) {
-            nextPutFailures.add(Objects.requireNonNull(kind, "kind"));
+        public void failNextPut(ObjectStoreException.Reason reason) {
+            nextPutFailures.add(Objects.requireNonNull(reason, "reason"));
         }
 
-        public void failNextGet(ObjectStoreFailureKind kind) {
-            nextGetFailures.add(Objects.requireNonNull(kind, "kind"));
+        public void failNextGet(ObjectStoreException.Reason reason) {
+            nextGetFailures.add(Objects.requireNonNull(reason, "reason"));
         }
 
         public void corrupt(String bucketName, String objectKey, byte[] corruptedBytes) {
@@ -314,7 +313,7 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
         }
 
         private Void executePut(ObjectId id, byte[] copy) {
-            ObjectStoreFailureKind failure = resolvePutFailure(id);
+            ObjectStoreException.Reason failure = resolvePutFailure(id);
             if (failure != null) {
                 throw new ObjectStoreException(failure, "injected put failure: " + failure);
             }
@@ -331,7 +330,7 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
         }
 
         private byte[] executeGet(ObjectId id) {
-            ObjectStoreFailureKind failure = resolveGetFailure(id);
+            ObjectStoreException.Reason failure = resolveGetFailure(id);
             if (failure != null) {
                 throw new ObjectStoreException(failure, "injected get failure: " + failure);
             }
@@ -341,37 +340,37 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
             }
             byte[] stored = objects.get(id);
             if (stored == null) {
-                throw new ObjectStoreException(ObjectStoreFailureKind.NOT_FOUND, "object not found");
+                throw new ObjectStoreException(ObjectStoreException.Reason.NOT_FOUND, "object not found");
             }
             return stored.clone();
         }
 
-        private ObjectStoreFailureKind resolvePutFailure(ObjectId id) {
-            ObjectStoreFailureKind oneShot = nextPutFailures.poll();
+        private ObjectStoreException.Reason resolvePutFailure(ObjectId id) {
+            ObjectStoreException.Reason oneShot = nextPutFailures.poll();
             if (oneShot != null) {
                 return oneShot;
             }
-            ObjectStoreFailureKind keyFailure = putKeyFailures.get(id);
+            ObjectStoreException.Reason keyFailure = putKeyFailures.get(id);
             if (keyFailure != null) {
                 return keyFailure;
             }
-            ObjectStoreFailureKind bucketFailure = putBucketFailures.get(id.bucketName());
+            ObjectStoreException.Reason bucketFailure = putBucketFailures.get(id.bucketName());
             if (bucketFailure != null) {
                 return bucketFailure;
             }
             return globalPutFailure;
         }
 
-        private ObjectStoreFailureKind resolveGetFailure(ObjectId id) {
-            ObjectStoreFailureKind oneShot = nextGetFailures.poll();
+        private ObjectStoreException.Reason resolveGetFailure(ObjectId id) {
+            ObjectStoreException.Reason oneShot = nextGetFailures.poll();
             if (oneShot != null) {
                 return oneShot;
             }
-            ObjectStoreFailureKind keyFailure = getKeyFailures.get(id);
+            ObjectStoreException.Reason keyFailure = getKeyFailures.get(id);
             if (keyFailure != null) {
                 return keyFailure;
             }
-            ObjectStoreFailureKind bucketFailure = getBucketFailures.get(id.bucketName());
+            ObjectStoreException.Reason bucketFailure = getBucketFailures.get(id.bucketName());
             if (bucketFailure != null) {
                 return bucketFailure;
             }
@@ -379,7 +378,7 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
         }
 
         private void failPendingOperations() {
-            var closedEx = new ObjectStoreException(ObjectStoreFailureKind.OTHER, "object store is closed");
+            var closedEx = new ObjectStoreException(ObjectStoreException.Reason.OTHER, "object store is closed");
             PendingOp<?> pending;
             while ((pending = pendingPuts.poll()) != null) {
                 pending.future.completeExceptionally(closedEx);

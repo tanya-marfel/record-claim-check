@@ -17,19 +17,53 @@ import java.util.Objects;
  */
 public class ObjectStoreException extends RuntimeException {
 
-    private final ObjectStoreFailureKind kind;
+    /**
+     * Fixed set of object store failure classifications (ADR 0010).
+     *
+     * <p>Store implementations report failures using only these reasons; the filter core maps
+     * them to the Kafka protocol error codes defined in ADR 0004.
+     */
+    public enum Reason {
 
-    public ObjectStoreException(ObjectStoreFailureKind kind, String message) {
+        /**
+         * The requested object does not exist in storage (for example, S3 HTTP 404).
+         */
+        NOT_FOUND,
+
+        /**
+         * Storage or STS denied access to the bucket, prefix, or role.
+         */
+        ACCESS_DENIED,
+
+        /**
+         * Storage or STS throttled the request or is temporarily unavailable.
+         */
+        THROTTLED_OR_UNAVAILABLE,
+
+        /**
+         * The storage or STS call timed out before completing.
+         */
+        TIMEOUT,
+
+        /**
+         * Any other unexpected storage failure.
+         */
+        OTHER
+    }
+
+    private final Reason reason;
+
+    public ObjectStoreException(Reason reason, String message) {
         super(message);
-        this.kind = Objects.requireNonNull(kind, "kind");
+        this.reason = Objects.requireNonNull(reason, "reason");
     }
 
-    public ObjectStoreException(ObjectStoreFailureKind kind, String message, Throwable cause) {
+    public ObjectStoreException(Reason reason, String message, Throwable cause) {
         super(message, cause);
-        this.kind = Objects.requireNonNull(kind, "kind");
+        this.reason = Objects.requireNonNull(reason, "reason");
     }
 
-    public ObjectStoreFailureKind kind() {
-        return kind;
+    public Reason reason() {
+        return reason;
     }
 }

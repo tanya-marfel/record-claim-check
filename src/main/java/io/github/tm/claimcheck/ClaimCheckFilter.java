@@ -58,7 +58,6 @@ import io.github.tm.claimcheck.mapping.StorageMapping;
 import io.github.tm.claimcheck.mapping.StorageResolver;
 import io.github.tm.claimcheck.spi.ObjectStore;
 import io.github.tm.claimcheck.spi.ObjectStoreException;
-import io.github.tm.claimcheck.spi.ObjectStoreFailureKind;
 import io.github.tm.claimcheck.spi.StorageTarget;
 
 /**
@@ -319,9 +318,9 @@ public final class ClaimCheckFilter implements ProduceRequestFilter, FetchRespon
         return dispatchOnFilterThread(putStage).handle((unused, throwable) -> {
             if (throwable != null) {
                 partitionErrors.put(task.partitionKey, Errors.REQUEST_TIMED_OUT);
-                LOGGER.warn("Object store upload failed topic={} partition={} size={} digestPrefix={} kind={}",
+                LOGGER.warn("Object store upload failed topic={} partition={} size={} digestPrefix={} reason={}",
                         task.plan.topic, task.plan.partitionData.index(), task.size,
-                        digestPrefix(task.digest), extractFailureKind(throwable));
+                        digestPrefix(task.digest), extractFailureReason(throwable));
                 return false;
             }
             task.plan.replacements.put(task.recordIndex, task.encodedEnvelope);
@@ -511,10 +510,10 @@ public final class ClaimCheckFilter implements ProduceRequestFilter, FetchRespon
             if (throwable != null) {
                 Errors error = mapFetchStoreFailure(throwable);
                 task.plan.error = error;
-                LOGGER.warn("Object store download failed topic={} partition={} size={} digestPrefix={} kind={} error={}",
+                LOGGER.warn("Object store download failed topic={} partition={} size={} digestPrefix={} reason={} error={}",
                         task.plan.resolvedTopic, task.plan.partitionData.partitionIndex(),
                         task.envelope.originalSize(), digestPrefix(task.envelope.sha256()),
-                        extractFailureKind(throwable), error);
+                        extractFailureReason(throwable), error);
                 return null;
             }
             if (bytes == null
@@ -564,16 +563,16 @@ public final class ClaimCheckFilter implements ProduceRequestFilter, FetchRespon
     private static Errors mapFetchStoreFailure(Throwable throwable) {
         Throwable cause = unwrap(throwable);
         if (cause instanceof ObjectStoreException storeException
-                && storeException.kind() == ObjectStoreFailureKind.NOT_FOUND) {
+                && storeException.reason() == ObjectStoreException.Reason.NOT_FOUND) {
             return Errors.CORRUPT_MESSAGE;
         }
         return Errors.UNKNOWN_SERVER_ERROR;
     }
 
-    private static String extractFailureKind(Throwable throwable) {
+    private static String extractFailureReason(Throwable throwable) {
         Throwable cause = unwrap(throwable);
         if (cause instanceof ObjectStoreException storeException) {
-            return storeException.kind().name();
+            return storeException.reason().name();
         }
         return cause != null ? cause.getClass().getSimpleName() : "UNKNOWN";
     }

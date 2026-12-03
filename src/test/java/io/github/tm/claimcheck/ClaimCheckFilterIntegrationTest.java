@@ -53,7 +53,7 @@ import io.github.tm.claimcheck.envelope.ClaimCheckEnvelope;
 import io.github.tm.claimcheck.envelope.EnvelopeCodec;
 import io.github.tm.claimcheck.mapping.FileMappingSourceConfig;
 import io.github.tm.claimcheck.mapping.TopicOwnership;
-import io.github.tm.claimcheck.spi.ObjectStoreFailureKind;
+import io.github.tm.claimcheck.spi.ObjectStoreException;
 import io.github.tm.claimcheck.store.InMemoryObjectStore;
 import io.github.tm.claimcheck.store.InMemoryObjectStoreConfig;
 
@@ -197,8 +197,8 @@ class ClaimCheckFilterIntegrationTest {
         producer.flush();
 
         // Inject transient store failures (ADR 0004: UNKNOWN_SERVER_ERROR -> Java consumer warns and retries).
-        store.failNextGet(ObjectStoreFailureKind.THROTTLED_OR_UNAVAILABLE);
-        store.failNextGet(ObjectStoreFailureKind.ACCESS_DENIED);
+        store.failNextGet(ObjectStoreException.Reason.THROTTLED_OR_UNAVAILABLE);
+        store.failNextGet(ObjectStoreException.Reason.ACCESS_DENIED);
 
         List<ConsumerRecord<byte[], byte[]>> consumed = consumeViaProxy(topic, "group-retry-" + topic, 1);
         assertEquals(1, consumed.size());

@@ -13,8 +13,8 @@ import java.util.concurrent.CompletionStage;
  * Live, asynchronous object store handle returned by {@link ObjectStoreFactory} (ADR 0007, ADR 0010).
  *
  * <p>Implementations must never block the calling thread and must fail returned stages with
- * {@link ObjectStoreException} carrying an {@link ObjectStoreFailureKind}. The store intentionally
- * provides no delete operation (ADR 0005).
+ * {@link ObjectStoreException} carrying an {@link ObjectStoreException.Reason}. The store
+ * intentionally provides no delete operation (ADR 0005).
  */
 public interface ObjectStore extends AutoCloseable {
 
@@ -26,7 +26,7 @@ public interface ObjectStore extends AutoCloseable {
 
     /**
      * Downloads the bytes stored under {@code objectKey} in {@code target} without blocking the caller.
-     * Fails the returned stage with {@link ObjectStoreFailureKind#NOT_FOUND} when the object is missing.
+     * Fails the returned stage with {@link ObjectStoreException.Reason#NOT_FOUND} when the object is missing.
      */
     CompletionStage<byte[]> get(StorageTarget target, String objectKey);
 

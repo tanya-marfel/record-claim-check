@@ -52,7 +52,7 @@ import io.github.tm.claimcheck.mapping.StorageResolver;
 import io.github.tm.claimcheck.mapping.TopicOwnership;
 import io.github.tm.claimcheck.spi.MappingChangeListener;
 import io.github.tm.claimcheck.spi.MappingSource;
-import io.github.tm.claimcheck.spi.ObjectStoreFailureKind;
+import io.github.tm.claimcheck.spi.ObjectStoreException;
 import io.github.tm.claimcheck.spi.RawStorageMapping;
 import io.github.tm.claimcheck.store.InMemoryObjectStore;
 
@@ -361,9 +361,9 @@ class ClaimCheckFilterTest {
     }
 
     @ParameterizedTest
-    @EnumSource(ObjectStoreFailureKind.class)
-    void failedUploadShortCircuitsProduceWithRequestTimedOut(ObjectStoreFailureKind kind) {
-        store.failAllPuts(kind);
+    @EnumSource(ObjectStoreException.Reason.class)
+    void failedUploadShortCircuitsProduceWithRequestTimedOut(ObjectStoreException.Reason reason) {
+        store.failAllPuts(reason);
         ProduceRequestData produce = produceRequest((short) -1, ORDERS_TOPIC, 0,
                 buildRecords(CompressionType.NONE, -1L, (short) -1, -1, false,
                         new SimpleRecord(1L, null, bytesOf('F', 200))));
@@ -378,7 +378,7 @@ class ClaimCheckFilterTest {
 
     @Test
     void failedProduceWithAcksZeroClosesConnectionWithoutResponse() {
-        store.failAllPuts(ObjectStoreFailureKind.THROTTLED_OR_UNAVAILABLE);
+        store.failAllPuts(ObjectStoreException.Reason.THROTTLED_OR_UNAVAILABLE);
         ProduceRequestData produce = produceRequest((short) 0, ORDERS_TOPIC, 0,
                 buildRecords(CompressionType.NONE, -1L, (short) -1, -1, false,
                         new SimpleRecord(1L, null, bytesOf('Z', 200))));
@@ -421,14 +421,14 @@ class ClaimCheckFilterTest {
     }
 
     @ParameterizedTest
-    @EnumSource(ObjectStoreFailureKind.class)
-    void failedDownloadMapsToDocumentedFetchErrorCodeAndClearsOnlyAffectedPartition(ObjectStoreFailureKind kind) {
+    @EnumSource(ObjectStoreException.Reason.class)
+    void failedDownloadMapsToDocumentedFetchErrorCodeAndClearsOnlyAffectedPartition(ObjectStoreException.Reason reason) {
         byte[] payloadA = bytesOf('A', 200);
         byte[] payloadB = bytesOf('B', 200);
         byte[] envA = offloadAndGetEnvelope(ORDERS_TOPIC, payloadA);
         byte[] envB = offloadAndGetEnvelope(PAYMENTS_TOPIC, payloadB);
 
-        store.failGetForBucket(ORDERS_BUCKET, kind);
+        store.failGetForBucket(ORDERS_BUCKET, reason);
 
         FetchResponseData fetch = new FetchResponseData();
         fetch.responses().add(topicFetch(ORDERS_TOPIC, Uuid.ZERO_UUID, 0,
@@ -439,7 +439,7 @@ class ClaimCheckFilterTest {
         runFetch(fetch);
 
         FetchResponseData.PartitionData failedPart = fetch.responses().get(0).partitions().getFirst();
-        Errors expected = kind == ObjectStoreFailureKind.NOT_FOUND
+        Errors expected = reason == ObjectStoreException.Reason.NOT_FOUND
                 ? Errors.CORRUPT_MESSAGE
                 : Errors.UNKNOWN_SERVER_ERROR;
         assertEquals(expected.code(), failedPart.errorCode());

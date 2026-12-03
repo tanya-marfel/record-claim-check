@@ -27,7 +27,6 @@ import io.kroxylicious.proxy.plugin.UnknownPluginInstanceException;
 
 import io.github.tm.claimcheck.spi.ObjectStore;
 import io.github.tm.claimcheck.spi.ObjectStoreException;
-import io.github.tm.claimcheck.spi.ObjectStoreFailureKind;
 import io.github.tm.claimcheck.spi.ObjectStoreFactory;
 import io.github.tm.claimcheck.spi.StorageTarget;
 
@@ -90,10 +89,10 @@ class InMemoryObjectStoreTest {
     }
 
     @Test
-    void objectStoreExceptionRequiresFailureKind() {
+    void objectStoreExceptionRequiresReason() {
         assertThrows(NullPointerException.class, () -> new ObjectStoreException(null, "bad"));
-        var ex = new ObjectStoreException(ObjectStoreFailureKind.TIMEOUT, "timed out");
-        assertEquals(ObjectStoreFailureKind.TIMEOUT, ex.kind());
+        var ex = new ObjectStoreException(ObjectStoreException.Reason.TIMEOUT, "timed out");
+        assertEquals(ObjectStoreException.Reason.TIMEOUT, ex.reason());
     }
 
     @Test
@@ -153,19 +152,19 @@ class InMemoryObjectStoreTest {
     void missingObjectFailsWithNotFound() {
         try (var store = InMemoryObjectStore.newStandalone()) {
             ObjectStoreException ex = unwrapFailure(store.get(ORDERS_TARGET, "claim-checks/orders.large/missing"));
-            assertEquals(ObjectStoreFailureKind.NOT_FOUND, ex.kind());
+            assertEquals(ObjectStoreException.Reason.NOT_FOUND, ex.reason());
         }
     }
 
     @ParameterizedTest
-    @EnumSource(ObjectStoreFailureKind.class)
-    void supportsInjectingEveryFailureKindForPutAndGet(ObjectStoreFailureKind kind) {
+    @EnumSource(ObjectStoreException.Reason.class)
+    void supportsInjectingEveryReasonForPutAndGet(ObjectStoreException.Reason reason) {
         String key = "claim-checks/orders.large/key";
         byte[] payload = "payload".getBytes(StandardCharsets.UTF_8);
 
         try (var store = InMemoryObjectStore.newStandalone()) {
-            store.failPut(ORDERS_TARGET.bucketName(), key, kind);
-            assertEquals(kind, unwrapFailure(store.put(ORDERS_TARGET, key, payload)).kind());
+            store.failPut(ORDERS_TARGET.bucketName(), key, reason);
+            assertEquals(reason, unwrapFailure(store.put(ORDERS_TARGET, key, payload)).reason());
             assertFalse(store.contains(ORDERS_TARGET.bucketName(), key));
 
             // Other bucket is unaffected by key-scoped fault.
@@ -175,8 +174,8 @@ class InMemoryObjectStoreTest {
             store.clearFaults();
             store.put(ORDERS_TARGET, key, payload).toCompletableFuture().join();
 
-            store.failGetForBucket(ORDERS_TARGET.bucketName(), kind);
-            assertEquals(kind, unwrapFailure(store.get(ORDERS_TARGET, key)).kind());
+            store.failGetForBucket(ORDERS_TARGET.bucketName(), reason);
+            assertEquals(reason, unwrapFailure(store.get(ORDERS_TARGET, key)).reason());
             assertArrayEquals(payload, store.get(PAYMENTS_TARGET, key).toCompletableFuture().join());
         }
     }
@@ -188,15 +187,15 @@ class InMemoryObjectStoreTest {
         byte[] corrupted = "corrupted-bytes".getBytes(StandardCharsets.UTF_8);
 
         try (var store = InMemoryObjectStore.newStandalone()) {
-            store.failNextPut(ObjectStoreFailureKind.THROTTLED_OR_UNAVAILABLE);
-            assertEquals(ObjectStoreFailureKind.THROTTLED_OR_UNAVAILABLE,
-                    unwrapFailure(store.put(ORDERS_TARGET, key, payload)).kind());
+            store.failNextPut(ObjectStoreException.Reason.THROTTLED_OR_UNAVAILABLE);
+            assertEquals(ObjectStoreException.Reason.THROTTLED_OR_UNAVAILABLE,
+                    unwrapFailure(store.put(ORDERS_TARGET, key, payload)).reason());
             // Next put succeeds.
             store.put(ORDERS_TARGET, key, payload).toCompletableFuture().join();
 
-            store.failNextGet(ObjectStoreFailureKind.ACCESS_DENIED);
-            assertEquals(ObjectStoreFailureKind.ACCESS_DENIED,
-                    unwrapFailure(store.get(ORDERS_TARGET, key)).kind());
+            store.failNextGet(ObjectStoreException.Reason.ACCESS_DENIED);
+            assertEquals(ObjectStoreException.Reason.ACCESS_DENIED,
+                    unwrapFailure(store.get(ORDERS_TARGET, key)).reason());
             // Next get succeeds.
             assertArrayEquals(payload, store.get(ORDERS_TARGET, key).toCompletableFuture().join());
 
@@ -209,8 +208,8 @@ class InMemoryObjectStoreTest {
 
             // Simulate expired/missing object.
             store.removeObject(ORDERS_TARGET.bucketName(), key);
-            assertEquals(ObjectStoreFailureKind.NOT_FOUND,
-                    unwrapFailure(store.get(ORDERS_TARGET, key)).kind());
+            assertEquals(ObjectStoreException.Reason.NOT_FOUND,
+                    unwrapFailure(store.get(ORDERS_TARGET, key)).reason());
         }
     }
 
@@ -246,11 +245,11 @@ class InMemoryObjectStoreTest {
             store.close(); // idempotent
             assertTrue(store.isClosed());
 
-            assertEquals(ObjectStoreFailureKind.OTHER, unwrapFailure(pendingOnClose).kind());
-            assertEquals(ObjectStoreFailureKind.OTHER,
-                    unwrapFailure(store.put(ORDERS_TARGET, key, payload)).kind());
-            assertEquals(ObjectStoreFailureKind.OTHER,
-                    unwrapFailure(store.get(ORDERS_TARGET, key)).kind());
+            assertEquals(ObjectStoreException.Reason.OTHER, unwrapFailure(pendingOnClose).reason());
+            assertEquals(ObjectStoreException.Reason.OTHER,
+                    unwrapFailure(store.put(ORDERS_TARGET, key, payload)).reason());
+            assertEquals(ObjectStoreException.Reason.OTHER,
+                    unwrapFailure(store.get(ORDERS_TARGET, key)).reason());
         }
     }
 
