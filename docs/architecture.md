@@ -34,44 +34,48 @@ flowchart LR
 
 Kroxylicious runs requests through configured filters in list order and responses in reverse order. Place `claim-check` **last**, after validation and encryption filters, so produce encrypts before offloading (buckets hold ciphertext, never plaintext) and fetch restores ciphertext before decryption (see [Filter order](filter.md#filter-order)).
 
-### Produce Path (Target)
+### Produce Path
 
-1. Resolve the topic against the current `MappingSnapshot` (`StorageResolver.resolveForProduce(topic)`):
+1. When Produce v13+ provides a `topicId` without a topic name, resolve names asynchronously via `FilterContext.topicNames(...)` (failing closed with `REQUEST_TIMED_OUT` if lookup fails).
+2. Resolve the topic against the current `MappingSnapshot` (`StorageResolver.resolveForProduce(topic)`):
    - `Unmapped` -> pass the batch through unchanged.
    - `Conflict` (two or more `active` mappings cover the topic) -> fail closed with `REQUEST_TIMED_OUT`.
-   - `Found(mapping)` -> evaluate each record value in the batch.
-2. Leave keys, headers, timestamps, nulls/tombstones, empty values, values `<= thresholdBytes`, control batches, transaction markers, compression, and idempotent/transactional producer fields unchanged ([ADR 0001](adr/0001-offload-record-values-only.md)).
-3. Reject values `> maxValueBytes` with `MESSAGE_TOO_LARGE`.
-4. For values strictly greater than the effective `thresholdBytes`, compute SHA-256, derive object key `{keyPrefix}{topic}/{sha256hex}` ([ADR 0003](adr/0003-content-addressed-object-keys.md)), upload asynchronously via `ObjectStore`, and replace the value with a `KRC1` binary envelope containing the mapping's storage ID ([ADR 0002](adr/0002-binary-claim-check-envelope.md)).
-5. On any upload failure, never forward the original value or an envelope: return a short-circuit `ProduceResponse` (`REQUEST_TIMED_OUT`) when `acks != 0`, or close the connection when `acks == 0` ([ADR 0004](adr/0004-fail-closed-on-storage-errors.md)).
+   - `Found(mapping)` -> evaluate each non-control record value in the batch via `RecordStream`.
+3. Leave keys, headers, timestamps, nulls/tombstones, empty values, values `<= thresholdBytes`, control batches, transaction markers, compression, and idempotent/transactional producer fields unchanged ([ADR 0001](adr/0001-offload-record-values-only.md)).
+4. Reject values `> maxValueBytes` with `MESSAGE_TOO_LARGE` before any upload.
+5. For values strictly greater than the effective `thresholdBytes`, compute SHA-256, derive object key `{keyPrefix}{topic}/{sha256hex}` ([ADR 0003](adr/0003-content-addressed-object-keys.md)), upload asynchronously via `ObjectStore` (dispatching completions back to `FilterDispatchExecutor`), and rewrite partitions with `RecordStream` replacing offloaded values with a `KRC1` binary envelope containing the mapping's storage ID ([ADR 0002](adr/0002-binary-claim-check-envelope.md)).
+6. On any upload failure, never forward the original value or an envelope: return a short-circuit `ProduceResponse` (`REQUEST_TIMED_OUT`) when `acks != 0`, or close the connection when `acks == 0` ([ADR 0004](adr/0004-fail-closed-on-storage-errors.md)).
 
-### Fetch Path (Target)
+### Fetch Path
 
-1. Inspect each record value with `EnvelopeCodec.decode`. Values that do not begin with `KRC1` pass through unchanged.
-2. Malformed envelopes or envelopes exceeding `maxValueBytes` fail the affected partition with `CORRUPT_MESSAGE` before allocating a download buffer.
-3. Resolve `(topic, storageId)` via `StorageResolver.resolveForFetch(topic, storageId)` (both `active` and `readOnly` mappings qualify):
+1. Inspect each non-control record value with a zero-copy `KRC1` magic prefix check followed by `EnvelopeCodec.decode`. Values that do not begin with `KRC1` pass through unchanged.
+2. Malformed envelopes or envelopes whose declared `originalSize > maxValueBytes` fail the affected partition with `CORRUPT_MESSAGE` before calling `ObjectStore.get`.
+3. When Fetch v13+ provides a `topicId` without a topic name, resolve names asynchronously via `FilterContext.topicNames(...)` (only for topics containing `KRC1` envelopes; failing lookup fails the partition with `UNKNOWN_SERVER_ERROR`).
+4. Resolve `(topic, storageId)` via `StorageResolver.resolveForFetch(topic, storageId)` (both `active` and `readOnly` mappings qualify):
    - `UnknownStorageId` -> partition error `UNKNOWN_SERVER_ERROR` (transient retry on Java consumer).
    - `TopicNotCovered` -> partition error `CORRUPT_MESSAGE` (prevents cross-topic reference substitution, [ADR 0006](adr/0006-resolve-references-within-configured-storage.md)).
    - `Found(mapping)` -> derive `{keyPrefix}{topic}/{sha256hex}` and download asynchronously via `ObjectStore`.
-4. Verify downloaded byte length and SHA-256 against the envelope before returning bytes; mismatches or missing objects (404) fail the affected partition with `CORRUPT_MESSAGE`, while transient/auth store errors fail it with `UNKNOWN_SERVER_ERROR`.
-5. Clear records only on the affected partition; unrelated partitions in the same fetch response may still succeed.
+5. Verify downloaded byte length and SHA-256 against the envelope before rewriting the partition via `RecordStream`; mismatches or missing objects (`NOT_FOUND`) fail the affected partition with `CORRUPT_MESSAGE`, while transient/auth store errors fail it with `UNKNOWN_SERVER_ERROR`.
+6. Clear records (`MemoryRecords.EMPTY`) only on failed partitions; unrelated partitions in the same fetch response may still succeed.
 
 ## Package Structure and Implementation Status
 
 | Package | Responsibility | Key Types | Status |
 | --- | --- | --- | --- |
 | `io.github.tm.claimcheck.envelope` | Big-endian `KRC1` binary envelope encoding, decoding, and structural validation (zero Kafka or S3 dependencies) | `ClaimCheckEnvelope`, `EnvelopeCodec`, `InvalidEnvelopeException` | Implemented and unit tested |
-| `io.github.tm.claimcheck.spi` | Small, Kubernetes-free Kroxylicious plugin contracts for external extensions | `MappingSourceFactory`, `MappingSource`, `MappingChangeListener`, `RawStorageMapping`, `MappingSourceException` (plus planned `ObjectStore` SPI) | Mapping SPI implemented; `ObjectStore` SPI planned |
+| `io.github.tm.claimcheck.spi` | Small, Kubernetes-free Kroxylicious plugin contracts for external extensions | `MappingSourceFactory`, `MappingSource`, `MappingChangeListener`, `RawStorageMapping`, `MappingSourceException`, `ObjectStoreFactory`, `ObjectStore`, `StorageTarget`, `ObjectStoreException` (with `ObjectStoreException.Reason`) | Implemented and unit tested |
 | `io.github.tm.claimcheck.mapping` | Mapping validation, glob matching, topic ownership, immutable snapshots, lock-free resolver, and YAML file plugin | `StorageMapping`, `MappingState`, `TopicMatcher`, `TopicOwnership`, `MappingSnapshot`, `ProduceResolution`, `FetchResolution`, `StorageResolver`, `FileMappingSource`, `FileMappingSourceConfig` | Implemented and unit tested |
-| `io.github.tm.claimcheck` | Kroxylicious filter factory, configuration, and produce/fetch protocol filter | Currently prototype `S3ClaimCheck*` and `S3Service` | Prototype (to be replaced using `ProduceRequestFilter`, `FetchResponseFilter`, `RecordStream`, and `ObjectStore`) |
+| `io.github.tm.claimcheck.store` *(test-only for in-memory; S3 planned in `src/main`)* | Object store implementations behind `ObjectStoreFactory` | `InMemoryObjectStore`, `InMemoryObjectStoreConfig` (under `src/test` only); `S3ObjectStore` planned | In-memory test plugin implemented; `S3ObjectStore` planned |
+| `io.github.tm.claimcheck` | Kroxylicious filter factory, configuration, and non-blocking produce/fetch protocol filter | `ClaimCheck` (`FilterFactory`), `ClaimCheckConfig`, `ClaimCheckFilter` (`ProduceRequestFilter`, `FetchResponseFilter`), plus package-private `ProduceOffloader`, `FetchRestorer`, `RecordValueRewriter`, `ClaimCheckSupport` | Implemented; unit and in-VM Kafka integration tested |
 
 ## Plugin and Extension Architecture
 
 External implementations plug into Kroxylicious via `java.util.ServiceLoader`, `@Plugin(configType = ...)`, and `FilterFactoryContext.pluginInstance(...)` ([ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md)):
 
-- **Factory + live handle separation:** Because Kroxylicious instantiates plugins via a no-arg constructor and binds configuration separately via `@PluginImplConfig`, the plugin interface (`MappingSourceFactory<C>`) is stateless and creates a configured, `AutoCloseable` live handle (`MappingSource`). This avoids half-initialized state and keeps plugin config generics out of core resolution code.
-- **Unvalidated input at the SPI boundary:** Any `MappingSource` delivers `RawStorageMapping` records verbatim. `MappingSnapshot.build` validates each entry individually into `StorageMapping`, enforces `TopicOwnership`, and rejects invalid, unauthorized, or duplicate-ID entries without blocking valid sibling mappings.
-- **Built-in file plugin:** `FileMappingSource` is registered in `META-INF/services/io.github.tm.claimcheck.spi.MappingSourceFactory`, parses YAML lists, multi-document streams, or Kubernetes `items:` lists, and watches for changes via bounded content polling (handling Kubernetes ConfigMap symlink swaps).
+- **Factory + live handle separation:** Because Kroxylicious instantiates plugins via a no-arg constructor and binds configuration separately via `@PluginImplConfig`, both plugin interfaces (`MappingSourceFactory<C>` and `ObjectStoreFactory<C>`) are stateless and create configured, `AutoCloseable` live handles (`MappingSource` and `ObjectStore`). This avoids half-initialized state and keeps plugin config generics out of core filter code.
+- **Unvalidated input at the mapping SPI boundary:** Any `MappingSource` delivers `RawStorageMapping` records verbatim. `MappingSnapshot.build` validates each entry individually into `StorageMapping`, enforces `TopicOwnership`, and rejects invalid, unauthorized, or duplicate-ID entries without blocking valid sibling mappings.
+- **Fixed failure reasons at the object store SPI boundary:** `ObjectStore` implementations accept a resolved `StorageTarget` and object key, return `CompletionStage` without blocking, expose no delete operation ([ADR 0005](adr/0005-retain-objects-with-topic-retention.md)), and report failures exclusively via `ObjectStoreException` + `ObjectStoreException.Reason` so the filter core maps them to Kafka error codes ([ADR 0004](adr/0004-fail-closed-on-storage-errors.md)).
+- **Built-in and test plugins:** `FileMappingSource` is registered in `src/main/resources/META-INF/services/io.github.tm.claimcheck.spi.MappingSourceFactory`, parses YAML lists, multi-document streams, or Kubernetes `items:` lists, and watches for changes via bounded content polling (handling Kubernetes ConfigMap symlink swaps). `InMemoryObjectStore` lives exclusively in `src/test` (registered in `src/test/resources/META-INF/services/io.github.tm.claimcheck.spi.ObjectStoreFactory`) so test fault-injection hooks never ship in the production plugin JAR.
 
 ## Concurrency, Reloading, and Lifecycle
 

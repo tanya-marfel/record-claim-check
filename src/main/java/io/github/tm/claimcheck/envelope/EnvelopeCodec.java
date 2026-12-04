@@ -59,6 +59,21 @@ public class EnvelopeCodec {
         return Optional.of(new ClaimCheckEnvelope(size, digest, storageId));
     }
 
+    /**
+     * Decodes a claim-check envelope from {@code value} without mutating its position or limit.
+     *
+     * <p>Checks the 4-byte magic prefix directly on the buffer so ordinary record values return
+     * {@link Optional#empty()} without copying bytes.
+     */
+    public Optional<ClaimCheckEnvelope> decodeBuffer(ByteBuffer value) {
+        if (!startsWithMagic(value)) {
+            return Optional.empty();
+        }
+        var bytes = new byte[value.remaining()];
+        value.duplicate().get(bytes);
+        return decode(bytes);
+    }
+
     private String readStorageId(int storageIdLength, ByteBuffer buf) {
         var storageIdBytes = new byte[storageIdLength];            // safe: storageIdLength == bytes left
         buf.get(storageIdBytes);
@@ -85,6 +100,19 @@ public class EnvelopeCodec {
     private static boolean startsWithMagic(byte[] value) {
         return value.length >= MAGIC.length
                 && Arrays.equals(value, 0, MAGIC.length, MAGIC, 0, MAGIC.length);
+    }
+
+    private static boolean startsWithMagic(ByteBuffer value) {
+        if (value == null || value.remaining() < MAGIC.length) {
+            return false;
+        }
+        int position = value.position();
+        for (int i = 0; i < MAGIC.length; i++) {
+            if (value.get(position + i) != MAGIC[i]) {
+                return false;
+            }
+        }
+        return true;
     }
 
 }
