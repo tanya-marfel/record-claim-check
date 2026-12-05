@@ -25,9 +25,7 @@ import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
-import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
-import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.KafkaException;
@@ -41,7 +39,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-import io.kroxylicious.proxy.config.ConfigurationBuilder;
 import io.kroxylicious.proxy.config.NamedFilterDefinition;
 import io.kroxylicious.testing.integration.tester.KroxyliciousConfigUtils;
 import io.kroxylicious.testing.integration.tester.KroxyliciousTester;
@@ -50,7 +47,6 @@ import io.kroxylicious.testing.kafka.api.KafkaCluster;
 import io.kroxylicious.testing.kafka.common.KafkaClusterConfig;
 import io.kroxylicious.testing.kafka.common.KafkaClusterFactory;
 
-import io.github.tm.claimcheck.envelope.ClaimCheckEnvelope;
 import io.github.tm.claimcheck.envelope.EnvelopeCodec;
 import io.github.tm.claimcheck.mapping.FileMappingSourceConfig;
 import io.github.tm.claimcheck.mapping.TopicOwnership;
@@ -82,7 +78,7 @@ class ClaimCheckFilterIntegrationTest {
 
     @BeforeAll
     static void startClusterAndProxy() throws Exception {
-        Path mappingFile = tempDir.resolve("mappings.yaml");
+        var mappingFile = tempDir.resolve("mappings.yaml");
         Files.writeString(mappingFile, """
                 - apiVersion: claimcheck.example.com/v1alpha1
                   kind: StorageMapping
@@ -116,7 +112,7 @@ class ClaimCheckFilterIntegrationTest {
                 MAX_VALUE_BYTES
         );
 
-        ConfigurationBuilder proxyConfig = KroxyliciousConfigUtils.proxy(cluster)
+        var proxyConfig = KroxyliciousConfigUtils.proxy(cluster)
                 .addToFilterDefinitions(new NamedFilterDefinition("claim-check", "ClaimCheck", filterConfig))
                 .addToDefaultFilters("claim-check");
 
@@ -143,11 +139,11 @@ class ClaimCheckFilterIntegrationTest {
 
     @Test
     void offloadsLargeRecordStoresEnvelopeOnBrokerAndRestoresOnRepeatedConsumes() throws Exception {
-        String topic = createUniqueTopic("orders.roundtrip");
-        byte[] largePayload = filledBytes('L', 4096);
-        byte[] smallPayload = filledBytes('S', 256);
-        byte[] key = utf8("order-42");
-        byte[] headerVal = utf8("v1");
+        var topic = createUniqueTopic("orders.roundtrip");
+        var largePayload = filledBytes('L', 4096);
+        var smallPayload = filledBytes('S', 256);
+        var key = utf8("order-42");
+        var headerVal = utf8("v1");
 
         var largeRecord = new ProducerRecord<>(topic, key, largePayload);
         largeRecord.headers().add(new RecordHeader("schema", headerVal));
@@ -158,8 +154,8 @@ class ClaimCheckFilterIntegrationTest {
         );
 
         // Broker directly holds the KRC1 envelope for the large record.
-        List<ConsumerRecord<byte[], byte[]>> directRecords = consumeDirectFromBroker(topic, 3);
-        ClaimCheckEnvelope env = new EnvelopeCodec().decode(directRecords.get(0).value()).orElseThrow();
+        var directRecords = consumeDirectFromBroker(topic, 3);
+        var env = new EnvelopeCodec().decode(directRecords.get(0).value()).orElseThrow();
         assertEquals(largePayload.length, env.originalSize());
         assertEquals(ORDERS_STORAGE_ID, env.storageId());
         assertArrayEquals(ClaimCheckSupport.sha256(largePayload), env.sha256());
@@ -167,7 +163,7 @@ class ClaimCheckFilterIntegrationTest {
         assertNull(directRecords.get(2).value());
 
         // First consumer through the proxy receives original bytes, key, and headers.
-        List<ConsumerRecord<byte[], byte[]>> firstConsume = consumeViaProxy(topic, "group-1-" + topic, 3);
+        var firstConsume = consumeViaProxy(topic, "group-1-" + topic, 3);
         assertArrayEquals(largePayload, firstConsume.get(0).value());
         assertArrayEquals(key, firstConsume.get(0).key());
         assertArrayEquals(headerVal, firstConsume.get(0).headers().lastHeader("schema").value());
@@ -175,37 +171,37 @@ class ClaimCheckFilterIntegrationTest {
         assertNull(firstConsume.get(2).value());
 
         // Second independent consumer group replays the same record and restores identical bytes.
-        List<ConsumerRecord<byte[], byte[]>> secondConsume = consumeViaProxy(topic, "group-2-" + topic, 3);
+        var secondConsume = consumeViaProxy(topic, "group-2-" + topic, 3);
         assertArrayEquals(largePayload, secondConsume.get(0).value());
         assertArrayEquals(key, secondConsume.get(0).key());
     }
 
     @Test
     void transientStoreFailureOnFetchRetriesAndSucceedsWithRealJavaConsumer() throws Exception {
-        String topic = createUniqueTopic("orders.transient");
-        byte[] largePayload = filledBytes('T', 4096);
+        var topic = createUniqueTopic("orders.transient");
+        var largePayload = filledBytes('T', 4096);
         produce(new ProducerRecord<>(topic, utf8("k"), largePayload));
 
         // ADR 0004: UNKNOWN_SERVER_ERROR causes the Java consumer to warn and retry.
         store.failNextGet(ObjectStoreException.Reason.THROTTLED_OR_UNAVAILABLE);
         store.failNextGet(ObjectStoreException.Reason.ACCESS_DENIED);
 
-        List<ConsumerRecord<byte[], byte[]>> consumed = consumeViaProxy(topic, "group-retry-" + topic, 1);
+        var consumed = consumeViaProxy(topic, "group-retry-" + topic, 1);
         assertEquals(1, consumed.size());
         assertArrayEquals(largePayload, consumed.getFirst().value());
     }
 
     @Test
     void corruptedPayloadAndMissingObjectRaiseKafkaExceptionFromConsumerPoll() throws Exception {
-        String topic = createUniqueTopic("orders.corrupt");
-        byte[] largePayload = filledBytes('C', 4096);
+        var topic = createUniqueTopic("orders.corrupt");
+        var largePayload = filledBytes('C', 4096);
         produce(new ProducerRecord<>(topic, utf8("k"), largePayload));
 
-        String objectKey = "claim-checks/" + topic + "/"
+        var objectKey = "claim-checks/" + topic + "/"
                 + HexFormat.of().formatHex(ClaimCheckSupport.sha256(largePayload));
         assertTrue(store.contains(ORDERS_BUCKET, objectKey));
 
-        byte[] corrupted = largePayload.clone();
+        var corrupted = largePayload.clone();
         corrupted[0] = 'X';
         store.corrupt(ORDERS_BUCKET, objectKey, corrupted);
         assertPollRaisesKafkaException(topic, "group-corrupt-" + topic);
@@ -217,17 +213,17 @@ class ClaimCheckFilterIntegrationTest {
 
     @Test
     void oversizedValueFailsRealProducerWithRecordTooLargeException() throws Exception {
-        String topic = createUniqueTopic("orders.oversize");
-        byte[] oversize = filledBytes('O', (int) MAX_VALUE_BYTES + 1);
+        var topic = createUniqueTopic("orders.oversize");
+        var oversize = filledBytes('O', (int) MAX_VALUE_BYTES + 1);
         int putsBefore = store.putCount();
 
-        Producer<byte[], byte[]> producer = tester.producer(
+        var producer = tester.producer(
                 Serdes.ByteArray(),
                 Serdes.ByteArray(),
                 Map.of(ProducerConfig.MAX_REQUEST_SIZE_CONFIG, 2 * 1024 * 1024)
         );
 
-        ExecutionException ex = assertThrows(ExecutionException.class,
+        var ex = assertThrows(ExecutionException.class,
                 () -> producer.send(new ProducerRecord<>(topic, utf8("k"), oversize))
                         .get(10, TimeUnit.SECONDS));
         assertInstanceOf(RecordTooLargeException.class, ex.getCause());
@@ -235,7 +231,7 @@ class ClaimCheckFilterIntegrationTest {
     }
 
     private String createUniqueTopic(String prefix) throws Exception {
-        String topic = prefix + "." + UUID.randomUUID().toString().substring(0, 8);
+        var topic = prefix + "." + UUID.randomUUID().toString().substring(0, 8);
         tester.admin().createTopics(List.of(new NewTopic(topic, 1, (short) 1)))
                 .all().get(10, TimeUnit.SECONDS);
         return topic;
@@ -243,15 +239,15 @@ class ClaimCheckFilterIntegrationTest {
 
     @SafeVarargs
     private void produce(ProducerRecord<byte[], byte[]>... records) throws Exception {
-        Producer<byte[], byte[]> producer = tester.producer(Serdes.ByteArray(), Serdes.ByteArray(), Map.of());
-        for (ProducerRecord<byte[], byte[]> record : records) {
+        var producer = tester.producer(Serdes.ByteArray(), Serdes.ByteArray(), Map.of());
+        for (var record : records) {
             producer.send(record).get(10, TimeUnit.SECONDS);
         }
         producer.flush();
     }
 
     private Consumer<byte[], byte[]> subscribeViaProxy(String topic, String groupId) {
-        Consumer<byte[], byte[]> consumer = tester.consumer(
+        var consumer = tester.consumer(
                 Serdes.ByteArray(),
                 Serdes.ByteArray(),
                 Map.of(
@@ -268,12 +264,12 @@ class ClaimCheckFilterIntegrationTest {
     }
 
     private void assertPollRaisesKafkaException(String topic, String groupId) {
-        Consumer<byte[], byte[]> consumer = subscribeViaProxy(topic, groupId);
+        var consumer = subscribeViaProxy(topic, groupId);
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
         KafkaException observed = null;
         while (System.nanoTime() < deadline && observed == null) {
             try {
-                ConsumerRecords<byte[], byte[]> batch = consumer.poll(Duration.ofMillis(500));
+                var batch = consumer.poll(Duration.ofMillis(500));
                 assertEquals(0, batch.count(), "corrupted or missing object must never return envelope bytes");
             } catch (KafkaException e) {
                 observed = e;
@@ -298,11 +294,11 @@ class ClaimCheckFilterIntegrationTest {
 
     private static List<ConsumerRecord<byte[], byte[]>> pollUntilCount(
             Consumer<byte[], byte[]> consumer, int expectedCount) {
-        List<ConsumerRecord<byte[], byte[]>> collected = new ArrayList<>();
+        var collected = new ArrayList<ConsumerRecord<byte[], byte[]>>();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
         while (collected.size() < expectedCount && System.nanoTime() < deadline) {
-            ConsumerRecords<byte[], byte[]> records = consumer.poll(Duration.ofMillis(250));
-            for (ConsumerRecord<byte[], byte[]> rec : records) {
+            var records = consumer.poll(Duration.ofMillis(250));
+            for (var rec : records) {
                 collected.add(rec);
             }
         }
@@ -315,7 +311,7 @@ class ClaimCheckFilterIntegrationTest {
     }
 
     private static byte[] filledBytes(char ch, int length) {
-        byte[] bytes = new byte[length];
+        var bytes = new byte[length];
         Arrays.fill(bytes, (byte) ch);
         return bytes;
     }

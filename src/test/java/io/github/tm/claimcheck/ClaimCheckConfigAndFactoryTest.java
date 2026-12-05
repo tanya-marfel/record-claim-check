@@ -29,8 +29,6 @@ import org.junit.jupiter.params.provider.ValueSource;
 import io.netty.channel.embedded.EmbeddedChannel;
 
 import io.kroxylicious.proxy.config.ConfigParser;
-import io.kroxylicious.proxy.config.Configuration;
-import io.kroxylicious.proxy.config.NamedFilterDefinition;
 import io.kroxylicious.proxy.config.ServiceBasedPluginFactoryRegistry;
 import io.kroxylicious.proxy.filter.FilterDispatchExecutor;
 import io.kroxylicious.proxy.filter.FilterFactory;
@@ -112,7 +110,7 @@ class ClaimCheckConfigAndFactoryTest {
         assertEquals(ClaimCheckConfig.DEFAULT_THRESHOLD_BYTES, config.thresholdBytes());
         assertEquals(ClaimCheckConfig.DEFAULT_MAX_VALUE_BYTES, config.maxValueBytes());
 
-        String text = config.toString();
+        var text = config.toString();
         assertFalse(text.contains("/secret/path/mappings.yaml"));
         assertFalse(text.contains("secret-store-id"));
     }
@@ -129,7 +127,7 @@ class ClaimCheckConfigAndFactoryTest {
 
     @Test
     void rejectsInvalidBoundsAndOwnership() {
-        List<TopicOwnership> withNull = Arrays.asList(ORDERS_OWNERSHIP.getFirst(), null);
+        var withNull = Arrays.asList(ORDERS_OWNERSHIP.getFirst(), null);
 
         assertThrows(IllegalArgumentException.class, () -> configWith(null, 1024L, 4096L));
         assertThrows(IllegalArgumentException.class, () -> configWith(withNull, 1024L, 4096L));
@@ -142,10 +140,10 @@ class ClaimCheckConfigAndFactoryTest {
 
     @Test
     void parsesProxyYamlAndInitializesFilterThroughKroxyliciousPluginMechanism() throws IOException {
-        Path mappingFile = tempDir.resolve("mappings.yaml");
+        var mappingFile = tempDir.resolve("mappings.yaml");
         Files.writeString(mappingFile, VALID_MAPPINGS_YAML, StandardCharsets.UTF_8);
 
-        String proxyYaml = """
+        var proxyYaml = """
                 virtualClusters:
                   - name: demo
                     targetCluster:
@@ -172,11 +170,11 @@ class ClaimCheckConfigAndFactoryTest {
                   - claim-check
                 """.formatted(mappingFile);
 
-        Configuration configuration = new ConfigParser().parseConfiguration(proxyYaml);
-        NamedFilterDefinition filterDef = configuration.filterDefinitions().getFirst();
+        var configuration = new ConfigParser().parseConfiguration(proxyYaml);
+        var filterDef = configuration.filterDefinitions().getFirst();
         assertEquals("ClaimCheck", filterDef.type());
 
-        ClaimCheckConfig parsedConfig = assertInstanceOf(ClaimCheckConfig.class, filterDef.config());
+        var parsedConfig = assertInstanceOf(ClaimCheckConfig.class, filterDef.config());
         assertEquals("FileMappingSource", parsedConfig.mappingSource());
         assertInstanceOf(FileMappingSourceConfig.class, parsedConfig.mappingSourceConfig());
         assertEquals("InMemoryObjectStore", parsedConfig.objectStore());
@@ -184,11 +182,11 @@ class ClaimCheckConfigAndFactoryTest {
         assertEquals(2048L, parsedConfig.thresholdBytes());
         assertEquals(65536L, parsedConfig.maxValueBytes());
 
-        FilterFactoryContext context = serviceLoaderContext();
-        ClaimCheck factory = assertInstanceOf(ClaimCheck.class,
+        var context = serviceLoaderContext();
+        var factory = assertInstanceOf(ClaimCheck.class,
                 context.pluginInstance(FilterFactory.class, "ClaimCheck"));
 
-        ClaimCheck.Resources resources = factory.initialize(context, parsedConfig);
+        var resources = factory.initialize(context, parsedConfig);
         try {
             assertNotNull(factory.createFilter(context, resources));
             assertEquals(1, resources.resolver().currentSnapshot().mappingsById().size());
@@ -200,19 +198,19 @@ class ClaimCheckConfigAndFactoryTest {
 
     @Test
     void unknownPluginNamesFailStartupAndListKnownNames() {
-        FilterFactoryContext context = serviceLoaderContext();
+        var context = serviceLoaderContext();
         var factory = new ClaimCheck();
 
         var badMapping = new ClaimCheckConfig(
                 "UnknownMappingSource", null, "InMemoryObjectStore", null, ORDERS_OWNERSHIP, 1024L, 4096L);
-        UnknownPluginInstanceException mappingEx = assertThrows(
+        var mappingEx = assertThrows(
                 UnknownPluginInstanceException.class, () -> factory.initialize(context, badMapping));
         assertTrue(mappingEx.getMessage().contains("FileMappingSource"));
 
         var badStore = new ClaimCheckConfig(
                 "FileMappingSource", new FileMappingSourceConfig("/tmp/unused.yaml"),
                 "UnknownObjectStore", null, ORDERS_OWNERSHIP, 1024L, 4096L);
-        UnknownPluginInstanceException storeEx = assertThrows(
+        var storeEx = assertThrows(
                 UnknownPluginInstanceException.class, () -> factory.initialize(context, badStore));
         assertTrue(storeEx.getMessage().contains("InMemoryObjectStore"));
     }
@@ -220,7 +218,7 @@ class ClaimCheckConfigAndFactoryTest {
     @Test
     void closesMappingSourceWhenObjectStoreInitializationFails() {
         var sourceClosed = new AtomicBoolean(false);
-        FilterFactoryContext context = fakeContext(
+        var context = fakeContext(
                 cfg -> stubMappingSource(() -> sourceClosed.set(true)),
                 cfg -> {
                     throw new IllegalStateException("object store init failed");
@@ -237,7 +235,7 @@ class ClaimCheckConfigAndFactoryTest {
     @Test
     void closeReleasesBothResolverAndObjectStoreEvenWhenFirstCloseThrows() {
         var storeClosed = new AtomicBoolean(false);
-        FilterFactoryContext context = fakeContext(
+        var context = fakeContext(
                 cfg -> stubMappingSource(() -> {
                     throw new IllegalStateException("mapping source close failed");
                 }),
@@ -247,7 +245,7 @@ class ClaimCheckConfigAndFactoryTest {
         var factory = new ClaimCheck();
         var config = new ClaimCheckConfig(
                 "FakeMapping", null, "FakeStore", null, ORDERS_OWNERSHIP, 1024L, 4096L);
-        ClaimCheck.Resources resources = factory.initialize(context, config);
+        var resources = factory.initialize(context, config);
 
         assertThrows(IllegalStateException.class, () -> factory.close(resources));
         assertTrue(storeClosed.get());

@@ -37,7 +37,6 @@ import io.github.tm.claimcheck.envelope.ClaimCheckEnvelope;
 import io.github.tm.claimcheck.envelope.EnvelopeCodec;
 import io.github.tm.claimcheck.envelope.InvalidEnvelopeException;
 import io.github.tm.claimcheck.mapping.FetchResolution;
-import io.github.tm.claimcheck.mapping.StorageMapping;
 import io.github.tm.claimcheck.mapping.StorageResolver;
 import io.github.tm.claimcheck.spi.ObjectStore;
 import io.github.tm.claimcheck.spi.ObjectStoreException;
@@ -77,12 +76,12 @@ final class FetchRestorer {
             FetchResponseData response,
             FilterContext context
     ) {
-        List<PartitionPlan> plans = scanResponse(response);
+        var plans = scanResponse(response);
         if (plans.isEmpty()) {
             return context.forwardResponse(header, response);
         }
 
-        Set<Uuid> neededTopicIds = collectUnresolvedTopicIds(plans);
+        var neededTopicIds = collectUnresolvedTopicIds(plans);
         if (neededTopicIds.isEmpty()) {
             return processPlans(header, response, plans, TopicNameMapping.EMPTY, context);
         }
@@ -91,9 +90,9 @@ final class FetchRestorer {
     }
 
     private List<PartitionPlan> scanResponse(FetchResponseData response) {
-        List<PartitionPlan> plans = new ArrayList<>();
-        for (FetchResponseData.FetchableTopicResponse topicResponse : response.responses()) {
-            for (FetchResponseData.PartitionData partitionData : topicResponse.partitions()) {
+        var plans = new ArrayList<PartitionPlan>();
+        for (var topicResponse : response.responses()) {
+            for (var partitionData : topicResponse.partitions()) {
                 if (partitionData.errorCode() != Errors.NONE.code()) {
                     continue;
                 }
@@ -133,7 +132,7 @@ final class FetchRestorer {
             return;
         }
 
-        ClaimCheckEnvelope envelope = decoded.get();
+        var envelope = decoded.get();
         if (envelope.originalSize() > maxValueBytes) {
             plan.fail(Errors.CORRUPT_MESSAGE);
             LOGGER.warn("Envelope originalSize exceeds maxValueBytes topic={} partition={} size={}",
@@ -150,7 +149,7 @@ final class FetchRestorer {
             TopicNameMapping topicNames,
             FilterContext context
     ) {
-        List<DownloadTask> downloadTasks = resolveDownloads(plans, topicNames);
+        var downloadTasks = resolveDownloads(plans, topicNames);
         if (downloadTasks.isEmpty()) {
             applyPlans(plans, context);
             return context.forwardResponse(header, response);
@@ -163,8 +162,8 @@ final class FetchRestorer {
     }
 
     private List<DownloadTask> resolveDownloads(List<PartitionPlan> plans, TopicNameMapping topicNames) {
-        List<DownloadTask> allTasks = new ArrayList<>();
-        for (PartitionPlan plan : plans) {
+        var allTasks = new ArrayList<DownloadTask>();
+        for (var plan : plans) {
             if (plan.isFailed()) {
                 continue;
             }
@@ -178,7 +177,7 @@ final class FetchRestorer {
             TopicNameMapping topicNames,
             List<DownloadTask> allTasks
     ) {
-        String topicName = ClaimCheckSupport.resolveTopicName(
+        var topicName = ClaimCheckSupport.resolveTopicName(
                 plan.topicResponse.topic(), plan.topicResponse.topicId(), topicNames);
         if (topicName == null) {
             plan.fail(Errors.UNKNOWN_SERVER_ERROR);
@@ -187,9 +186,9 @@ final class FetchRestorer {
         }
         plan.resolvedTopic = topicName;
 
-        List<DownloadTask> partitionTasks = new ArrayList<>(plan.envelopes.size());
-        for (EnvelopeRef ref : plan.envelopes) {
-            Optional<DownloadTask> task = resolveEnvelopeTask(plan, topicName, ref);
+        var partitionTasks = new ArrayList<DownloadTask>(plan.envelopes.size());
+        for (var ref : plan.envelopes) {
+            var task = resolveEnvelopeTask(plan, topicName, ref);
             if (task.isEmpty()) {
                 return;
             }
@@ -199,7 +198,7 @@ final class FetchRestorer {
     }
 
     private Optional<DownloadTask> resolveEnvelopeTask(PartitionPlan plan, String topicName, EnvelopeRef ref) {
-        ClaimCheckEnvelope envelope = ref.envelope;
+        var envelope = ref.envelope;
         return switch (resolver.resolveForFetch(topicName, envelope.storageId())) {
             case FetchResolution.UnknownStorageId(var ignored) -> {
                 plan.fail(Errors.UNKNOWN_SERVER_ERROR);
@@ -215,7 +214,7 @@ final class FetchRestorer {
                         envelope.originalSize(), ClaimCheckSupport.digestPrefix(envelope.sha256()));
                 yield Optional.empty();
             }
-            case FetchResolution.Found(StorageMapping mapping) -> Optional.of(new DownloadTask(
+            case FetchResolution.Found(var mapping) -> Optional.of(new DownloadTask(
                     plan,
                     ref.recordIndex,
                     envelope,
@@ -243,7 +242,7 @@ final class FetchRestorer {
     }
 
     private void recordDownloadFailure(DownloadTask task, Throwable throwable) {
-        Errors error = mapStoreFailure(throwable);
+        var error = mapStoreFailure(throwable);
         task.plan.fail(error);
         LOGGER.warn("Object store download failed topic={} partition={} size={} digestPrefix={} reason={} error={}",
                 task.plan.resolvedTopic, task.plan.partitionIndex(),
@@ -267,13 +266,13 @@ final class FetchRestorer {
     }
 
     private void applyPlans(List<PartitionPlan> plans, FilterContext context) {
-        for (PartitionPlan plan : plans) {
+        for (var plan : plans) {
             if (plan.isFailed()) {
                 plan.partitionData.setErrorCode(plan.error.code());
                 plan.partitionData.setRecords(MemoryRecords.EMPTY);
             } else if (!plan.restoredValues.isEmpty()) {
                 long estimatedBytes = (long) plan.memoryRecords.sizeInBytes() + plan.restoredBytesTotal;
-                MemoryRecords rewritten = RecordValueRewriter.replaceValues(
+                var rewritten = RecordValueRewriter.replaceValues(
                         plan.memoryRecords, plan.restoredValues, estimatedBytes, context);
                 plan.partitionData.setRecords(rewritten);
             }
@@ -287,7 +286,7 @@ final class FetchRestorer {
     }
 
     private static Errors mapStoreFailure(Throwable throwable) {
-        Throwable cause = ClaimCheckSupport.unwrap(throwable);
+        var cause = ClaimCheckSupport.unwrap(throwable);
         if (cause instanceof ObjectStoreException storeException
                 && storeException.reason() == ObjectStoreException.Reason.NOT_FOUND) {
             return Errors.CORRUPT_MESSAGE;
@@ -296,8 +295,8 @@ final class FetchRestorer {
     }
 
     private static Set<Uuid> collectUnresolvedTopicIds(List<PartitionPlan> plans) {
-        Set<Uuid> ids = new LinkedHashSet<>();
-        for (PartitionPlan plan : plans) {
+        var ids = new LinkedHashSet<Uuid>();
+        for (var plan : plans) {
             if (!plan.isFailed()
                     && ClaimCheckSupport.needsTopicNameLookup(plan.topicResponse.topic(), plan.topicResponse.topicId())) {
                 ids.add(plan.topicResponse.topicId());

@@ -73,7 +73,7 @@ final class ClaimCheckSupport {
     }
 
     static byte[] copyBytes(ByteBuffer buffer) {
-        byte[] bytes = new byte[buffer.remaining()];
+        var bytes = new byte[buffer.remaining()];
         buffer.duplicate().get(bytes);
         return bytes;
     }
@@ -140,8 +140,8 @@ final class ClaimCheckSupport {
             Function<T, CompletionStage<Boolean>> step
     ) {
         for (int i = startIndex; i < items.size(); i++) {
-            CompletionStage<Boolean> stage = step.apply(items.get(i));
-            Boolean completedNow = getIfCompletedNormally(stage);
+            var stage = step.apply(items.get(i));
+            var completedNow = getIfCompletedNormally(stage);
             if (completedNow != null) {
                 if (!completedNow) {
                     return CompletableFuture.completedStage(null);
@@ -160,7 +160,7 @@ final class ClaimCheckSupport {
         if (!(stage instanceof CompletableFuture<?>)) {
             return null;
         }
-        CompletableFuture<Boolean> future = stage.toCompletableFuture();
+        var future = stage.toCompletableFuture();
         if (!future.isDone() || future.isCompletedExceptionally()) {
             return null;
         }
@@ -168,7 +168,7 @@ final class ClaimCheckSupport {
     }
 
     static Throwable unwrap(Throwable throwable) {
-        Throwable current = throwable;
+        var current = throwable;
         while ((current instanceof CompletionException || current instanceof ExecutionException)
                 && current.getCause() != null) {
             current = current.getCause();
@@ -177,7 +177,7 @@ final class ClaimCheckSupport {
     }
 
     static String failureReason(Throwable throwable) {
-        Throwable cause = unwrap(throwable);
+        var cause = unwrap(throwable);
         if (cause instanceof ObjectStoreException storeException) {
             return storeException.reason().name();
         }

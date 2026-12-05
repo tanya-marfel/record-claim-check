@@ -78,7 +78,7 @@ final class ProduceOffloader {
             ProduceRequestData request,
             FilterContext context
     ) {
-        Set<Uuid> unresolvedTopicIds = collectUnresolvedTopicIds(request);
+        var unresolvedTopicIds = collectUnresolvedTopicIds(request);
         if (unresolvedTopicIds.isEmpty()) {
             return process(header, request, TopicNameMapping.EMPTY, context);
         }
@@ -92,7 +92,7 @@ final class ProduceOffloader {
             TopicNameMapping topicNames,
             FilterContext context
     ) {
-        RequestPlan plan = buildRequestPlan(request, topicNames);
+        var plan = buildRequestPlan(request, topicNames);
         if (plan.hasErrors()) {
             return CompletableFuture.completedStage(buildFailureResult(header, request, plan.partitionErrors, context));
         }
@@ -105,7 +105,7 @@ final class ProduceOffloader {
 
     private RequestPlan buildRequestPlan(ProduceRequestData request, TopicNameMapping topicNames) {
         var plan = new RequestPlan();
-        for (ProduceRequestData.TopicProduceData topicData : request.topicData()) {
+        for (var topicData : request.topicData()) {
             planTopic(topicData, topicNames, plan);
         }
         return plan;
@@ -116,7 +116,7 @@ final class ProduceOffloader {
             TopicNameMapping topicNames,
             RequestPlan requestPlan
     ) {
-        String topicName = ClaimCheckSupport.resolveTopicName(topicData.name(), topicData.topicId(), topicNames);
+        var topicName = ClaimCheckSupport.resolveTopicName(topicData.name(), topicData.topicId(), topicNames);
         if (topicName == null) {
             failAllPartitions(topicData, Errors.REQUEST_TIMED_OUT, requestPlan.partitionErrors);
             LOGGER.warn("Failed to resolve topicId on produce; failing affected partitions");
@@ -131,7 +131,7 @@ final class ProduceOffloader {
                 failAllPartitions(topicData, Errors.REQUEST_TIMED_OUT, requestPlan.partitionErrors);
                 LOGGER.warn("Conflicting active mappings for topic={}; failing produce", topicName);
             }
-            case ProduceResolution.Found(StorageMapping mapping) ->
+            case ProduceResolution.Found(var mapping) ->
                     planMappedTopic(topicData, topicName, mapping, requestPlan);
         }
     }
@@ -148,7 +148,7 @@ final class ProduceOffloader {
         var topic = new MappedTopic(
                 topicData, topicName, mapping, ClaimCheckSupport.toStorageTarget(mapping, topicName), effectiveThreshold);
 
-        for (ProduceRequestData.PartitionProduceData partitionData : topicData.partitionData()) {
+        for (var partitionData : topicData.partitionData()) {
             ClaimCheckSupport.nonEmptyMemoryRecords(partitionData.records()).ifPresent(memoryRecords ->
                     planPartition(topic, partitionData, memoryRecords, requestPlan));
         }
@@ -188,10 +188,10 @@ final class ProduceOffloader {
             return;
         }
 
-        byte[] valueBytes = ClaimCheckSupport.copyBytes(valueBuf);
-        byte[] digest = ClaimCheckSupport.sha256(valueBytes);
-        byte[] encodedEnvelope = envelopeCodec.encode(new ClaimCheckEnvelope(size, digest, topic.mapping().name()));
-        String objectKey = ClaimCheckSupport.deriveObjectKey(topic.mapping(), plan.topic, digest);
+        var valueBytes = ClaimCheckSupport.copyBytes(valueBuf);
+        var digest = ClaimCheckSupport.sha256(valueBytes);
+        var encodedEnvelope = envelopeCodec.encode(new ClaimCheckEnvelope(size, digest, topic.mapping().name()));
+        var objectKey = ClaimCheckSupport.deriveObjectKey(topic.mapping(), plan.topic, digest);
         plan.uploads.add(new UploadTask(plan, recordIndex, topic.target(), objectKey, valueBytes, encodedEnvelope, digest));
     }
 
@@ -224,8 +224,8 @@ final class ProduceOffloader {
         if (plan.hasErrors()) {
             return buildFailureResult(header, request, plan.partitionErrors, context);
         }
-        for (PartitionPlan partitionPlan : plan.partitionPlans) {
-            MemoryRecords rewritten = RecordValueRewriter.replaceValues(
+        for (var partitionPlan : plan.partitionPlans) {
+            var rewritten = RecordValueRewriter.replaceValues(
                     partitionPlan.memoryRecords,
                     partitionPlan.replacements,
                     partitionPlan.memoryRecords.sizeInBytes(),
@@ -257,12 +257,12 @@ final class ProduceOffloader {
             Map<PartitionKey, Errors> partitionErrors
     ) {
         var response = new ProduceResponseData();
-        for (ProduceRequestData.TopicProduceData topicData : request.topicData()) {
+        for (var topicData : request.topicData()) {
             var topicResponse = new ProduceResponseData.TopicProduceResponse()
                     .setName(topicData.name())
                     .setTopicId(topicData.topicId());
-            for (ProduceRequestData.PartitionProduceData partitionData : topicData.partitionData()) {
-                Errors error = partitionErrors.getOrDefault(
+            for (var partitionData : topicData.partitionData()) {
+                var error = partitionErrors.getOrDefault(
                         PartitionKey.of(topicData, partitionData),
                         Errors.REQUEST_TIMED_OUT
                 );
@@ -281,8 +281,8 @@ final class ProduceOffloader {
     }
 
     private static Set<Uuid> collectUnresolvedTopicIds(ProduceRequestData request) {
-        Set<Uuid> ids = new LinkedHashSet<>();
-        for (ProduceRequestData.TopicProduceData topicData : request.topicData()) {
+        var ids = new LinkedHashSet<Uuid>();
+        for (var topicData : request.topicData()) {
             if (ClaimCheckSupport.needsTopicNameLookup(topicData.name(), topicData.topicId())) {
                 ids.add(topicData.topicId());
             }
@@ -295,7 +295,7 @@ final class ProduceOffloader {
             Errors error,
             Map<PartitionKey, Errors> partitionErrors
     ) {
-        for (ProduceRequestData.PartitionProduceData partitionData : topicData.partitionData()) {
+        for (var partitionData : topicData.partitionData()) {
             partitionErrors.put(PartitionKey.of(topicData, partitionData), error);
         }
     }

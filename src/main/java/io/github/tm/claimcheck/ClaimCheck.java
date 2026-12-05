@@ -46,9 +46,9 @@ public final class ClaimCheck implements FilterFactory<ClaimCheckConfig, ClaimCh
         ObjectStoreFactory<?> objectStoreFactory =
                 context.pluginInstance(ObjectStoreFactory.class, config.objectStore());
 
-        MappingSource mappingSource = createMappingSource(mappingSourceFactory, config.mappingSourceConfig());
-        StorageResolver resolver = new StorageResolver(mappingSource, config.topicOwnership());
-        ObjectStore objectStore = createObjectStoreOrCloseResolver(objectStoreFactory, config.objectStoreConfig(), resolver);
+        var mappingSource = createMappingSource(mappingSourceFactory, config.mappingSourceConfig());
+        var resolver = new StorageResolver(mappingSource, config.topicOwnership());
+        var objectStore = createObjectStoreOrCloseResolver(objectStoreFactory, config.objectStoreConfig(), resolver);
 
         return new Resources(
                 resolver,
@@ -111,7 +111,7 @@ public final class ClaimCheck implements FilterFactory<ClaimCheckConfig, ClaimCh
             Function<C, R> creator
     ) {
         validatePluginConfigType(factory, rawConfig, configField);
-        R instance = creator.apply((C) rawConfig);
+        var instance = creator.apply((C) rawConfig);
         if (instance == null) {
             throw new IllegalStateException(pluginField + " plugin returned null");
         }
@@ -122,11 +122,11 @@ public final class ClaimCheck implements FilterFactory<ClaimCheckConfig, ClaimCh
         if (rawConfig == null) {
             return;
         }
-        Plugin annotation = pluginFactory.getClass().getAnnotation(Plugin.class);
+        var annotation = pluginFactory.getClass().getAnnotation(Plugin.class);
         if (annotation == null) {
             return;
         }
-        Class<?> expectedType = annotation.configType();
+        var expectedType = annotation.configType();
         if (expectedType != Void.class && !expectedType.isInstance(rawConfig)) {
             throw new IllegalArgumentException(fieldName + " does not match expected plugin config type "
                     + expectedType.getSimpleName());
@@ -135,7 +135,7 @@ public final class ClaimCheck implements FilterFactory<ClaimCheckConfig, ClaimCh
 
     private static void closeAll(AutoCloseable... closeables) {
         RuntimeException failure = null;
-        for (AutoCloseable closeable : closeables) {
+        for (var closeable : closeables) {
             if (closeable == null) {
                 continue;
             }

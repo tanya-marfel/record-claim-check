@@ -69,7 +69,7 @@ public class EnvelopeCodec {
         if (!startsWithMagic(value)) {
             return Optional.empty();
         }
-        byte[] bytes = new byte[value.remaining()];
+        var bytes = new byte[value.remaining()];
         value.duplicate().get(bytes);
         return decode(bytes);
     }

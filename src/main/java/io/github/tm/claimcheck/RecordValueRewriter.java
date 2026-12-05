@@ -60,7 +60,7 @@ final class RecordValueRewriter {
 
         @Override
         public void init(Integer recordIndex, Record record) {
-            byte[] bytes = recordIndex != null ? replacements.get(recordIndex) : null;
+            var bytes = recordIndex != null ? replacements.get(recordIndex) : null;
             this.currentReplacement = bytes != null ? ByteBuffer.wrap(bytes) : null;
         }
 
