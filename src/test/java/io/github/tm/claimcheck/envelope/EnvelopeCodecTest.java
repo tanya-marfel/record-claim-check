@@ -13,6 +13,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.stream.IntStream;
@@ -144,6 +145,28 @@ public class EnvelopeCodecTest {
     void recordRejectsTooLongStorageId(int length) {
         assertThrows(InvalidEnvelopeException.class,
                 () -> new ClaimCheckEnvelope(1, digest(), "a".repeat(length)));
+    }
+
+    @Test
+    void decodeBufferDecodesSliceWithoutMutatingPositionOrLimit() {
+        byte[] padded = new byte[ORDERS_ENVELOPE.length + 5];
+        System.arraycopy(ORDERS_ENVELOPE, 0, padded, 3, ORDERS_ENVELOPE.length);
+        ByteBuffer slice = ByteBuffer.wrap(padded, 3, ORDERS_ENVELOPE.length);
+
+        ClaimCheckEnvelope decoded = codec.decodeBuffer(slice).orElseThrow();
+        assertEquals(new ClaimCheckEnvelope(10, digest(), "orders"), decoded);
+        assertEquals(3, slice.position());
+        assertEquals(3 + ORDERS_ENVELOPE.length, slice.limit());
+    }
+
+    @Test
+    void decodeBufferReturnsEmptyForNullAndNonMagicAndThrowsOnMalformed() {
+        assertTrue(codec.decodeBuffer(null).isEmpty());
+        assertTrue(codec.decodeBuffer(ByteBuffer.wrap(new byte[0])).isEmpty());
+        assertTrue(codec.decodeBuffer(ByteBuffer.wrap("ordinary".getBytes(StandardCharsets.UTF_8))).isEmpty());
+
+        ByteBuffer malformed = ByteBuffer.wrap(new byte[] {'K', 'R', 'C', '1', 0x09});
+        assertThrows(InvalidEnvelopeException.class, () -> codec.decodeBuffer(malformed));
     }
 
 }

@@ -14,8 +14,12 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -43,6 +47,7 @@ import io.github.tm.claimcheck.spi.MappingSourceFactory;
 import io.github.tm.claimcheck.spi.ObjectStore;
 import io.github.tm.claimcheck.spi.ObjectStoreFactory;
 import io.github.tm.claimcheck.spi.RawStorageMapping;
+import io.github.tm.claimcheck.spi.StorageTarget;
 import io.github.tm.claimcheck.store.InMemoryObjectStore;
 import io.github.tm.claimcheck.store.InMemoryObjectStoreConfig;
 
@@ -54,6 +59,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ClaimCheckConfigAndFactoryTest {
+
+    private static final List<TopicOwnership> ORDERS_OWNERSHIP =
+            List.of(new TopicOwnership("team-orders", List.of("orders.*")));
 
     private static final String VALID_MAPPINGS_YAML = """
             - apiVersion: claimcheck.example.com/v1alpha1
@@ -75,6 +83,20 @@ class ClaimCheckConfigAndFactoryTest {
     @TempDir
     Path tempDir;
 
+    private EmbeddedChannel channel;
+
+    @BeforeEach
+    void setUp() {
+        channel = new EmbeddedChannel();
+    }
+
+    @AfterEach
+    void tearDown() {
+        if (channel != null) {
+            channel.finishAndReleaseAll();
+        }
+    }
+
     @Test
     void appliesDefaultBoundsAndRedactsPluginConfigsInToString() {
         var config = new ClaimCheckConfig(
@@ -82,7 +104,7 @@ class ClaimCheckConfigAndFactoryTest {
                 new FileMappingSourceConfig("/secret/path/mappings.yaml"),
                 "InMemoryObjectStore",
                 new InMemoryObjectStoreConfig("secret-store-id"),
-                List.of(new TopicOwnership("team-orders", List.of("orders.*"))),
+                ORDERS_OWNERSHIP,
                 null,
                 null
         );
@@ -99,30 +121,23 @@ class ClaimCheckConfigAndFactoryTest {
     @NullAndEmptySource
     @ValueSource(strings = { "   " })
     void rejectsBlankPluginNames(String blank) {
-        var ownership = List.of(new TopicOwnership("team-orders", List.of("orders.*")));
         assertThrows(IllegalArgumentException.class, () -> new ClaimCheckConfig(
-                blank, null, "InMemoryObjectStore", null, ownership, 1024L, 4096L));
+                blank, null, "InMemoryObjectStore", null, ORDERS_OWNERSHIP, 1024L, 4096L));
         assertThrows(IllegalArgumentException.class, () -> new ClaimCheckConfig(
-                "FileMappingSource", null, blank, null, ownership, 1024L, 4096L));
+                "FileMappingSource", null, blank, null, ORDERS_OWNERSHIP, 1024L, 4096L));
     }
 
     @Test
     void rejectsInvalidBoundsAndOwnership() {
-        var ownership = List.of(new TopicOwnership("team-orders", List.of("orders.*")));
+        List<TopicOwnership> withNull = Arrays.asList(ORDERS_OWNERSHIP.getFirst(), null);
 
-        assertThrows(IllegalArgumentException.class, () -> new ClaimCheckConfig(
-                "FileMappingSource", null, "InMemoryObjectStore", null, null, 1024L, 4096L));
-        assertThrows(IllegalArgumentException.class, () -> new ClaimCheckConfig(
-                "FileMappingSource", null, "InMemoryObjectStore", null,
-                Arrays.asList(new TopicOwnership("team-orders", List.of("orders.*")), null), 1024L, 4096L));
-        assertThrows(IllegalArgumentException.class, () -> new ClaimCheckConfig(
-                "FileMappingSource", null, "InMemoryObjectStore", null, ownership, 0L, 4096L));
-        assertThrows(IllegalArgumentException.class, () -> new ClaimCheckConfig(
-                "FileMappingSource", null, "InMemoryObjectStore", null, ownership, -1L, 4096L));
-        assertThrows(IllegalArgumentException.class, () -> new ClaimCheckConfig(
-                "FileMappingSource", null, "InMemoryObjectStore", null, ownership, 4096L, 2048L));
-        assertThrows(IllegalArgumentException.class, () -> new ClaimCheckConfig(
-                "FileMappingSource", null, "InMemoryObjectStore", null, ownership, 1024L, (long) Integer.MAX_VALUE + 1));
+        assertThrows(IllegalArgumentException.class, () -> configWith(null, 1024L, 4096L));
+        assertThrows(IllegalArgumentException.class, () -> configWith(withNull, 1024L, 4096L));
+        assertThrows(IllegalArgumentException.class, () -> configWith(ORDERS_OWNERSHIP, 0L, 4096L));
+        assertThrows(IllegalArgumentException.class, () -> configWith(ORDERS_OWNERSHIP, -1L, 4096L));
+        assertThrows(IllegalArgumentException.class, () -> configWith(ORDERS_OWNERSHIP, 4096L, 2048L));
+        assertThrows(IllegalArgumentException.class,
+                () -> configWith(ORDERS_OWNERSHIP, 1024L, (long) Integer.MAX_VALUE + 1));
     }
 
     @Test
@@ -157,8 +172,7 @@ class ClaimCheckConfigAndFactoryTest {
                   - claim-check
                 """.formatted(mappingFile);
 
-        var parser = new ConfigParser();
-        Configuration configuration = parser.parseConfiguration(proxyYaml);
+        Configuration configuration = new ConfigParser().parseConfiguration(proxyYaml);
         NamedFilterDefinition filterDef = configuration.filterDefinitions().getFirst();
         assertEquals("ClaimCheck", filterDef.type());
 
@@ -170,184 +184,151 @@ class ClaimCheckConfigAndFactoryTest {
         assertEquals(2048L, parsedConfig.thresholdBytes());
         assertEquals(65536L, parsedConfig.maxValueBytes());
 
-        var channel = new EmbeddedChannel();
-        try {
-            var context = new NettyFilterContext(channel.eventLoop(), new ServiceBasedPluginFactoryRegistry());
-            FilterFactory<?, ?> loaded = context.pluginInstance(FilterFactory.class, "ClaimCheck");
-            ClaimCheck factory = assertInstanceOf(ClaimCheck.class, loaded);
+        FilterFactoryContext context = serviceLoaderContext();
+        ClaimCheck factory = assertInstanceOf(ClaimCheck.class,
+                context.pluginInstance(FilterFactory.class, "ClaimCheck"));
 
-            ClaimCheck.Resources resources = factory.initialize(context, parsedConfig);
-            try {
-                assertNotNull(factory.createFilter(context, resources));
-                assertEquals(1, resources.resolver().currentSnapshot().mappingsById().size());
-            } finally {
-                factory.close(resources);
-            }
-            assertTrue(((InMemoryObjectStore.Handle) resources.objectStore()).isClosed());
+        ClaimCheck.Resources resources = factory.initialize(context, parsedConfig);
+        try {
+            assertNotNull(factory.createFilter(context, resources));
+            assertEquals(1, resources.resolver().currentSnapshot().mappingsById().size());
         } finally {
-            channel.finishAndReleaseAll();
+            factory.close(resources);
         }
+        assertTrue(((InMemoryObjectStore.Handle) resources.objectStore()).isClosed());
     }
 
     @Test
     void unknownPluginNamesFailStartupAndListKnownNames() {
-        var channel = new EmbeddedChannel();
-        try {
-            var context = new NettyFilterContext(channel.eventLoop(), new ServiceBasedPluginFactoryRegistry());
-            var factory = new ClaimCheck();
-            var ownership = List.of(new TopicOwnership("team-orders", List.of("orders.*")));
+        FilterFactoryContext context = serviceLoaderContext();
+        var factory = new ClaimCheck();
 
-            var badMapping = new ClaimCheckConfig(
-                    "UnknownMappingSource", null, "InMemoryObjectStore", null, ownership, 1024L, 4096L);
-            UnknownPluginInstanceException mappingEx = assertThrows(
-                    UnknownPluginInstanceException.class,
-                    () -> factory.initialize(context, badMapping)
-            );
-            assertTrue(mappingEx.getMessage().contains("FileMappingSource"));
+        var badMapping = new ClaimCheckConfig(
+                "UnknownMappingSource", null, "InMemoryObjectStore", null, ORDERS_OWNERSHIP, 1024L, 4096L);
+        UnknownPluginInstanceException mappingEx = assertThrows(
+                UnknownPluginInstanceException.class, () -> factory.initialize(context, badMapping));
+        assertTrue(mappingEx.getMessage().contains("FileMappingSource"));
 
-            var badStore = new ClaimCheckConfig(
-                    "FileMappingSource", new FileMappingSourceConfig("/tmp/unused.yaml"),
-                    "UnknownObjectStore", null, ownership, 1024L, 4096L);
-            UnknownPluginInstanceException storeEx = assertThrows(
-                    UnknownPluginInstanceException.class,
-                    () -> factory.initialize(context, badStore)
-            );
-            assertTrue(storeEx.getMessage().contains("InMemoryObjectStore"));
-        } finally {
-            channel.finishAndReleaseAll();
-        }
+        var badStore = new ClaimCheckConfig(
+                "FileMappingSource", new FileMappingSourceConfig("/tmp/unused.yaml"),
+                "UnknownObjectStore", null, ORDERS_OWNERSHIP, 1024L, 4096L);
+        UnknownPluginInstanceException storeEx = assertThrows(
+                UnknownPluginInstanceException.class, () -> factory.initialize(context, badStore));
+        assertTrue(storeEx.getMessage().contains("InMemoryObjectStore"));
     }
 
     @Test
     void closesMappingSourceWhenObjectStoreInitializationFails() {
         var sourceClosed = new AtomicBoolean(false);
-        var channel = new EmbeddedChannel();
-        try {
-            FilterFactoryContext context = new FilterFactoryContext() {
-                @Override
-                public FilterDispatchExecutor filterDispatchExecutor() {
-                    return NettyFilterDispatchExecutor.eventLoopExecutor(channel.eventLoop());
+        FilterFactoryContext context = fakeContext(
+                cfg -> stubMappingSource(() -> sourceClosed.set(true)),
+                cfg -> {
+                    throw new IllegalStateException("object store init failed");
                 }
+        );
 
-                @Override
-                @SuppressWarnings("unchecked")
-                public <P> P pluginInstance(Class<P> pluginClass, String implementationName) {
-                    if (pluginClass == MappingSourceFactory.class) {
-                        MappingSourceFactory<Object> msf = cfg -> new MappingSource() {
-                            @Override
-                            public List<RawStorageMapping> load() {
-                                return List.of();
-                            }
+        var config = new ClaimCheckConfig(
+                "FakeMapping", null, "FailingStore", null, ORDERS_OWNERSHIP, 1024L, 4096L);
 
-                            @Override
-                            public void watch(MappingChangeListener listener) {
-                            }
-
-                            @Override
-                            public void close() {
-                                sourceClosed.set(true);
-                            }
-                        };
-                        return (P) msf;
-                    }
-                    if (pluginClass == ObjectStoreFactory.class) {
-                        ObjectStoreFactory<Object> osf = cfg -> {
-                            throw new IllegalStateException("object store init failed");
-                        };
-                        return (P) osf;
-                    }
-                    throw new UnknownPluginInstanceException("unknown");
-                }
-
-                @Override
-                public <P> Set<String> pluginImplementationNames(Class<P> pluginClass) {
-                    return Set.of();
-                }
-            };
-
-            var config = new ClaimCheckConfig(
-                    "FakeMapping", null, "FailingStore", null,
-                    List.of(new TopicOwnership("team-orders", List.of("orders.*"))), 1024L, 4096L);
-
-            assertThrows(IllegalStateException.class, () -> new ClaimCheck().initialize(context, config));
-            assertTrue(sourceClosed.get());
-        } finally {
-            channel.finishAndReleaseAll();
-        }
+        assertThrows(IllegalStateException.class, () -> new ClaimCheck().initialize(context, config));
+        assertTrue(sourceClosed.get());
     }
 
     @Test
     void closeReleasesBothResolverAndObjectStoreEvenWhenFirstCloseThrows() {
         var storeClosed = new AtomicBoolean(false);
-        var channel = new EmbeddedChannel();
-        try {
-            FilterFactoryContext context = new FilterFactoryContext() {
-                @Override
-                public FilterDispatchExecutor filterDispatchExecutor() {
-                    return NettyFilterDispatchExecutor.eventLoopExecutor(channel.eventLoop());
+        FilterFactoryContext context = fakeContext(
+                cfg -> stubMappingSource(() -> {
+                    throw new IllegalStateException("mapping source close failed");
+                }),
+                cfg -> stubObjectStore(() -> storeClosed.set(true))
+        );
+
+        var factory = new ClaimCheck();
+        var config = new ClaimCheckConfig(
+                "FakeMapping", null, "FakeStore", null, ORDERS_OWNERSHIP, 1024L, 4096L);
+        ClaimCheck.Resources resources = factory.initialize(context, config);
+
+        assertThrows(IllegalStateException.class, () -> factory.close(resources));
+        assertTrue(storeClosed.get());
+    }
+
+    private static ClaimCheckConfig configWith(
+            List<TopicOwnership> ownership,
+            Long thresholdBytes,
+            Long maxValueBytes
+    ) {
+        return new ClaimCheckConfig(
+                "FileMappingSource", null, "InMemoryObjectStore", null, ownership, thresholdBytes, maxValueBytes);
+    }
+
+    private FilterFactoryContext serviceLoaderContext() {
+        return new NettyFilterContext(channel.eventLoop(), new ServiceBasedPluginFactoryRegistry());
+    }
+
+    private FilterFactoryContext fakeContext(
+            MappingSourceFactory<Object> mappingSourceFactory,
+            ObjectStoreFactory<Object> objectStoreFactory
+    ) {
+        return new FilterFactoryContext() {
+            @Override
+            public FilterDispatchExecutor filterDispatchExecutor() {
+                return NettyFilterDispatchExecutor.eventLoopExecutor(channel.eventLoop());
+            }
+
+            @Override
+            @SuppressWarnings("unchecked")
+            public <P> P pluginInstance(Class<P> pluginClass, String implementationName) {
+                if (pluginClass == MappingSourceFactory.class) {
+                    return (P) mappingSourceFactory;
                 }
-
-                @Override
-                @SuppressWarnings("unchecked")
-                public <P> P pluginInstance(Class<P> pluginClass, String implementationName) {
-                    if (pluginClass == MappingSourceFactory.class) {
-                        MappingSourceFactory<Object> msf = cfg -> new MappingSource() {
-                            @Override
-                            public List<RawStorageMapping> load() {
-                                return List.of();
-                            }
-
-                            @Override
-                            public void watch(MappingChangeListener listener) {
-                            }
-
-                            @Override
-                            public void close() {
-                                throw new IllegalStateException("mapping source close failed");
-                            }
-                        };
-                        return (P) msf;
-                    }
-                    if (pluginClass == ObjectStoreFactory.class) {
-                        ObjectStoreFactory<Object> osf = cfg -> new ObjectStore() {
-                            @Override
-                            public java.util.concurrent.CompletionStage<Void> put(
-                                    io.github.tm.claimcheck.spi.StorageTarget target, String objectKey, byte[] value) {
-                                return java.util.concurrent.CompletableFuture.completedStage(null);
-                            }
-
-                            @Override
-                            public java.util.concurrent.CompletionStage<byte[]> get(
-                                    io.github.tm.claimcheck.spi.StorageTarget target, String objectKey) {
-                                return java.util.concurrent.CompletableFuture.completedStage(new byte[0]);
-                            }
-
-                            @Override
-                            public void close() {
-                                storeClosed.set(true);
-                            }
-                        };
-                        return (P) osf;
-                    }
-                    throw new UnknownPluginInstanceException("unknown");
+                if (pluginClass == ObjectStoreFactory.class) {
+                    return (P) objectStoreFactory;
                 }
+                throw new UnknownPluginInstanceException("unknown plugin: " + pluginClass.getName());
+            }
 
-                @Override
-                public <P> Set<String> pluginImplementationNames(Class<P> pluginClass) {
-                    return Set.of();
-                }
-            };
+            @Override
+            public <P> Set<String> pluginImplementationNames(Class<P> pluginClass) {
+                return Set.of();
+            }
+        };
+    }
 
-            var factory = new ClaimCheck();
-            var config = new ClaimCheckConfig(
-                    "FakeMapping", null, "FakeStore", null,
-                    List.of(new TopicOwnership("team-orders", List.of("orders.*"))), 1024L, 4096L);
-            ClaimCheck.Resources resources = factory.initialize(context, config);
+    private static MappingSource stubMappingSource(Runnable onClose) {
+        return new MappingSource() {
+            @Override
+            public List<RawStorageMapping> load() {
+                return List.of();
+            }
 
-            assertThrows(IllegalStateException.class, () -> factory.close(resources));
-            assertTrue(storeClosed.get());
-        } finally {
-            channel.finishAndReleaseAll();
-        }
+            @Override
+            public void watch(MappingChangeListener listener) {
+            }
+
+            @Override
+            public void close() {
+                onClose.run();
+            }
+        };
+    }
+
+    private static ObjectStore stubObjectStore(Runnable onClose) {
+        return new ObjectStore() {
+            @Override
+            public CompletionStage<Void> put(StorageTarget target, String objectKey, byte[] value) {
+                return CompletableFuture.completedStage(null);
+            }
+
+            @Override
+            public CompletionStage<byte[]> get(StorageTarget target, String objectKey) {
+                return CompletableFuture.completedStage(new byte[0]);
+            }
+
+            @Override
+            public void close() {
+                onClose.run();
+            }
+        };
     }
 }

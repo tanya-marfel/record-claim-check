@@ -8,6 +8,7 @@
 package io.github.tm.claimcheck;
 
 import java.util.List;
+import java.util.Objects;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
 
@@ -43,19 +44,13 @@ public record ClaimCheckConfig(
     public static final long DEFAULT_MAX_VALUE_BYTES = 16_777_216L;
 
     public ClaimCheckConfig {
-        if (mappingSource == null || mappingSource.isBlank()) {
-            throw new IllegalArgumentException("mappingSource must not be blank");
-        }
-        if (objectStore == null || objectStore.isBlank()) {
-            throw new IllegalArgumentException("objectStore must not be blank");
-        }
+        requireNonBlank(mappingSource, "mappingSource");
+        requireNonBlank(objectStore, "objectStore");
         if (topicOwnership == null) {
             throw new IllegalArgumentException("topicOwnership must not be null");
         }
-        for (TopicOwnership entry : topicOwnership) {
-            if (entry == null) {
-                throw new IllegalArgumentException("topicOwnership must not contain null entries");
-            }
+        if (topicOwnership.stream().anyMatch(Objects::isNull)) {
+            throw new IllegalArgumentException("topicOwnership must not contain null entries");
         }
         topicOwnership = List.copyOf(topicOwnership);
 
@@ -80,5 +75,11 @@ public record ClaimCheckConfig(
                 + ", objectStore=" + objectStore
                 + ", thresholdBytes=" + thresholdBytes
                 + ", maxValueBytes=" + maxValueBytes + "]";
+    }
+
+    private static void requireNonBlank(String value, String fieldName) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException(fieldName + " must not be blank");
+        }
     }
 }
