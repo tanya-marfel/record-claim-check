@@ -12,6 +12,7 @@ kroxylicious-runtime = { module = "io.kroxylicious:kroxylicious-runtime" }
 kroxylicious-filter-test-support = { module = "io.kroxylicious:kroxylicious-filter-test-support" }
 kroxylicious-integration-test-support = { module = "io.kroxylicious:kroxylicious-integration-test-support" }
 kafka-clients = { module = "org.apache.kafka:kafka-clients", version.ref = "kafka" }
+kafka-broker = { module = "org.apache.kafka:kafka_2.13", version.ref = "kafka" }
 jackson-dataformat-yaml = { module = "com.fasterxml.jackson.dataformat:jackson-dataformat-yaml", version.ref = "jackson" }
 awssdk-bom = { module = "software.amazon.awssdk:bom", version.ref = "awssdk" }
 awssdk-s3 = { module = "software.amazon.awssdk:s3" }

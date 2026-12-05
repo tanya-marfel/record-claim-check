@@ -21,14 +21,14 @@ Conventions:
 | --- | --- | --- | --- |
 | `io.kroxylicious:kroxylicious-bom` | `0.25.0` | `implementation(platform(...))` | Aligns all Kroxylicious API, runtime, and test-support artifacts |
 | `io.kroxylicious:kroxylicious-api` | `0.25.0` (BOM) | `compileOnly` | Filter interfaces (`ProduceRequestFilter`, `FetchResponseFilter`, `FilterFactory`), plugin annotations (`@Plugin`, `@PluginImplName`, `@PluginImplConfig`), and `FilterFactoryContext` |
-| `io.kroxylicious:kroxylicious-kafka-message-tools` | `0.25.0` (BOM) | `compileOnly` | `RecordStream` for batch-preserving produce/fetch record rewrites |
+| `io.kroxylicious:kroxylicious-kafka-message-tools` | `0.25.0` (BOM) | `implementation` | `RecordStream` for batch-preserving produce/fetch record rewrites (not provided transitively by `kroxylicious-runtime:0.25.0`) |
 | `org.apache.kafka:kafka-clients` | `4.3.1` | `compileOnly` | Kafka protocol data types, record batches, and error codes (error behavior verified against 4.3.1 in [ADR 0004](adr/0004-fail-closed-on-storage-errors.md)) |
 | `com.fasterxml.jackson.dataformat:jackson-dataformat-yaml` | `2.22.3` | `compileOnly` | YAML parsing for `FileMappingSource` (with SnakeYAML `2.5` hardened `LoaderOptions`); version matches `kroxylicious-runtime:0.25.0` |
 | `org.slf4j:slf4j-api` | `2.0.20` (transitive) | Provided by proxy / AWS SDK | Logging facade; concrete logging backend is supplied by the Kroxylicious proxy runtime |
 
-### Why `compileOnly` for Proxy Libraries
+### Dependency Scoping for Proxy Libraries
 
-Kroxylicious loads filter plugins into a proxy runtime that already supplies `kroxylicious-api`, `kafka-clients`, Jackson/YAML (`2.22.3`), and SLF4J. Marking them `compileOnly` avoids packaging duplicate proxy libraries while keeping them available at test runtime via `kroxylicious-runtime`. Packaging and plugin distribution layout (for `classpath-plugins/` and AWS SDK bundling) will be finalized in the plugin-packaging step.
+Kroxylicious loads filter plugins into a proxy runtime that already supplies `kroxylicious-api`, `kafka-clients`, Jackson/YAML (`2.22.3`), and SLF4J, so those remain `compileOnly`. `kroxylicious-kafka-message-tools` is not included transitively by `kroxylicious-runtime:0.25.0`, so it is declared `implementation`. Packaging and plugin distribution layout (for `classpath-plugins/` and AWS SDK bundling) will be finalized in the plugin-packaging step.
 
 ## Cloud Storage and IAM Dependencies
 
@@ -52,6 +52,7 @@ Per [ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md), the core 
 | `io.kroxylicious:kroxylicious-filter-test-support` | `0.25.0` (BOM) | `testImplementation` | Unit test helpers and assertions for Kafka protocol filters |
 | `io.kroxylicious:kroxylicious-integration-test-support` | `0.25.0` (BOM) | `testImplementation` | In-VM Kroxylicious proxy and real Kafka producer/consumer integration tests (also brings in Netty, AssertJ, Awaitility, and Testcontainers) |
 | `io.kroxylicious:kroxylicious-runtime` | `0.25.0` (BOM) | `testRuntimeOnly` (and transitive test compile via integration test support) | Runs real Kroxylicious plugin discovery (`ServiceBasedPluginFactoryRegistry`, `NettyFilterContext`, `ConfigParser`) and YAML parsing during tests |
+| `org.apache.kafka:kafka_2.13` | `4.3.1` | `testRuntimeOnly` | Provides the in-VM KRaft Kafka broker for `InVMKafkaCluster` integration tests (`ClaimCheckFilterIntegrationTest`) without Docker |
 
 Tests must remain deterministic and must never require production AWS credentials or a personal AWS account. Future S3 store integration tests will target disposable local MinIO or LocalStack containers.
 
