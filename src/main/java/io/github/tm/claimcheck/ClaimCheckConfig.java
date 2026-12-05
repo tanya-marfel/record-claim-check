@@ -44,28 +44,19 @@ public record ClaimCheckConfig(
     public static final long DEFAULT_MAX_VALUE_BYTES = 16_777_216L;
 
     public ClaimCheckConfig {
-        requireNonBlank(mappingSource, "mappingSource");
-        requireNonBlank(objectStore, "objectStore");
-        if (topicOwnership == null) {
-            throw new IllegalArgumentException("topicOwnership must not be null");
-        }
-        if (topicOwnership.stream().anyMatch(Objects::isNull)) {
-            throw new IllegalArgumentException("topicOwnership must not contain null entries");
-        }
+        ClaimCheckSupport.requireNonBlank(mappingSource, "mappingSource");
+        ClaimCheckSupport.requireNonBlank(objectStore, "objectStore");
+        ClaimCheckSupport.requireArgument(topicOwnership != null, "topicOwnership", "must not be null");
+        ClaimCheckSupport.requireArgument(
+                topicOwnership.stream().noneMatch(Objects::isNull),
+                "topicOwnership",
+                "must not contain null entries"
+        );
         topicOwnership = List.copyOf(topicOwnership);
 
         thresholdBytes = thresholdBytes == null ? DEFAULT_THRESHOLD_BYTES : thresholdBytes;
         maxValueBytes = maxValueBytes == null ? DEFAULT_MAX_VALUE_BYTES : maxValueBytes;
-
-        if (thresholdBytes <= 0) {
-            throw new IllegalArgumentException("thresholdBytes must be positive");
-        }
-        if (maxValueBytes < thresholdBytes) {
-            throw new IllegalArgumentException("maxValueBytes must be >= thresholdBytes");
-        }
-        if (maxValueBytes > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("maxValueBytes must not exceed Integer.MAX_VALUE");
-        }
+        ClaimCheckSupport.validateSizeBounds(thresholdBytes, "thresholdBytes", maxValueBytes);
     }
 
     @Override
@@ -75,11 +66,5 @@ public record ClaimCheckConfig(
                 + ", objectStore=" + objectStore
                 + ", thresholdBytes=" + thresholdBytes
                 + ", maxValueBytes=" + maxValueBytes + "]";
-    }
-
-    private static void requireNonBlank(String value, String fieldName) {
-        if (value == null || value.isBlank()) {
-            throw new IllegalArgumentException(fieldName + " must not be blank");
-        }
     }
 }

@@ -45,13 +45,7 @@ public final class ClaimCheckFilter implements ProduceRequestFilter, FetchRespon
         Objects.requireNonNull(resolver, "resolver");
         Objects.requireNonNull(objectStore, "objectStore");
         Objects.requireNonNull(envelopeCodec, "envelopeCodec");
-        if (defaultThresholdBytes <= 0) {
-            throw new IllegalArgumentException("defaultThresholdBytes must be positive");
-        }
-        if (maxValueBytes < defaultThresholdBytes || maxValueBytes > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException(
-                    "maxValueBytes must be between defaultThresholdBytes and Integer.MAX_VALUE");
-        }
+        ClaimCheckSupport.validateSizeBounds(defaultThresholdBytes, "defaultThresholdBytes", maxValueBytes);
         this.produceOffloader = new ProduceOffloader(
                 resolver, objectStore, envelopeCodec, defaultThresholdBytes, maxValueBytes, dispatchExecutor);
         this.fetchRestorer = new FetchRestorer(

@@ -37,9 +37,7 @@ public final class ClaimCheck implements FilterFactory<ClaimCheckConfig, ClaimCh
     @Override
     public Resources initialize(FilterFactoryContext context, ClaimCheckConfig config) {
         Objects.requireNonNull(context, "context");
-        if (config == null) {
-            throw new IllegalArgumentException("ClaimCheck configuration is required");
-        }
+        ClaimCheckSupport.requireArgument(config != null, "ClaimCheck configuration", "is required");
 
         MappingSourceFactory<?> mappingSourceFactory =
                 context.pluginInstance(MappingSourceFactory.class, config.mappingSource());
@@ -127,10 +125,11 @@ public final class ClaimCheck implements FilterFactory<ClaimCheckConfig, ClaimCh
             return;
         }
         var expectedType = annotation.configType();
-        if (expectedType != Void.class && !expectedType.isInstance(rawConfig)) {
-            throw new IllegalArgumentException(fieldName + " does not match expected plugin config type "
-                    + expectedType.getSimpleName());
-        }
+        ClaimCheckSupport.requireArgument(
+                expectedType == Void.class || expectedType.isInstance(rawConfig),
+                fieldName,
+                "does not match expected plugin config type " + expectedType.getSimpleName()
+        );
     }
 
     private static void closeAll(AutoCloseable... closeables) {

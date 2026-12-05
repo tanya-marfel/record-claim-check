@@ -41,6 +41,22 @@ final class ClaimCheckSupport {
     private ClaimCheckSupport() {
     }
 
+    static void requireArgument(boolean condition, String property, String requirement) {
+        if (!condition) {
+            throw new IllegalArgumentException("%s %s".formatted(property, requirement));
+        }
+    }
+
+    static void requireNonBlank(String value, String property) {
+        requireArgument(value != null && !value.isBlank(), property, "must not be blank");
+    }
+
+    static void validateSizeBounds(long thresholdBytes, String thresholdProperty, long maxValueBytes) {
+        requireArgument(thresholdBytes > 0, thresholdProperty, "must be positive");
+        requireArgument(maxValueBytes >= thresholdBytes, "maxValueBytes", "must be >= " + thresholdProperty);
+        requireArgument(maxValueBytes <= Integer.MAX_VALUE, "maxValueBytes", "must not exceed Integer.MAX_VALUE");
+    }
+
     static String deriveObjectKey(StorageMapping mapping, String topic, byte[] sha256) {
         return mapping.keyPrefix() + topic + "/" + LOWER_HEX.formatHex(sha256);
     }
