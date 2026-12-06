@@ -1,26 +1,39 @@
 # record-claim-check
 
-A claim check filter for Apache Kafka® built with Kroxylicious. The goal is to store large record values in Amazon S3 and pass references through Kafka, then restore the original values before delivering records to consumers.
+A claim check filter for Apache Kafka® built with Kroxylicious. The filter stores large record values in object storage (target: Amazon S3) and passes compact binary references through Kafka, then restores the original values before delivering records to consumers.
 
 ## Status
 
-The project is in early development. A produce and fetch prototype is present. It still stores `s3://` URLs, uses date-and-UUID object keys, sends every topic to one global bucket, rewrites records with a flattening `MemoryRecordsBuilder`, and has no tests. That behavior is not what will ship.
+The core filter, plugin SPIs, mapping resolver, and test suites are implemented; the production S3 store and deployment packaging are next.
 
-Target behavior is defined in [docs/filter.md](docs/filter.md). Accepted decisions are in [docs/adr](docs/adr). Until the prototype is replaced, `./gradlew check` only compiles the current sources.
+Implemented and tested:
 
-## Intended behavior
+- **`KRC1` binary envelope codec** (`io.github.tm.claimcheck.envelope`): encodes, decodes, and validates the binary claim-check envelope with zero Kafka or S3 dependencies.
+- **Pluggable Kroxylicious SPIs** (`io.github.tm.claimcheck.spi`): stateless `MappingSourceFactory` and `ObjectStoreFactory` plugin contracts, `StorageTarget`, and `ObjectStoreException` (with fixed `ObjectStoreException.Reason` outcomes).
+- **Storage mappings and resolver** (`io.github.tm.claimcheck.mapping`): mapping validation, fail-closed glob topic ownership enforcement, immutable `MappingSnapshot`, lock-free `StorageResolver`, and the built-in `FileMappingSource` YAML plugin with background reload watching.
+- **Non-blocking `ClaimCheck` filter** (`io.github.tm.claimcheck`): `ClaimCheck` (`FilterFactory`), `ClaimCheckConfig`, and `ClaimCheckFilter` (`ProduceRequestFilter` and `FetchResponseFilter`) using `RecordStream` to preserve record metadata, headers, compression, control batches, and producer fields, resolving Fetch/Produce v13+ topic IDs asynchronously, verifying restored size and SHA-256, and enforcing [ADR 0004](docs/adr/0004-fail-closed-on-storage-errors.md) fail-closed error codes.
+- **Automated unit and in-VM integration tests**: verified with a test-only `InMemoryObjectStore` plugin (`src/test`) and an in-VM KRaft Kafka 4.3.1 broker with real Java `KafkaProducer` and `KafkaConsumer` clients.
 
-The filter will run in a Kroxylicious proxy between Kafka clients and brokers:
+Still planned:
 
-1. On produce, store a record value larger than the topic's threshold in the bucket its team registered, and replace it with a binary envelope.
-2. Write the record containing that envelope to Kafka. Keys, headers, timestamps, tombstones, and producer fields stay on the record.
-3. On fetch, retrieve the object from S3, check it against the envelope, and replace the envelope with the original value before returning the record to the consumer.
+- **`S3ObjectStore`** (`io.github.tm.claimcheck.store`): non-blocking AWS SDK v2 S3 implementation with per-mapping STS `AssumeRole` credentials caching, expected bucket owner checks, and MinIO/LocalStack integration tests.
+- **Plugin packaging, Kubernetes/kind end-to-end manifests, and operational hardening** (concurrency bounds, timeouts, and metrics).
 
-Producers and consumers will connect through the proxy. Offloading and restoration are intended to require no changes to application code or serializers. A client that reads the broker directly sees envelopes.
+Target behavior is defined in [docs/filter.md](docs/filter.md). See [docs/architecture.md](docs/architecture.md), [docs/tech-stack.md](docs/tech-stack.md), and [docs/adr](docs/adr) for component layout, dependencies, and accepted decisions.
 
-Teams own topics. A team that expects large payloads registers a storage mapping for its topics: a bucket and the IAM role the proxy assumes to reach it. Topics without a mapping are not offloaded, and topics with small messages do not need the proxy.
+## Behavior
 
-A failed upload fails the produce. A failed download fails the fetch. The filter does not delete objects; S3 lifecycle expiration must cover topic retention.
+The filter runs in a Kroxylicious proxy between Kafka clients and brokers:
+
+1. On produce, store a record value strictly larger than the topic's threshold in the bucket its team registered (keyed by `{keyPrefix}{topic}/{sha256hex}`), and replace it with a `KRC1` binary envelope.
+2. Write the record containing that envelope to Kafka. Keys, headers, timestamps, tombstones, empty values, control batches, compression, and producer fields stay on the record.
+3. On fetch, retrieve the object from storage, verify its size and SHA-256 against the envelope, and replace the envelope with the original value before returning the record to the consumer.
+
+Producers and consumers connect through the proxy without changes to application code or serializers. A client that reads the broker directly sees `KRC1` envelopes.
+
+Teams own topics. A team that expects large payloads registers a storage mapping for its topics: a bucket and the IAM role the proxy assumes to reach it. Topics without an active mapping are not offloaded, and topics with small messages do not need the proxy.
+
+A failed upload fails the produce (`REQUEST_TIMED_OUT` or `MESSAGE_TOO_LARGE`, or connection closure on `acks=0`). A failed download fails only the affected fetch partition (`UNKNOWN_SERVER_ERROR` or `CORRUPT_MESSAGE`). The filter never deletes objects; bucket lifecycle expiration must cover topic retention.
 
 The storage mapping, envelope layout, object key format, failure codes, and configuration are defined in [docs/filter.md](docs/filter.md).
 
@@ -48,7 +61,7 @@ Run all configured verification tasks:
 ./gradlew check
 ```
 
-There are currently no test sources, so a successful check does not yet verify filter behavior. Kafka, S3, and AWS credentials are not required for the current build setup.
+`./gradlew check` runs the unit test suites and the in-VM KRaft Kafka integration tests using the test-only `InMemoryObjectStore`. Docker, external Kafka brokers, S3, and AWS credentials are not required.
 
 The build uses JUnit Jupiter and includes Kroxylicious filter and integration test support. Add production sources under `src/main/java`, tests under `src/test/java`, and test resources under `src/test/resources`.
 

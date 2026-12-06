@@ -37,7 +37,7 @@ Kroxylicious loads filter plugins into a proxy runtime that already supplies `kr
 | `software.amazon.awssdk:bom` | `2.33.0` | `implementation(platform(...))` | Aligns AWS SDK v2 modules |
 | `software.amazon.awssdk:s3` | `2.33.0` (BOM) | `implementation` | S3 object uploads/downloads and AWS `Region` metadata for mapping validation |
 | `software.amazon.awssdk:sts` | `2.33.0` (BOM) | `implementation` | Per-mapping `sts:AssumeRole` credentials providers ([ADR 0009](adr/0009-assume-one-role-per-storage-mapping.md)) |
-| `software.amazon.awssdk:url-connection-client` | `2.33.0` (BOM) | `implementation` | HTTP client used by the prototype synchronous S3 client; target `S3ObjectStore` prefers non-blocking `S3AsyncClient` ([ADR 0007](adr/0007-shared-nonblocking-object-store.md)) |
+| `software.amazon.awssdk:url-connection-client` | `2.33.0` (BOM) | `implementation` | Currently declared in `build.gradle.kts` (remaining from the removed prototype); target `S3ObjectStore` prefers non-blocking `S3AsyncClient` ([ADR 0007](adr/0007-shared-nonblocking-object-store.md)) |
 
 ### No Kubernetes Dependency in Core
 
