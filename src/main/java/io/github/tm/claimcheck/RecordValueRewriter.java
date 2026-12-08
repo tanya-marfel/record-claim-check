@@ -36,7 +36,7 @@ final class RecordValueRewriter {
             long estimatedBytes,
             FilterContext context
     ) {
-        int capacity = (int) Math.min(Integer.MAX_VALUE, Math.max(MIN_BUFFER_CAPACITY, estimatedBytes));
+        int capacity = Math.clamp(estimatedBytes, MIN_BUFFER_CAPACITY, Integer.MAX_VALUE);
         return RecordStream.ofRecordsWithIndex(original).toMemoryRecords(
                 context.createByteBufferOutputStream(capacity),
                 new ValueReplacingTransform(replacementsByIndex)
