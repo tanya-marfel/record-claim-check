@@ -1,31 +1,10 @@
 # Claim-check filter
 
-This document is the target behavior. Tests should be written against it. The current sources are a prototype and do not follow every rule below.
+This document defines the filter's behavior. Tests are written against it.
 
 The filter runs inside a Kroxylicious proxy. Producers and consumers keep their existing clients and serializers. A client that reads the broker directly sees envelopes, not the original values.
 
 Teams own topics. A team that expects large payloads on a topic registers a storage mapping for it: a bucket and the role the proxy assumes to reach it. Topics whose messages stay small do not need the proxy.
-
-## Current prototype
-
-The classes under `src/main/java` already intercept produce and fetch, upload values over `thresholdBytes`, and download values that look like `s3://` or `https://` URLs. That prototype is not the accepted design.
-
-| Area | Target | Current code |
-| --- | --- | --- |
-| Storage selection | Per-topic storage mapping with its own bucket and role | One global bucket, region, and role |
-| Envelope | Binary `KRC1` buffer with a storage ID | UTF-8 `s3://bucket/key` |
-| Object key | `{keyPrefix}{topic}/{sha256hex}`, derived by the proxy | `{topic}/{date}/{uuid}` |
-| Produce retry | Overwrites the same object | Creates a new object |
-| Fetch detection | Magic bytes `KRC1` | Prefix `s3://` or `https://` |
-| Failed upload | Short-circuit produce error | Exception escapes the filter |
-| Failed download | Partition error, no envelope | Catch and forward the envelope |
-| Headers and producer fields | Copied with the record | Dropped on rewrite |
-| Batches | Same batch membership and compression | Flattened; produce forced to `NONE` |
-| S3 client | Per mapping, created by the factory and closed by it | One per connection, never closed |
-| I/O | Non-blocking `CompletionStage` | Synchronous `S3Client` on the filter thread |
-| Tests | Unit and in-VM coverage | None |
-
-A value that happens to start with `https://` is treated as a reference. The fetch path also swallows errors and returns the reference as the record value, which contradicts fail-closed.
 
 ## Storage mappings
 
