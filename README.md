@@ -71,6 +71,8 @@ Dependency versions are maintained in `gradle/libs.versions.toml`; dependencies 
 
 Keep changes focused and include tests for new behavior and bug fixes. Run `./gradlew check` before submitting code changes, and use Conventional Commits for commit messages, for example `feat(filter): add record value offloading`.
 
+Pull requests targeting `main`, and pushes to `main`, run the [Build workflow](.github/workflows/build.yml) on GitHub Actions, which executes `./gradlew check` on `ubuntu-latest` with Temurin JDK 21. It requires no Docker, Kafka broker, S3 bucket, or AWS credentials. When a run fails, the Gradle test reports are uploaded to it as a `test-reports` artifact.
+
 See [AGENTS.md](AGENTS.md) for repository conventions, testing requirements, and security guidelines. Never commit credentials or record payloads containing sensitive data.
 
 Pull requests use the [PR template](.github/pull_request_template.md). Describe the change, report validation results, and note any compatibility or operational impact. GitHub inserts the template into the web form once it is on the default branch; the author fills in the details. When asking Cursor to create a PR, the instructions in `AGENTS.md` direct it to fill the template from the branch diff and observed check results.
