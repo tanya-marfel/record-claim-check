@@ -19,6 +19,7 @@ dependencies {
     implementation(libs.awssdk.s3)
     implementation(libs.awssdk.sts)
     implementation(libs.awssdk.url.connection.client)
+    implementation(libs.awssdk.netty.nio.client)
 
     testImplementation(libs.kroxylicious.filter.test.support)
     testImplementation(libs.kroxylicious.integration.test.support)

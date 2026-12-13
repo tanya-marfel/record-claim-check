@@ -1,0 +1,225 @@
+/*
+ * Copyright 2026 Tanya Marfel
+ *
+ * Licensed under the Apache Software License version 2.0, available at
+ * http://www.apache.org/licenses/LICENSE-2.0
+ */
+
+package io.github.tm.claimcheck.store;
+
+import java.io.IOException;
+import java.net.ConnectException;
+import java.time.Duration;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
+import software.amazon.awssdk.core.exception.ApiCallAttemptTimeoutException;
+import software.amazon.awssdk.core.exception.ApiCallTimeoutException;
+import software.amazon.awssdk.core.exception.SdkClientException;
+import software.amazon.awssdk.services.s3.model.NoSuchBucketException;
+import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
+import software.amazon.awssdk.services.s3.model.S3Exception;
+import software.amazon.awssdk.services.sts.model.StsException;
+
+import io.github.tm.claimcheck.spi.ObjectStoreException;
+import io.github.tm.claimcheck.spi.ObjectStoreException.Reason;
+import io.github.tm.claimcheck.spi.StorageTarget;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class S3FailuresTest {
+
+    private static final StorageTarget TARGET = new StorageTarget(
+            "orders-large-payloads",
+            "example-claim-checks-orders",
+            "eu-west-1",
+            "arn:aws:iam::111122223333:role/claim-check/orders",
+            "111122223333",
+            "example-external-id-change-me",
+            "orders.large"
+    );
+
+    @Test
+    void missingObjectIsTheOnlyNotFound() {
+        assertEquals(Reason.NOT_FOUND, S3Failures.classify(NoSuchKeyException.builder().build()));
+        assertEquals(Reason.NOT_FOUND, S3Failures.classify(s3Exception(404, "NoSuchKey")));
+    }
+
+    @Test
+    void missingBucketIsNotReportedAsAMissingObject() {
+        // NOT_FOUND becomes CORRUPT_MESSAGE on fetch (ADR 0004), which the consumer raises to the
+        // application. A bucket that does not exist is operational, so it must stay retriable.
+        assertEquals(Reason.OTHER, S3Failures.classify(NoSuchBucketException.builder()
+                .awsErrorDetails(AwsErrorDetails.builder().errorCode("NoSuchBucket").build())
+                .statusCode(404)
+                .build()));
+        assertEquals(Reason.OTHER, S3Failures.classify(s3Exception(404, "NoSuchBucket")));
+    }
+
+    @Test
+    void forbiddenInPlaceOfNotFoundStaysRetriable() {
+        // Without s3:ListBucket on the prefix S3 answers 403 for a missing object (ADR 0009):
+        // reporting that as NOT_FOUND would surface a permission problem as a corrupt record.
+        assertEquals(Reason.ACCESS_DENIED, S3Failures.classify(s3Exception(403, "AccessDenied")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "AccessDenied",
+            "AccessDeniedException",
+            "ExpiredToken",
+            "InvalidAccessKeyId",
+            "InvalidClientTokenId",
+            "SignatureDoesNotMatch"
+    })
+    void credentialAndAuthorizationFailuresAreAccessDenied(String errorCode) {
+        assertEquals(Reason.ACCESS_DENIED, S3Failures.classify(s3Exception(400, errorCode)));
+    }
+
+    @Test
+    void errorCodeMatchingIgnoresCase() {
+        assertEquals(Reason.ACCESS_DENIED, S3Failures.classify(s3Exception(400, "accessdenied")));
+        assertEquals(Reason.NOT_FOUND, S3Failures.classify(s3Exception(404, "NOSUCHKEY")));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "429, TooManyRequests",
+            "503, SlowDown",
+            "500, InternalError",
+            "502, BadGateway",
+            "504, GatewayTimeout"
+    })
+    void throttlingAndServerErrorsAreThrottledOrUnavailable(int statusCode, String errorCode) {
+        assertEquals(Reason.THROTTLED_OR_UNAVAILABLE, S3Failures.classify(s3Exception(statusCode, errorCode)));
+    }
+
+    @Test
+    void stsFailuresAreClassifiedLikeS3Failures() {
+        var denied = (StsException) StsException.builder()
+                .awsErrorDetails(AwsErrorDetails.builder().errorCode("AccessDenied").build())
+                .statusCode(403)
+                .build();
+        var unavailable = (StsException) StsException.builder()
+                .awsErrorDetails(AwsErrorDetails.builder().errorCode("ServiceUnavailable").build())
+                .statusCode(503)
+                .build();
+
+        assertEquals(Reason.ACCESS_DENIED, S3Failures.classify(denied));
+        assertEquals(Reason.THROTTLED_OR_UNAVAILABLE, S3Failures.classify(unavailable));
+    }
+
+    @Test
+    void timeoutsAreReportedAsTimeout() {
+        assertEquals(Reason.TIMEOUT, S3Failures.classify(ApiCallTimeoutException.create(Duration.ofSeconds(30).toMillis())));
+        assertEquals(Reason.TIMEOUT,
+                S3Failures.classify(ApiCallAttemptTimeoutException.create(Duration.ofSeconds(10).toMillis())));
+        assertEquals(Reason.TIMEOUT, S3Failures.classify(new TimeoutException("timed out")));
+        assertEquals(Reason.TIMEOUT, S3Failures.classify(s3Exception(408, "RequestTimeout")));
+    }
+
+    @Test
+    void timeoutNestedInsideAClientExceptionIsStillATimeout() {
+        var wrapped = SdkClientException.create("call failed", ApiCallTimeoutException.create(1_000));
+
+        assertEquals(Reason.TIMEOUT, S3Failures.classify(wrapped));
+    }
+
+    @Test
+    void connectionFailuresAreThrottledOrUnavailable() {
+        var refused = SdkClientException.create("unable to connect", new ConnectException("connection refused"));
+        var ioFailure = SdkClientException.create("broken pipe", new IOException("broken pipe"));
+
+        assertEquals(Reason.THROTTLED_OR_UNAVAILABLE, S3Failures.classify(refused));
+        assertEquals(Reason.THROTTLED_OR_UNAVAILABLE, S3Failures.classify(ioFailure));
+    }
+
+    @Test
+    void unrecognisedFailuresAreOther() {
+        assertEquals(Reason.OTHER, S3Failures.classify(new IllegalStateException("boom")));
+        assertEquals(Reason.OTHER, S3Failures.classify(SdkClientException.create("no cause")));
+    }
+
+    @Test
+    void selfReferencingCauseDoesNotLoopForever() {
+        var looping = new RuntimeException("loops") {
+            @Override
+            public synchronized Throwable getCause() {
+                return this;
+            }
+        };
+
+        assertEquals(Reason.OTHER, S3Failures.classify(looping));
+    }
+
+    @Test
+    void alreadyMappedFailuresPassThroughUnchanged() {
+        var original = new ObjectStoreException(Reason.NOT_FOUND, "object not found");
+
+        var mapped = S3Failures.toObjectStoreException("get", TARGET, new CompletionException(original));
+
+        assertSame(original, mapped);
+    }
+
+    @Test
+    void unwrapsCompletionAndExecutionWrappers() {
+        var wrapped = new CompletionException(new ExecutionException(s3Exception(503, "SlowDown")));
+
+        var mapped = S3Failures.toObjectStoreException("put", TARGET, wrapped);
+
+        assertEquals(Reason.THROTTLED_OR_UNAVAILABLE, mapped.reason());
+    }
+
+    @Test
+    void messageNamesTheOperationReasonStatusTopicAndStorageIdOnly() {
+        var mapped = S3Failures.toObjectStoreException("get", TARGET, s3Exception(403, "AccessDenied"));
+        var message = mapped.getMessage();
+
+        assertTrue(message.contains("get"), message);
+        assertTrue(message.contains("ACCESS_DENIED"), message);
+        assertTrue(message.contains("status=403"), message);
+        assertTrue(message.contains("orders.large"), message);
+        assertTrue(message.contains("orders-large-payloads"), message);
+    }
+
+    @Test
+    void messageNeverExposesBucketRoleAccountOrExternalId() {
+        var mapped = S3Failures.toObjectStoreException("put", TARGET, s3Exception(500, "InternalError"));
+        var message = mapped.getMessage();
+
+        assertFalse(message.contains("example-claim-checks-orders"), message);
+        assertFalse(message.contains("arn:aws:iam"), message);
+        assertFalse(message.contains("111122223333"), message);
+        assertFalse(message.contains("example-external-id-change-me"), message);
+    }
+
+    @Test
+    void originalFailureIsRetainedAsTheCause() {
+        var original = s3Exception(500, "InternalError");
+
+        var mapped = S3Failures.toObjectStoreException("put", TARGET, new CompletionException(original));
+
+        assertSame(original, mapped.getCause());
+    }
+
+    private static S3Exception s3Exception(int statusCode, String errorCode) {
+        return (S3Exception) S3Exception.builder()
+                .statusCode(statusCode)
+                .awsErrorDetails(AwsErrorDetails.builder()
+                        .errorCode(errorCode)
+                        .serviceName("S3")
+                        .build())
+                .message("service error")
+                .build();
+    }
+}

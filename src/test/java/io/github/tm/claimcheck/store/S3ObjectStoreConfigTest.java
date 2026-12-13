@@ -1,0 +1,94 @@
+/*
+ * Copyright 2026 Tanya Marfel
+ *
+ * Licensed under the Apache Software License version 2.0, available at
+ * http://www.apache.org/licenses/LICENSE-2.0
+ */
+
+package io.github.tm.claimcheck.store;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class S3ObjectStoreConfigTest {
+
+    @Test
+    void defaultsResolveRegionalEndpointsOverTls() {
+        var config = S3ObjectStoreConfig.defaults();
+
+        assertNull(config.endpointOverride());
+        assertNull(config.endpointUri());
+        assertFalse(config.pathStyleAccess());
+        assertFalse(config.usesPlaintextEndpoint());
+    }
+
+    @Test
+    void absentPathStyleAccessDefaultsToFalse() {
+        var config = new S3ObjectStoreConfig(null, null);
+
+        assertFalse(config.pathStyleAccess());
+    }
+
+    @Test
+    void acceptsHttpsEndpointWithoutFlaggingPlaintext() {
+        var config = new S3ObjectStoreConfig("https://s3.example.com:9000", true);
+
+        assertEquals("https://s3.example.com:9000", config.endpointOverride());
+        assertEquals("s3.example.com", config.endpointUri().getHost());
+        assertTrue(config.pathStyleAccess());
+        assertFalse(config.usesPlaintextEndpoint());
+    }
+
+    @Test
+    void acceptsPlaintextEndpointForLocalDevelopmentAndReportsIt() {
+        var config = new S3ObjectStoreConfig("http://localhost:4566", true);
+
+        assertTrue(config.usesPlaintextEndpoint());
+    }
+
+    @Test
+    void treatsSchemeCaseInsensitively() {
+        assertTrue(new S3ObjectStoreConfig("HTTP://localhost:4566", false).usesPlaintextEndpoint());
+        assertFalse(new S3ObjectStoreConfig("HTTPS://s3.example.com", false).usesPlaintextEndpoint());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "",
+            "   ",
+            "s3.example.com",
+            "/relative/path",
+            "ftp://s3.example.com",
+            "file:///etc/passwd",
+            "https://",
+            "http://[not a uri]"
+    })
+    void rejectsEndpointThatIsNotAnAbsoluteHttpUri(String endpoint) {
+        assertThrows(IllegalArgumentException.class, () -> new S3ObjectStoreConfig(endpoint, false));
+    }
+
+    @Test
+    void rejectedEndpointIsNotEchoedInTheMessage() {
+        var secretish = "https://bucket-name.internal.example.com/with/a/path?token=should-not-appear";
+
+        var error = assertThrows(IllegalArgumentException.class,
+                () -> new S3ObjectStoreConfig("ftp://" + secretish, false));
+
+        assertFalse(String.valueOf(error.getMessage()).contains("should-not-appear"));
+    }
+
+    @Test
+    void toStringRedactsConfiguration() {
+        var rendered = new S3ObjectStoreConfig("https://s3.internal.example.com", true).toString();
+
+        assertEquals("S3ObjectStoreConfig[redacted]", rendered);
+        assertFalse(rendered.contains("s3.internal.example.com"));
+    }
+}

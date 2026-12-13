@@ -1,0 +1,86 @@
+/*
+ * Copyright 2026 Tanya Marfel
+ *
+ * Licensed under the Apache Software License version 2.0, available at
+ * http://www.apache.org/licenses/LICENSE-2.0
+ */
+
+package io.github.tm.claimcheck.store;
+
+import java.net.URI;
+import java.net.URISyntaxException;
+import java.util.Locale;
+
+/**
+ * Configuration for the {@link S3ObjectStore} plugin.
+ *
+ * <p>Bucket, region, IAM role, and key prefix are never configured here: they belong to the
+ * per-topic storage mappings (ADR 0008, ADR 0009). Only endpoint addressing is configurable.
+ *
+ * @param endpointOverride optional HTTP(S) endpoint for MinIO or LocalStack; test and development
+ *                         only, and {@code null} in production so the SDK resolves the regional
+ *                         AWS endpoint over TLS
+ * @param pathStyleAccess  whether to use path-style addressing for that endpoint; test and
+ *                         development only, defaulting to {@code false}
+ */
+public record S3ObjectStoreConfig(String endpointOverride, Boolean pathStyleAccess) {
+
+    private static final String HTTPS = "https";
+    private static final String HTTP = "http";
+
+    public S3ObjectStoreConfig {
+        if (endpointOverride != null) {
+            validateEndpoint(endpointOverride);
+        }
+        pathStyleAccess = pathStyleAccess != null && pathStyleAccess;
+    }
+
+    /**
+     * Creates a production configuration that resolves regional AWS endpoints over TLS.
+     */
+    public static S3ObjectStoreConfig defaults() {
+        return new S3ObjectStoreConfig(null, false);
+    }
+
+    /**
+     * Returns the configured endpoint as a {@link URI}, or {@code null} when none is set.
+     */
+    public URI endpointUri() {
+        return endpointOverride == null ? null : URI.create(endpointOverride);
+    }
+
+    /**
+     * Returns {@code true} when the configured endpoint uses plaintext HTTP, which is permitted
+     * only for local test and development stores such as MinIO or LocalStack.
+     */
+    public boolean usesPlaintextEndpoint() {
+        return endpointOverride != null
+                && HTTP.equals(URI.create(endpointOverride).getScheme().toLowerCase(Locale.ROOT));
+    }
+
+    private static void validateEndpoint(String endpoint) {
+        if (endpoint.isBlank()) {
+            throw new IllegalArgumentException("endpointOverride must not be blank when present");
+        }
+        URI uri;
+        try {
+            uri = new URI(endpoint);
+        } catch (URISyntaxException e) {
+            // The endpoint itself is operator-supplied configuration and is not echoed back.
+            throw new IllegalArgumentException("endpointOverride must be a valid URI", e);
+        }
+        if (!uri.isAbsolute() || uri.getHost() == null) {
+            throw new IllegalArgumentException("endpointOverride must be an absolute URI with a host");
+        }
+        var scheme = uri.getScheme().toLowerCase(Locale.ROOT);
+        if (!HTTPS.equals(scheme) && !HTTP.equals(scheme)) {
+            throw new IllegalArgumentException("endpointOverride must use http or https");
+        }
+    }
+
+    @Override
+    public String toString() {
+        // Do not log plugin configuration values (ADR 0010).
+        return "S3ObjectStoreConfig[redacted]";
+    }
+}

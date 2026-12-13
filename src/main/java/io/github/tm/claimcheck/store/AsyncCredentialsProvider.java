@@ -1,0 +1,59 @@
+/*
+ * Copyright 2026 Tanya Marfel
+ *
+ * Licensed under the Apache Software License version 2.0, available at
+ * http://www.apache.org/licenses/LICENSE-2.0
+ */
+
+package io.github.tm.claimcheck.store;
+
+import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+
+import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
+import software.amazon.awssdk.identity.spi.AwsCredentialsIdentity;
+import software.amazon.awssdk.identity.spi.IdentityProvider;
+import software.amazon.awssdk.identity.spi.ResolveIdentityRequest;
+import software.amazon.awssdk.utils.SdkAutoCloseable;
+
+/**
+ * Resolves credentials from a delegate {@link AwsCredentialsProvider} on {@code executor} rather
+ * than on the caller's thread (ADR 0007).
+ *
+ * <p>{@code StsAssumeRoleCredentialsProvider} caches credentials and refreshes them in the
+ * background, so a resolve is normally an in-memory read. The first resolve for a role, and any
+ * refresh that the background prefetch did not complete in time, do call STS and block the thread
+ * that resolves them. Filter methods run on Netty event loops, so that work is moved onto a
+ * dedicated executor and reaches the caller as a {@link CompletableFuture}.
+ *
+ * <p>The SDK's own provider is used rather than a hand-written assume-role cache so that refresh,
+ * prefetch, and expiry handling stay with the maintained implementation.
+ */
+final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsIdentity>, AutoCloseable {
+
+    private final AwsCredentialsProvider delegate;
+    private final Executor executor;
+
+    AsyncCredentialsProvider(AwsCredentialsProvider delegate, Executor executor) {
+        this.delegate = Objects.requireNonNull(delegate, "delegate");
+        this.executor = Objects.requireNonNull(executor, "executor");
+    }
+
+    @Override
+    public Class<AwsCredentialsIdentity> identityType() {
+        return AwsCredentialsIdentity.class;
+    }
+
+    @Override
+    public CompletableFuture<? extends AwsCredentialsIdentity> resolveIdentity(ResolveIdentityRequest request) {
+        return CompletableFuture.supplyAsync(delegate::resolveCredentials, executor);
+    }
+
+    @Override
+    public void close() {
+        if (delegate instanceof SdkAutoCloseable closeable) {
+            closeable.close();
+        }
+    }
+}

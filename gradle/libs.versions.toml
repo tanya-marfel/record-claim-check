@@ -18,6 +18,7 @@ awssdk-bom = { module = "software.amazon.awssdk:bom", version.ref = "awssdk" }
 awssdk-s3 = { module = "software.amazon.awssdk:s3" }
 awssdk-sts = { module = "software.amazon.awssdk:sts" }
 awssdk-url-connection-client = { module = "software.amazon.awssdk:url-connection-client" }
+awssdk-netty-nio-client = { module = "software.amazon.awssdk:netty-nio-client" }
 junit-jupiter = { module = "org.junit.jupiter:junit-jupiter", version.ref = "junit" }
 junit-platform-launcher = { module = "org.junit.platform:junit-platform-launcher", version.ref = "junit" }
 kroxylicious-kafka-message-tools = { module = "io.kroxylicious:kroxylicious-kafka-message-tools" }

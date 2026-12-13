@@ -4,7 +4,7 @@ A claim check filter for Apache Kafka® built with Kroxylicious. The filter stor
 
 ## Status
 
-The core filter, plugin SPIs, mapping resolver, and test suites are implemented; the production S3 store and deployment packaging are next.
+The core filter, plugin SPIs, mapping resolver, production S3 store, and test suites are implemented; deployment packaging and operational hardening are next.
 
 Implemented and tested:
 
@@ -12,12 +12,13 @@ Implemented and tested:
 - **Pluggable Kroxylicious SPIs** (`io.github.tm.claimcheck.spi`): stateless `MappingSourceFactory` and `ObjectStoreFactory` plugin contracts, `StorageTarget`, and `ObjectStoreException` (with fixed `ObjectStoreException.Reason` outcomes).
 - **Storage mappings and resolver** (`io.github.tm.claimcheck.mapping`): mapping validation, fail-closed glob topic ownership enforcement, immutable `MappingSnapshot`, lock-free `StorageResolver`, and the built-in `FileMappingSource` YAML plugin with background reload watching.
 - **Non-blocking `ClaimCheck` filter** (`io.github.tm.claimcheck`): `ClaimCheck` (`FilterFactory`), `ClaimCheckConfig`, and `ClaimCheckFilter` (`ProduceRequestFilter` and `FetchResponseFilter`) using `RecordStream` to preserve record metadata, headers, compression, control batches, and producer fields, resolving Fetch/Produce v13+ topic IDs asynchronously, verifying restored size and SHA-256, and enforcing [ADR 0004](docs/adr/0004-fail-closed-on-storage-errors.md) fail-closed error codes.
-- **Automated unit and in-VM integration tests**: verified with a test-only `InMemoryObjectStore` plugin (`src/test`) and an in-VM KRaft Kafka 4.3.1 broker with real Java `KafkaProducer` and `KafkaConsumer` clients.
+- **`S3ObjectStore`** (`io.github.tm.claimcheck.store`): non-blocking AWS SDK v2 `S3AsyncClient` plugin that assumes each mapping's IAM role through STS, sends the `roleArn` account as the expected bucket owner, keeps clients and credentials providers in size-bounded caches closed on eviction and at shutdown, bounds call and attempt timeouts and retries, and maps SDK failures onto the fixed `ObjectStoreException.Reason` outcomes.
+- **Automated unit and in-VM integration tests**: verified with a test-only `InMemoryObjectStore` plugin (`src/test`), an in-VM KRaft Kafka 4.3.1 broker with real Java `KafkaProducer` and `KafkaConsumer` clients, and a disposable LocalStack container exercising the real S3 and STS calls.
 
 Still planned:
 
-- **`S3ObjectStore`** (`io.github.tm.claimcheck.store`): non-blocking AWS SDK v2 S3 implementation with per-mapping STS `AssumeRole` credentials caching, expected bucket owner checks, and MinIO/LocalStack integration tests.
-- **Plugin packaging, Kubernetes/kind end-to-end manifests, and operational hardening** (concurrency bounds, timeouts, and metrics).
+- **Plugin packaging and Kubernetes/kind end-to-end manifests.**
+- **Further operational hardening**: in-flight concurrency bounds and metrics. Object downloads are currently buffered whole in memory, bounded only by the filter's `maxValueBytes` check on the envelope before the download starts.
 
 Target behavior is defined in [docs/filter.md](docs/filter.md). See [docs/architecture.md](docs/architecture.md), [docs/tech-stack.md](docs/tech-stack.md), and [docs/adr](docs/adr) for component layout, dependencies, and accepted decisions.
 
@@ -61,7 +62,9 @@ Run all configured verification tasks:
 ./gradlew check
 ```
 
-`./gradlew check` runs the unit test suites and the in-VM KRaft Kafka integration tests using the test-only `InMemoryObjectStore`. Docker, external Kafka brokers, S3, and AWS credentials are not required.
+`./gradlew check` runs the unit test suites and the in-VM KRaft Kafka integration tests using the test-only `InMemoryObjectStore`. External Kafka brokers, S3 buckets, and AWS credentials are never required.
+
+`S3StoreIntegrationTest` additionally round-trips objects through a disposable [LocalStack](https://www.localstack.cloud/) container, exercising the real `sts:AssumeRole` and S3 calls. It needs a reachable Docker daemon and is skipped when there is none, so `./gradlew check` passes without Docker. The container and its bucket are discarded when the test finishes.
 
 The build uses JUnit Jupiter and includes Kroxylicious filter and integration test support. Add production sources under `src/main/java`, tests under `src/test/java`, and test resources under `src/test/resources`.
 
@@ -71,7 +74,7 @@ Dependency versions are maintained in `gradle/libs.versions.toml`; dependencies 
 
 Keep changes focused and include tests for new behavior and bug fixes. Run `./gradlew check` before submitting code changes, and use Conventional Commits for commit messages, for example `feat(filter): add record value offloading`.
 
-Pull requests targeting `main`, and pushes to `main`, run the [Build workflow](.github/workflows/build.yml) on GitHub Actions, which executes `./gradlew check` on `ubuntu-latest` with Temurin JDK 21. It requires no Docker, Kafka broker, S3 bucket, or AWS credentials. When a run fails, the Gradle test reports are uploaded to it as a `test-reports` artifact.
+Pull requests targeting `main`, and pushes to `main`, run the [Build workflow](.github/workflows/build.yml) on GitHub Actions, which executes `./gradlew check` on `ubuntu-latest` with Temurin JDK 21. It requires no Kafka broker, S3 bucket, or AWS credentials; the GitHub runner provides Docker, so the LocalStack store test runs there as well. When a run fails, the Gradle test reports are uploaded to it as a `test-reports` artifact.
 
 See [AGENTS.md](AGENTS.md) for repository conventions, testing requirements, and security guidelines. Never commit credentials or record payloads containing sensitive data.
 
