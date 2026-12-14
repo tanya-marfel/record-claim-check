@@ -430,13 +430,12 @@ class ClaimCheckFilterTest {
 
     @Test
     void fetchRejectsAnObjectLargerThanTheEnvelopeClaimsWithoutReturningIt() {
-        // A stale overwrite or a tampered bucket can leave a far larger object under the key.
-        // The store refuses it on size, so the proxy never buffers it and never restores it.
         var payload = bytesOf('L', 200);
         var validEnv = offloadAndGetEnvelope(ORDERS_TOPIC, payload);
         var key = objectKey(ORDERS_TOPIC, ClaimCheckSupport.sha256(payload));
+        var staleOrTamperedObject = bytesOf('L', 64 * 1024);
 
-        store.corrupt(ORDERS_BUCKET, key, bytesOf('L', 64 * 1024));
+        store.corrupt(ORDERS_BUCKET, key, staleOrTamperedObject);
 
         assertFetchError(ORDERS_TOPIC, validEnv, Errors.UNKNOWN_SERVER_ERROR);
     }

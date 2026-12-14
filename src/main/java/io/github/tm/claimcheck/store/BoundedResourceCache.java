@@ -121,23 +121,28 @@ final class BoundedResourceCache<K, V extends AutoCloseable> implements AutoClos
         toClose.forEach(this::closeQuietly);
     }
 
+    /**
+     * Hands the close to {@code closer}. A {@code closer} that rejects it is already saturated, and
+     * dropping the resource would leak a connection pool, so the calling thread pays the close.
+     */
     private void closeAsync(V value) {
         try {
             closer.execute(() -> closeQuietly(value));
         } catch (RejectedExecutionException e) {
-            // Leaving the resource unclosed would leak a connection pool, so the caller pays the
-            // close rather than losing it. Reaching this means cleanup is already saturated.
             LOGGER.warn("Cleanup executor rejected closing an evicted {}; closing on the calling thread",
                     resourceName);
             closeQuietly(value);
         }
     }
 
+    /**
+     * Closes {@code value}, logging a failure rather than propagating it so that it cannot mask the
+     * operation that triggered the close.
+     */
     private void closeQuietly(V value) {
         try {
             value.close();
         } catch (Exception e) {
-            // Never propagate a close failure: it must not mask the operation that triggered it.
             LOGGER.warn("Failed to close cached {}: {}", resourceName, e.getClass().getSimpleName());
         }
     }

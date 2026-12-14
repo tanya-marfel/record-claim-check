@@ -58,12 +58,19 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
         try {
             return CompletableFuture.supplyAsync(delegate::resolveCredentials, executor);
         } catch (RejectedExecutionException e) {
-            // Returned rather than thrown: the caller is an SDK identity resolution that may run
-            // on an event loop, and a failed stage keeps the failure on the request's own path.
-            return CompletableFuture.failedFuture(new ObjectStoreException(
-                    Reason.THROTTLED_OR_UNAVAILABLE,
-                    "credential resolution rejected: resolver queue is full"));
+            return resolverQueueFull();
         }
+    }
+
+    /**
+     * Reports a shed request on the returned stage rather than by throwing: the caller is an SDK
+     * identity resolution that may run on an event loop, and a failed stage keeps the failure on
+     * the request's own path.
+     */
+    private static CompletableFuture<AwsCredentialsIdentity> resolverQueueFull() {
+        return CompletableFuture.failedFuture(new ObjectStoreException(
+                Reason.THROTTLED_OR_UNAVAILABLE,
+                "credential resolution rejected: resolver queue is full"));
     }
 
     @Override

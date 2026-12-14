@@ -135,8 +135,6 @@ class S3ClientsTest {
 
     @Test
     void closingAClientDoesNotCloseTheSharedProxyIdentity() {
-        // Closing an SDK client closes every closeable value in its configuration. The same
-        // identity signs for every regional client, so it must not be handed over to any of them.
         var identity = new TrackingIdentity();
         clients = new S3Clients(S3ObjectStoreConfig.defaults(), identity);
         clients.clientFor(target("eu-west-1", "orders.large", "role/claim-check/orders"));
@@ -146,13 +144,13 @@ class S3ClientsTest {
         clients = null;
 
         assertFalse(identity.closed,
-                "a caller-supplied identity outlives the clients that signed with it");
+                "closing an SDK client closes every closeable in its configuration, so the identity "
+                        + "shared by every regional client must not be handed over; "
+                        + "a caller-supplied identity outlives the clients that signed with it");
     }
 
     @Test
     void evictingARegionAlsoDropsTheCredentialsProvidersBuiltFromItsStsClient() {
-        // A provider refreshes through its region's STS client. If the two could be evicted
-        // independently, a cached provider would keep retrying through a closed client.
         clients = new S3Clients(S3ObjectStoreConfig.defaults(), PROXY_IDENTITY, 1, 8);
         var orders = target("eu-west-1", "orders.large", "role/claim-check/orders");
         var first = clients.credentialsFor(orders);

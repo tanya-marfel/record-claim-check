@@ -60,13 +60,10 @@ final class BoundedDownload {
         if (maxBytes < 0) {
             throw new IllegalArgumentException("maxBytes must not be negative");
         }
-        var result = new CompletableFuture<byte[]>();
         if (contentLength != null && contentLength > maxBytes) {
-            // Reject before a single byte is buffered; the body is cancelled rather than drained.
-            body.subscribe(new CancellingSubscriber());
-            result.completeExceptionally(tooLarge.get());
-            return result;
+            return rejectWithoutBuffering(body, tooLarge);
         }
+        var result = new CompletableFuture<byte[]>();
         var declared = contentLength == null ? DEFAULT_INITIAL_CAPACITY : contentLength;
         var initialCapacity = (int) Math.max(0, Math.min(declared, maxBytes));
         body.subscribe(new BoundedCollector(maxBytes, initialCapacity, tooLarge, result));
@@ -74,7 +71,22 @@ final class BoundedDownload {
     }
 
     /**
+     * Rejects before a single byte is buffered: the body is cancelled rather than drained.
+     */
+    private static CompletableFuture<byte[]> rejectWithoutBuffering(
+            SdkPublisher<ByteBuffer> body,
+            Supplier<ObjectStoreException> tooLarge
+    ) {
+        body.subscribe(new CancellingSubscriber());
+        return CompletableFuture.failedFuture(tooLarge.get());
+    }
+
+    /**
      * Accumulates chunks until the body completes, cancelling as soon as {@code maxBytes} is passed.
+     *
+     * <p>The first outcome wins. A cancelled subscription may still report the cancellation as an
+     * error after the oversize failure has completed the result, and completing it a second time
+     * has no effect.
      */
     private static final class BoundedCollector implements Subscriber<ByteBuffer> {
 
@@ -127,8 +139,6 @@ final class BoundedDownload {
 
         @Override
         public void onError(Throwable error) {
-            // A cancelled subscription may still report the cancellation as an error; the
-            // oversize failure already completed the result, and completion is idempotent.
             result.completeExceptionally(error);
         }
 
@@ -140,6 +150,8 @@ final class BoundedDownload {
 
     /**
      * Cancels the body without reading it, used when the declared length already exceeds the limit.
+     * Every later signal is ignored: nothing is accumulated, and the caller has already reported
+     * the oversize rejection.
      */
     private static final class CancellingSubscriber implements Subscriber<ByteBuffer> {
 
@@ -150,17 +162,14 @@ final class BoundedDownload {
 
         @Override
         public void onNext(ByteBuffer chunk) {
-            // Nothing is accumulated: the subscription was cancelled on subscribe.
         }
 
         @Override
         public void onError(Throwable error) {
-            // The failure is already reported as an oversize rejection.
         }
 
         @Override
         public void onComplete() {
-            // The failure is already reported as an oversize rejection.
         }
     }
 }

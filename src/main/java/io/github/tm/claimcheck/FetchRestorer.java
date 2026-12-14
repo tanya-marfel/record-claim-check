@@ -229,9 +229,7 @@ final class FetchRestorer {
             return CompletableFuture.completedStage(true);
         }
         return ClaimCheckSupport.safeAsync(
-                // The envelope's originalSize bounds what the store may buffer: an object larger
-                // than the record claims is rejected while it is being received, not after.
-                () -> objectStore.get(task.target, task.objectKey, task.envelope.originalSize()),
+                () -> downloadWithinDeclaredSize(task),
                 dispatchExecutor
         ).handle((bytes, throwable) -> {
             if (throwable != null) {
@@ -241,6 +239,10 @@ final class FetchRestorer {
             }
             return true;
         });
+    }
+
+    private CompletionStage<byte[]> downloadWithinDeclaredSize(DownloadTask task) {
+        return objectStore.get(task.target, task.objectKey, task.envelope.originalSize());
     }
 
     private void recordDownloadFailure(DownloadTask task, Throwable throwable) {

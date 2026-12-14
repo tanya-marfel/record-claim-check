@@ -62,15 +62,7 @@ public record S3ObjectStoreConfig(String endpointOverride, Boolean pathStyleAcce
         if (endpoint.isBlank()) {
             throw new IllegalArgumentException("endpointOverride must not be blank when present");
         }
-        URI uri;
-        try {
-            uri = new URI(endpoint);
-        } catch (URISyntaxException e) {
-            // URISyntaxException repeats the malformed endpoint in its own message, and an
-            // endpoint may carry credentials in its userinfo or query, so the cause is dropped
-            // rather than attached: nothing operator-supplied reaches the startup log (ADR 0010).
-            throw new IllegalArgumentException("endpointOverride must be a valid URI");
-        }
+        var uri = parseWithoutEchoingInput(endpoint);
         if (!uri.isAbsolute() || uri.getHost() == null) {
             throw new IllegalArgumentException("endpointOverride must be an absolute URI with a host");
         }
@@ -80,9 +72,25 @@ public record S3ObjectStoreConfig(String endpointOverride, Boolean pathStyleAcce
         }
     }
 
+    /**
+     * Parses {@code endpoint}, dropping the parser's own exception from the failure chain.
+     * {@link URISyntaxException} repeats the malformed endpoint in its message, and an endpoint may
+     * carry credentials in its userinfo or query, so attaching it as the cause would let
+     * operator-supplied values reach the startup log (ADR 0010).
+     */
+    private static URI parseWithoutEchoingInput(String endpoint) {
+        try {
+            return new URI(endpoint);
+        } catch (URISyntaxException e) {
+            throw new IllegalArgumentException("endpointOverride must be a valid URI");
+        }
+    }
+
+    /**
+     * Redacted, because plugin configuration values are never logged (ADR 0010).
+     */
     @Override
     public String toString() {
-        // Do not log plugin configuration values (ADR 0010).
         return "S3ObjectStoreConfig[redacted]";
     }
 }

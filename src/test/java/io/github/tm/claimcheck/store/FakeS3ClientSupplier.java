@@ -126,8 +126,16 @@ final class FakeS3ClientSupplier implements S3ClientSupplier {
             if (getFailure != null) {
                 return CompletableFuture.failedFuture(getFailure);
             }
-            // Drive the transformer as the SDK does, so the store's own streaming collector runs
-            // here rather than being bypassed by a pre-assembled result.
+            return streamStoredObjectThrough(transformer);
+        }
+
+        /**
+         * Drives the transformer the way the SDK does, so the store's own streaming collector runs
+         * rather than being bypassed by a pre-assembled result.
+         */
+        private <ReturnT> CompletableFuture<ReturnT> streamStoredObjectThrough(
+                AsyncResponseTransformer<GetObjectResponse, ReturnT> transformer
+        ) {
             var future = transformer.prepare();
             var declared = declaredContentLength != null ? declaredContentLength : (long) storedObject.length;
             transformer.onResponse(GetObjectResponse.builder().contentLength(declared).build());

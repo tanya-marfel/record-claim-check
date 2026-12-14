@@ -21,8 +21,6 @@ class S3ObjectStoreConfigTest {
 
     @Test
     void aMalformedEndpointIsNeverRepeatedAnywhereInTheFailure() {
-        // URISyntaxException quotes the input it could not parse, so attaching it as the cause
-        // would print an endpoint, and any credential in it, into the startup log.
         var endpoint = "https://minio.example:9000/ bucket?token=should-not-appear";
 
         var failure = assertThrows(IllegalArgumentException.class,
@@ -33,7 +31,9 @@ class S3ObjectStoreConfigTest {
                     "no exception in the chain may repeat the endpoint");
             assertFalse(String.valueOf(current.getMessage()).contains("minio.example"));
         }
-        assertNull(failure.getCause(), "the parser's own exception carries the input and is dropped");
+        assertNull(failure.getCause(),
+                "URISyntaxException quotes the input it could not parse, so attaching it as the cause "
+                        + "would print the endpoint, and any credential in it, into the startup log");
     }
 
     @Test

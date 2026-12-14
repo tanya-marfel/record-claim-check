@@ -41,13 +41,8 @@ class S3FailuresTest {
 
     @Test
     void returnsAnAlreadyClassifiedFailureFoundDeeperInTheChain() {
-        // The SDK wraps whatever credential resolution threw, so a failure this store already
-        // classified arrives nested rather than at the top of the chain.
         var shed = new ObjectStoreException(Reason.THROTTLED_OR_UNAVAILABLE, "resolver queue is full");
-        var wrapped = SdkClientException.builder()
-                .message("Unable to load credentials")
-                .cause(new java.util.concurrent.CompletionException(shed))
-                .build();
+        var wrapped = sdkReportingCredentialFailure(new java.util.concurrent.CompletionException(shed));
 
         var mapped = S3Failures.toObjectStoreException("get", TARGET, wrapped);
 
@@ -56,10 +51,8 @@ class S3FailuresTest {
 
     @Test
     void classifiesShedWorkAsThrottledRatherThanUnknown() {
-        var rejected = SdkClientException.builder()
-                .message("Unable to load credentials")
-                .cause(new java.util.concurrent.RejectedExecutionException("queue is full"))
-                .build();
+        var rejected = sdkReportingCredentialFailure(
+                new java.util.concurrent.RejectedExecutionException("queue is full"));
 
         assertEquals(Reason.THROTTLED_OR_UNAVAILABLE, S3Failures.classify(rejected));
     }
@@ -82,20 +75,20 @@ class S3FailuresTest {
 
     @Test
     void missingBucketIsNotReportedAsAMissingObject() {
-        // NOT_FOUND becomes CORRUPT_MESSAGE on fetch (ADR 0004), which the consumer raises to the
-        // application. A bucket that does not exist is operational, so it must stay retriable.
         assertEquals(Reason.OTHER, S3Failures.classify(NoSuchBucketException.builder()
-                .awsErrorDetails(AwsErrorDetails.builder().errorCode("NoSuchBucket").build())
-                .statusCode(404)
-                .build()));
+                        .awsErrorDetails(AwsErrorDetails.builder().errorCode("NoSuchBucket").build())
+                        .statusCode(404)
+                        .build()),
+                "NOT_FOUND becomes CORRUPT_MESSAGE on fetch (ADR 0004), so a bucket that does not exist "
+                        + "is operational and must stay retriable");
         assertEquals(Reason.OTHER, S3Failures.classify(s3Exception(404, "NoSuchBucket")));
     }
 
     @Test
     void forbiddenInPlaceOfNotFoundStaysRetriable() {
-        // Without s3:ListBucket on the prefix S3 answers 403 for a missing object (ADR 0009):
-        // reporting that as NOT_FOUND would surface a permission problem as a corrupt record.
-        assertEquals(Reason.ACCESS_DENIED, S3Failures.classify(s3Exception(403, "AccessDenied")));
+        assertEquals(Reason.ACCESS_DENIED, S3Failures.classify(s3Exception(403, "AccessDenied")),
+                "without s3:ListBucket S3 answers 403 for a missing object (ADR 0009), and reporting "
+                        + "NOT_FOUND would surface a permission problem as a corrupt record");
     }
 
     @ParameterizedTest
@@ -235,6 +228,17 @@ class S3FailuresTest {
         var mapped = S3Failures.toObjectStoreException("put", TARGET, new CompletionException(original));
 
         assertSame(original, mapped.getCause());
+    }
+
+    /**
+     * Wraps {@code cause} the way the SDK does when credential resolution fails, which is why a
+     * failure this store already classified arrives nested rather than at the top of the chain.
+     */
+    private static SdkClientException sdkReportingCredentialFailure(Throwable cause) {
+        return SdkClientException.builder()
+                .message("Unable to load credentials")
+                .cause(cause)
+                .build();
     }
 
     private static S3Exception s3Exception(int statusCode, String errorCode) {

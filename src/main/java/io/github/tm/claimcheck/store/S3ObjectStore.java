@@ -22,10 +22,6 @@ import io.github.tm.claimcheck.spi.ObjectStoreFactory;
 @Plugin(configType = S3ObjectStoreConfig.class)
 public final class S3ObjectStore implements ObjectStoreFactory<S3ObjectStoreConfig> {
 
-    public S3ObjectStore() {
-        // Required by ServiceLoader / Kroxylicious plugin discovery.
-    }
-
     @Override
     public ObjectStore create(S3ObjectStoreConfig config) {
         var effective = config == null ? S3ObjectStoreConfig.defaults() : config;

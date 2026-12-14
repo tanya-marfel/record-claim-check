@@ -77,13 +77,14 @@ final class S3Failures {
 
     /**
      * Classifies {@code cause}, which must already be unwrapped.
+     *
+     * <p>A failure this store already classified keeps its reason even when it arrives nested,
+     * because the SDK wraps whatever credential resolution threw.
      */
     static Reason classify(Throwable cause) {
-        // The SDK wraps a failure raised during credential resolution, so an already-classified
-        // failure can reach here nested rather than at the top of the chain.
-        var storeException = findInChain(cause, ObjectStoreException.class);
-        if (storeException != null) {
-            return storeException.reason();
+        var nestedStoreFailure = findInChain(cause, ObjectStoreException.class);
+        if (nestedStoreFailure != null) {
+            return nestedStoreFailure.reason();
         }
         if (cause instanceof NoSuchKeyException) {
             return Reason.NOT_FOUND;
@@ -91,8 +92,7 @@ final class S3Failures {
         if (isTimeout(cause)) {
             return Reason.TIMEOUT;
         }
-        if (findInChain(cause, RejectedExecutionException.class) != null) {
-            // Work was shed because a bounded queue was full: load, not a permanent failure.
+        if (wasShedByFullQueue(cause)) {
             return Reason.THROTTLED_OR_UNAVAILABLE;
         }
         if (cause instanceof SdkServiceException serviceException) {
@@ -118,11 +118,14 @@ final class S3Failures {
         return classifyStatusCode(exception.statusCode());
     }
 
+    /**
+     * Classifies a service failure by status alone. A {@code 404} that reaches here is not
+     * {@code NoSuchKey}, a missing bucket for example, so it is operational rather than a missing
+     * object and must not reach the consumer as {@code CORRUPT_MESSAGE}.
+     */
     private static Reason classifyStatusCode(int statusCode) {
         return switch (statusCode) {
             case 401, 403 -> Reason.ACCESS_DENIED;
-            // A 404 that is not NoSuchKey (a missing bucket, for example) is operational, not a
-            // missing object, so it must not reach the consumer as CORRUPT_MESSAGE.
             case 404 -> Reason.OTHER;
             case 408 -> Reason.TIMEOUT;
             case 429 -> Reason.THROTTLED_OR_UNAVAILABLE;
@@ -139,6 +142,14 @@ final class S3Failures {
             current = current.getCause() == current ? null : current.getCause();
         }
         return Reason.OTHER;
+    }
+
+    /**
+     * Whether work was refused because a bounded queue was full, which is load rather than a
+     * permanent failure.
+     */
+    private static boolean wasShedByFullQueue(Throwable cause) {
+        return findInChain(cause, RejectedExecutionException.class) != null;
     }
 
     private static boolean isTimeout(Throwable cause) {
@@ -176,11 +187,14 @@ final class S3Failures {
         return null;
     }
 
+    /**
+     * Describes the failure using {@code target}'s own {@code toString}, which exposes only the
+     * storage id and topic.
+     */
     private static String describe(String operation, StorageTarget target, Reason reason, Throwable cause) {
         var status = cause instanceof SdkServiceException serviceException
                 ? " status=" + serviceException.statusCode()
                 : "";
-        // StorageTarget.toString() exposes only storageId and topic.
         return "S3 %s failed reason=%s%s %s".formatted(operation, reason, status, target);
     }
 

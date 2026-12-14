@@ -215,12 +215,11 @@ class S3StoreTest {
 
     @Test
     void rejectsAnObjectThatUnderstatesItsLength() {
-        // The response claims the envelope's size but the body keeps coming: the bound is
-        // enforced on the bytes as they arrive, not on what the response says about them.
         supplier.client().storedObject(new byte[64 * 1024]);
         supplier.client().declaredContentLength(1024L);
 
-        assertEquals(Reason.OTHER, reasonOf(store.get(ORDERS_TARGET, OBJECT_KEY, 1024)));
+        assertEquals(Reason.OTHER, reasonOf(store.get(ORDERS_TARGET, OBJECT_KEY, 1024)),
+                "the bound is enforced on the bytes as they arrive, not on what the response claims");
     }
 
     @Test
@@ -249,11 +248,11 @@ class S3StoreTest {
 
     @Test
     void storeDoesNotExposeADeleteOperation() {
-        // ADR 0005: object lifetime belongs to the bucket lifecycle rule, never to the filter.
         var hasDelete = java.util.Arrays.stream(S3Store.class.getDeclaredMethods())
                 .anyMatch(method -> method.getName().toLowerCase(java.util.Locale.ROOT).contains("delete"));
 
-        assertFalse(hasDelete);
+        assertFalse(hasDelete,
+                "object lifetime belongs to the bucket lifecycle rule, never to the filter (ADR 0005)");
     }
 
     private static ObjectStoreException failureOf(CompletionStage<?> stage) {

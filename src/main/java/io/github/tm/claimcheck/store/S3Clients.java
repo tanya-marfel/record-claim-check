@@ -160,17 +160,17 @@ final class S3Clients implements S3ClientSupplier {
         return regionFor(target).credentialsFor(key);
     }
 
+    /**
+     * Closes the regional resources, lets the closes that earlier evictions queued finish, stops
+     * credential resolution, and only then closes the proxy identity when this instance created
+     * it, so that the identity outlives every client that signed with it.
+     */
     @Override
     public void close() {
-        // Each regional entry closes its providers, then its STS client, then its S3 client.
         regions.close();
-        // Cleanup first, so closes queued by earlier evictions finish before their threads stop.
-        shutdown(cleanupExecutor, "Store cleanup", false);
-        shutdown(credentialsExecutor, "Credentials", true);
-        if (ownsProxyIdentity && proxyIdentity instanceof SdkAutoCloseable closeable) {
-            // Owned here rather than by any client, so it outlives every client that used it.
-            closeable.close();
-        }
+        finishQueuedCleanups();
+        stopCredentialResolution();
+        closeProxyIdentityIfOwned();
     }
 
     /**
@@ -200,7 +200,6 @@ final class S3Clients implements S3ClientSupplier {
         try {
             sts = buildStsClient(region);
         } catch (RuntimeException e) {
-            // Nothing holds the S3 client yet, so it would otherwise be lost with the exception.
             s3.close();
             throw e;
         }
@@ -212,7 +211,6 @@ final class S3Clients implements S3ClientSupplier {
     private S3AsyncClient buildS3Client(String region) {
         var builder = S3AsyncClient.builder()
                 .region(Region.of(region))
-                // Signing credentials are supplied per request from the mapping's assumed role.
                 .credentialsProvider(sharedProxyIdentity)
                 .overrideConfiguration(overrideConfiguration())
                 .serviceConfiguration(S3Configuration.builder()
@@ -246,12 +244,23 @@ final class S3Clients implements S3ClientSupplier {
                 .build();
     }
 
-    private static void shutdown(ExecutorService executor, String name, boolean interrupt) {
-        if (interrupt) {
-            executor.shutdownNow();
-        } else {
-            executor.shutdown();
+    private void finishQueuedCleanups() {
+        cleanupExecutor.shutdown();
+        awaitTermination(cleanupExecutor, "Store cleanup");
+    }
+
+    private void stopCredentialResolution() {
+        credentialsExecutor.shutdownNow();
+        awaitTermination(credentialsExecutor, "Credentials");
+    }
+
+    private void closeProxyIdentityIfOwned() {
+        if (ownsProxyIdentity && proxyIdentity instanceof SdkAutoCloseable closeable) {
+            closeable.close();
         }
+    }
+
+    private static void awaitTermination(ExecutorService executor, String name) {
         try {
             if (!executor.awaitTermination(SHUTDOWN_TIMEOUT.toSeconds(), TimeUnit.SECONDS)) {
                 LOGGER.warn("{} executor did not terminate within {}", name, SHUTDOWN_TIMEOUT);
@@ -338,10 +347,12 @@ final class S3Clients implements S3ClientSupplier {
             return new AsyncCredentialsProvider(delegate, credentialsExecutor);
         }
 
+        /**
+         * Closes the providers before the STS client they refresh through. Closing a provider
+         * releases only its own credential cache, never the STS client.
+         */
         @Override
         public void close() {
-            // Providers first: each refreshes through the STS client closed on the next line.
-            // Closing a provider releases only its own credential cache, never the STS client.
             providers.close();
             sts.close();
             s3.close();
@@ -355,9 +366,12 @@ final class S3Clients implements S3ClientSupplier {
      */
     private record SessionKey(String roleArn, String externalId, String roleSessionName) {
 
+        /**
+         * Names the session only, so that neither {@code roleArn} nor {@code externalId} can reach
+         * a log.
+         */
         @Override
         public String toString() {
-            // Never expose roleArn or externalId.
             return "SessionKey[session=" + roleSessionName + "]";
         }
     }

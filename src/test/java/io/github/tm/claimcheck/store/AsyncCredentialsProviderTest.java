@@ -81,10 +81,10 @@ class AsyncCredentialsProviderTest {
         };
         var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, saturated);
 
-        // The SDK resolves identities from an event loop: the failure belongs on the stage.
         var stage = provider.resolveIdentity(ResolveIdentityRequest.builder().build());
 
-        assertTrue(stage.isCompletedExceptionally());
+        assertTrue(stage.isCompletedExceptionally(),
+                "the SDK resolves identities from an event loop, so the failure belongs on the stage");
     }
 
     @Test

@@ -52,7 +52,7 @@ class BoundedResourceCacheTest {
         try (var cache = new BoundedResourceCache<String, Resource>("resource", 2, Runnable::run)) {
             var a = cache.get("a", Resource::new);
             var b = cache.get("b", Resource::new);
-            cache.get("a", Resource::new);     // makes "b" the least recently used
+            markRecentlyUsed(cache, "a");
             var c = cache.get("c", Resource::new);
 
             assertEquals(2, cache.size());
@@ -193,6 +193,10 @@ class BoundedResourceCacheTest {
 
         assertTrue(resource.closed, "shutdown closes on the calling thread so it is deterministic");
         assertTrue(queued.isEmpty());
+    }
+
+    private static void markRecentlyUsed(BoundedResourceCache<String, Resource> cache, String key) {
+        cache.get(key, Resource::new);
     }
 
     private static Resource newResource(String key, AtomicInteger creations) {

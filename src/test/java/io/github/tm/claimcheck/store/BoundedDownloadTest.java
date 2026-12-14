@@ -86,7 +86,6 @@ class BoundedDownloadTest {
 
     @Test
     void cancelsAnObjectThatGrowsPastTheLimitDespiteAnUnderstatedLength() {
-        // A tampered or stale object: the response claims the envelope's size but keeps sending.
         var body = new RecordingBody(bytes(64 * 1024), 1024);
 
         var result = BoundedDownload.collect(body, 2048L, 2048, () -> TOO_LARGE);
@@ -110,21 +109,8 @@ class BoundedDownloadTest {
     @Test
     void propagatesAFailureRaisedByTheBody() {
         var failure = new IllegalStateException("connection reset");
-        SdkPublisher<ByteBuffer> body = subscriber -> {
-            subscriber.onSubscribe(new Subscription() {
-                @Override
-                public void request(long n) {
-                    subscriber.onError(failure);
-                }
 
-                @Override
-                public void cancel() {
-                    // Nothing to release in this test double.
-                }
-            });
-        };
-
-        var result = BoundedDownload.collect(body, null, 1024, () -> TOO_LARGE);
+        var result = BoundedDownload.collect(bodyFailingWith(failure), null, 1024, () -> TOO_LARGE);
 
         assertSame(failure, failureOf(result));
     }
@@ -147,6 +133,19 @@ class BoundedDownloadTest {
 
     private static Throwable failureOf(java.util.concurrent.CompletableFuture<byte[]> result) {
         return assertThrows(CompletionException.class, result::join).getCause();
+    }
+
+    private static SdkPublisher<ByteBuffer> bodyFailingWith(Throwable failure) {
+        return subscriber -> subscriber.onSubscribe(new Subscription() {
+            @Override
+            public void request(long n) {
+                subscriber.onError(failure);
+            }
+
+            @Override
+            public void cancel() {
+            }
+        });
     }
 
     private static byte[] bytes(int length) {
@@ -179,39 +178,52 @@ class BoundedDownloadTest {
 
         @Override
         public void subscribe(Subscriber<? super ByteBuffer> subscriber) {
-            subscriber.onSubscribe(new Subscription() {
+            subscriber.onSubscribe(new Emission(subscriber));
+        }
 
-                private int offset;
-                private long demand;
-                private boolean emitting;
+        /**
+         * Emits one chunk per unit of demand. A request made from inside {@code onNext} only adds
+         * demand, which the drain already running picks up, rather than starting a nested drain.
+         */
+        private final class Emission implements Subscription {
 
-                @Override
-                public void request(long n) {
-                    demand += n;
-                    if (emitting) {
-                        // The subscriber asked for more from inside onNext; the loop below sees it.
-                        return;
-                    }
-                    emitting = true;
-                    while (!cancelled && demand > 0 && offset < data.length) {
-                        demand--;
-                        var length = Math.min(chunkSize, data.length - offset);
-                        var chunk = ByteBuffer.wrap(data, offset, length).slice();
-                        offset += length;
-                        delivered.add(length);
-                        subscriber.onNext(chunk);
-                    }
-                    emitting = false;
-                    if (!cancelled && offset >= data.length) {
-                        subscriber.onComplete();
-                    }
+            private final Subscriber<? super ByteBuffer> subscriber;
+            private int offset;
+            private long demand;
+            private boolean draining;
+
+            private Emission(Subscriber<? super ByteBuffer> subscriber) {
+                this.subscriber = subscriber;
+            }
+
+            @Override
+            public void request(long n) {
+                demand += n;
+                if (!draining) {
+                    drain();
                 }
+            }
 
-                @Override
-                public void cancel() {
-                    cancelled = true;
+            @Override
+            public void cancel() {
+                cancelled = true;
+            }
+
+            private void drain() {
+                draining = true;
+                while (!cancelled && demand > 0 && offset < data.length) {
+                    demand--;
+                    var length = Math.min(chunkSize, data.length - offset);
+                    var chunk = ByteBuffer.wrap(data, offset, length).slice();
+                    offset += length;
+                    delivered.add(length);
+                    subscriber.onNext(chunk);
                 }
-            });
+                draining = false;
+                if (!cancelled && offset >= data.length) {
+                    subscriber.onComplete();
+                }
+            }
         }
     }
 }
