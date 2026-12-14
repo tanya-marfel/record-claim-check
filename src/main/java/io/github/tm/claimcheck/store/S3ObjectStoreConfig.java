@@ -66,8 +66,10 @@ public record S3ObjectStoreConfig(String endpointOverride, Boolean pathStyleAcce
         try {
             uri = new URI(endpoint);
         } catch (URISyntaxException e) {
-            // The endpoint itself is operator-supplied configuration and is not echoed back.
-            throw new IllegalArgumentException("endpointOverride must be a valid URI", e);
+            // URISyntaxException repeats the malformed endpoint in its own message, and an
+            // endpoint may carry credentials in its userinfo or query, so the cause is dropped
+            // rather than attached: nothing operator-supplied reaches the startup log (ADR 0010).
+            throw new IllegalArgumentException("endpointOverride must be a valid URI");
         }
         if (!uri.isAbsolute() || uri.getHost() == null) {
             throw new IllegalArgumentException("endpointOverride must be an absolute URI with a host");
