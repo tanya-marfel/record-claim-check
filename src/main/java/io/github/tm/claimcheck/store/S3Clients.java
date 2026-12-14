@@ -8,17 +8,19 @@
 package io.github.tm.claimcheck.store;
 
 import java.time.Duration;
-import java.util.Locale;
 import java.util.Objects;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import software.amazon.awssdk.auth.credentials.AwsCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration;
@@ -31,6 +33,7 @@ import software.amazon.awssdk.services.s3.S3Configuration;
 import software.amazon.awssdk.services.sts.StsClient;
 import software.amazon.awssdk.services.sts.auth.StsAssumeRoleCredentialsProvider;
 import software.amazon.awssdk.services.sts.model.AssumeRoleRequest;
+import software.amazon.awssdk.utils.SdkAutoCloseable;
 
 import io.github.tm.claimcheck.spi.StorageTarget;
 
@@ -38,6 +41,13 @@ import io.github.tm.claimcheck.spi.StorageTarget;
  * Owns the AWS clients and assumed-role credentials providers used by {@link S3Store}, each
  * created on first use and held in a size-bounded cache that closes evicted entries
  * (ADR 0007, ADR 0009).
+ *
+ * <p>Resources are grouped by region, because their lifetimes are entangled: a credentials
+ * provider keeps refreshing through the STS client it was built from, so an STS client must not
+ * outlive, or be outlived by, the providers that depend on it. One {@link RegionResources} entry
+ * therefore owns a region's S3 client, its STS client, and every provider built from that STS
+ * client, and eviction closes the three together. A provider is never left holding a closed
+ * client: it leaves the cache with it, and the next request rebuilds the group.
  *
  * <p>One {@link S3AsyncClient} serves every mapping in a region. Credentials are attached per
  * request instead of per client, so adding a mapping that names another role does not add a
@@ -48,13 +58,24 @@ final class S3Clients implements S3ClientSupplier {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(S3Clients.class);
 
-    /** Generous enough that a normal deployment never evicts: one client per AWS region. */
-    private static final int MAX_CLIENTS = 32;
+    /** Generous enough that a normal deployment never evicts: one entry per AWS region. */
+    private static final int MAX_REGIONS = 32;
 
-    /** One provider per role, external id, region, and session name (that is, per topic). */
-    private static final int MAX_CREDENTIALS_PROVIDERS = 512;
+    /** One provider per role, external id, and session name (that is, per topic) within a region. */
+    private static final int MAX_CREDENTIALS_PROVIDERS_PER_REGION = 512;
 
-    private static final int MAX_STS_CLIENTS = 32;
+    private static final int CREDENTIALS_THREADS = 4;
+
+    /**
+     * Bounds the credential work that may be waiting at once. A resolve is normally an in-memory
+     * read of cached credentials; only a first use or a refresh the background prefetch missed
+     * calls STS. If STS slows down, requests are shed as retriable rather than queued without
+     * limit, which would hold heap and leave every queued request to time out anyway.
+     */
+    private static final int MAX_PENDING_CREDENTIAL_RESOLUTIONS = 256;
+
+    /** Bounds pending resource closes; an entry is only queued when a cache evicts. */
+    private static final int MAX_PENDING_CLEANUPS = 128;
 
     /** Bounds a single S3 call, including retries, so a stalled store cannot hold a stage open. */
     private static final Duration API_CALL_TIMEOUT = Duration.ofSeconds(30);
@@ -65,28 +86,59 @@ final class S3Clients implements S3ClientSupplier {
     /** Bounds retries so a failing store cannot consume the call budget indefinitely. */
     private static final int MAX_ATTEMPTS = 3;
 
+    private static final Duration SHUTDOWN_TIMEOUT = Duration.ofSeconds(5);
+
     private static final Duration CREDENTIALS_STALE_TIME = Duration.ofMinutes(1);
     private static final Duration CREDENTIALS_PREFETCH_TIME = Duration.ofMinutes(5);
     private static final Duration ASSUME_ROLE_DURATION = Duration.ofHours(1);
 
     private final S3ObjectStoreConfig config;
     private final AwsCredentialsProvider proxyIdentity;
+    private final boolean ownsProxyIdentity;
+    private final AwsCredentialsProvider sharedProxyIdentity;
     private final ExecutorService credentialsExecutor;
-    private final BoundedResourceCache<String, S3AsyncClient> clients;
-    private final BoundedResourceCache<String, StsClientHandle> stsClients;
-    private final BoundedResourceCache<CredentialsKey, AsyncCredentialsProvider> credentials;
+    private final ExecutorService cleanupExecutor;
+    private final int maxProvidersPerRegion;
+    private final BoundedResourceCache<String, RegionResources> regions;
 
     S3Clients(S3ObjectStoreConfig config) {
-        this(config, DefaultCredentialsProvider.builder().build());
+        this(config, DefaultCredentialsProvider.builder().build(), true,
+                MAX_REGIONS, MAX_CREDENTIALS_PROVIDERS_PER_REGION);
     }
 
     S3Clients(S3ObjectStoreConfig config, AwsCredentialsProvider proxyIdentity) {
+        this(config, proxyIdentity, false, MAX_REGIONS, MAX_CREDENTIALS_PROVIDERS_PER_REGION);
+    }
+
+    /**
+     * Capacities are parameters here so that eviction can be exercised without standing up
+     * thirty-two regions' worth of clients.
+     */
+    S3Clients(
+            S3ObjectStoreConfig config,
+            AwsCredentialsProvider proxyIdentity,
+            int maxRegions,
+            int maxProvidersPerRegion
+    ) {
+        this(config, proxyIdentity, false, maxRegions, maxProvidersPerRegion);
+    }
+
+    private S3Clients(
+            S3ObjectStoreConfig config,
+            AwsCredentialsProvider proxyIdentity,
+            boolean ownsProxyIdentity,
+            int maxRegions,
+            int maxProvidersPerRegion
+    ) {
         this.config = Objects.requireNonNull(config, "config");
         this.proxyIdentity = Objects.requireNonNull(proxyIdentity, "proxyIdentity");
-        this.credentialsExecutor = Executors.newFixedThreadPool(4, daemonThreads());
-        this.clients = new BoundedResourceCache<>("S3 client", MAX_CLIENTS);
-        this.stsClients = new BoundedResourceCache<>("STS client", MAX_STS_CLIENTS);
-        this.credentials = new BoundedResourceCache<>("assume-role credentials provider", MAX_CREDENTIALS_PROVIDERS);
+        this.ownsProxyIdentity = ownsProxyIdentity;
+        this.sharedProxyIdentity = new SharedCredentialsProvider(proxyIdentity);
+        this.credentialsExecutor = boundedPool(
+                CREDENTIALS_THREADS, MAX_PENDING_CREDENTIAL_RESOLUTIONS, "claim-check-credentials-");
+        this.cleanupExecutor = boundedPool(1, MAX_PENDING_CLEANUPS, "claim-check-store-cleanup-");
+        this.maxProvidersPerRegion = maxProvidersPerRegion;
+        this.regions = new BoundedResourceCache<>("regional AWS clients", maxRegions, cleanupExecutor);
 
         if (config.usesPlaintextEndpoint()) {
             LOGGER.warn("S3 endpoint override uses plaintext HTTP. "
@@ -96,32 +148,28 @@ final class S3Clients implements S3ClientSupplier {
 
     @Override
     public S3AsyncClient clientFor(StorageTarget target) {
-        return clients.get(target.region(), this::buildClient);
+        return regionFor(target).s3();
     }
 
     @Override
     public IdentityProvider<AwsCredentialsIdentity> credentialsFor(StorageTarget target) {
-        var key = new CredentialsKey(
+        var key = new SessionKey(
                 target.roleArn(),
                 target.externalId(),
-                target.region(),
                 roleSessionName(target.topic()));
-        return credentials.get(key, this::buildCredentialsProvider);
+        return regionFor(target).credentialsFor(key);
     }
 
     @Override
     public void close() {
-        // Close in dependency order: S3 clients, then the providers that sign for them, then STS.
-        clients.close();
-        credentials.close();
-        stsClients.close();
-        credentialsExecutor.shutdownNow();
-        try {
-            if (!credentialsExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
-                LOGGER.warn("Credentials executor did not terminate within 5s");
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        // Each regional entry closes its providers, then its STS client, then its S3 client.
+        regions.close();
+        // Cleanup first, so closes queued by earlier evictions finish before their threads stop.
+        shutdown(cleanupExecutor, "Store cleanup", false);
+        shutdown(credentialsExecutor, "Credentials", true);
+        if (ownsProxyIdentity && proxyIdentity instanceof SdkAutoCloseable closeable) {
+            // Owned here rather than by any client, so it outlives every client that used it.
+            closeable.close();
         }
     }
 
@@ -142,11 +190,30 @@ final class S3Clients implements S3ClientSupplier {
         return sanitized.toString();
     }
 
-    private S3AsyncClient buildClient(String region) {
+    private RegionResources regionFor(StorageTarget target) {
+        return regions.get(target.region(), this::buildRegion);
+    }
+
+    private RegionResources buildRegion(String region) {
+        var s3 = buildS3Client(region);
+        StsClient sts;
+        try {
+            sts = buildStsClient(region);
+        } catch (RuntimeException e) {
+            // Nothing holds the S3 client yet, so it would otherwise be lost with the exception.
+            s3.close();
+            throw e;
+        }
+        LOGGER.info("Created AWS clients for region={}", region);
+        return new RegionResources(
+                s3, sts, credentialsExecutor, cleanupExecutor, maxProvidersPerRegion);
+    }
+
+    private S3AsyncClient buildS3Client(String region) {
         var builder = S3AsyncClient.builder()
                 .region(Region.of(region))
                 // Signing credentials are supplied per request from the mapping's assumed role.
-                .credentialsProvider(proxyIdentity)
+                .credentialsProvider(sharedProxyIdentity)
                 .overrideConfiguration(overrideConfiguration())
                 .serviceConfiguration(S3Configuration.builder()
                         .pathStyleAccessEnabled(config.pathStyleAccess())
@@ -155,41 +222,20 @@ final class S3Clients implements S3ClientSupplier {
         if (endpoint != null) {
             builder.endpointOverride(endpoint);
         }
-        LOGGER.info("Created S3 client for region={}", region);
         return builder.build();
     }
 
-    private AsyncCredentialsProvider buildCredentialsProvider(CredentialsKey key) {
-        var request = AssumeRoleRequest.builder()
-                .roleArn(key.roleArn())
-                .roleSessionName(key.roleSessionName())
-                .externalId(key.externalId())
-                .durationSeconds((int) ASSUME_ROLE_DURATION.toSeconds())
-                .build();
-        var sts = stsClients.get(key.region(), this::buildStsClient);
-        var delegate = StsAssumeRoleCredentialsProvider.builder()
-                .stsClient(sts.client())
-                .refreshRequest(request)
-                .asyncCredentialUpdateEnabled(true)
-                .staleTime(CREDENTIALS_STALE_TIME)
-                .prefetchTime(CREDENTIALS_PREFETCH_TIME)
-                .build();
-        LOGGER.info("Created assume-role credentials provider region={} session={}",
-                key.region(), key.roleSessionName());
-        return new AsyncCredentialsProvider(delegate, credentialsExecutor);
-    }
-
-    private StsClientHandle buildStsClient(String region) {
+    private StsClient buildStsClient(String region) {
         var builder = StsClient.builder()
                 .region(Region.of(region))
-                .credentialsProvider(proxyIdentity)
+                .credentialsProvider(sharedProxyIdentity)
                 .httpClient(UrlConnectionHttpClient.builder().build())
                 .overrideConfiguration(overrideConfiguration());
         var endpoint = config.endpointUri();
         if (endpoint != null) {
             builder.endpointOverride(endpoint);
         }
-        return new StsClientHandle(builder.build());
+        return builder.build();
     }
 
     private ClientOverrideConfiguration overrideConfiguration() {
@@ -200,37 +246,142 @@ final class S3Clients implements S3ClientSupplier {
                 .build();
     }
 
-    private static ThreadFactory daemonThreads() {
+    private static void shutdown(ExecutorService executor, String name, boolean interrupt) {
+        if (interrupt) {
+            executor.shutdownNow();
+        } else {
+            executor.shutdown();
+        }
+        try {
+            if (!executor.awaitTermination(SHUTDOWN_TIMEOUT.toSeconds(), TimeUnit.SECONDS)) {
+                LOGGER.warn("{} executor did not terminate within {}", name, SHUTDOWN_TIMEOUT);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Builds a fixed pool whose queue is bounded, so work that cannot keep up is rejected at
+     * submission rather than accumulating on the heap. Rejection is handled by the caller: a
+     * credential resolution becomes a retriable failure, and a resource close falls back to the
+     * calling thread.
+     */
+    private static ExecutorService boundedPool(int threads, int queueCapacity, String threadPrefix) {
+        return new ThreadPoolExecutor(
+                threads,
+                threads,
+                0L,
+                TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(queueCapacity),
+                daemonThreads(threadPrefix),
+                new ThreadPoolExecutor.AbortPolicy());
+    }
+
+    private static ThreadFactory daemonThreads(String prefix) {
         var counter = new AtomicInteger();
         return runnable -> {
-            var thread = new Thread(runnable, "claim-check-credentials-" + counter.incrementAndGet());
+            var thread = new Thread(runnable, prefix + counter.incrementAndGet());
             thread.setDaemon(true);
             return thread;
         };
     }
 
     /**
-     * Identifies an assume-role credentials provider. The session name is part of the key so that
-     * each topic keeps a stable {@code claim-check-{topic}} session in CloudTrail (ADR 0009).
+     * A region's S3 client, its STS client, and the assume-role providers built from that STS
+     * client, closed together so no provider is left refreshing through a closed client.
      */
-    private record CredentialsKey(String roleArn, String externalId, String region, String roleSessionName) {
+    private static final class RegionResources implements AutoCloseable {
+
+        private final S3AsyncClient s3;
+        private final StsClient sts;
+        private final Executor credentialsExecutor;
+        private final BoundedResourceCache<SessionKey, AsyncCredentialsProvider> providers;
+
+        private RegionResources(
+                S3AsyncClient s3,
+                StsClient sts,
+                Executor credentialsExecutor,
+                Executor cleanupExecutor,
+                int maxProviders
+        ) {
+            this.s3 = s3;
+            this.sts = sts;
+            this.credentialsExecutor = credentialsExecutor;
+            this.providers = new BoundedResourceCache<>(
+                    "assume-role credentials provider", maxProviders, cleanupExecutor);
+        }
+
+        private S3AsyncClient s3() {
+            return s3;
+        }
+
+        private AsyncCredentialsProvider credentialsFor(SessionKey key) {
+            return providers.get(key, this::buildCredentialsProvider);
+        }
+
+        private AsyncCredentialsProvider buildCredentialsProvider(SessionKey key) {
+            var request = AssumeRoleRequest.builder()
+                    .roleArn(key.roleArn())
+                    .roleSessionName(key.roleSessionName())
+                    .externalId(key.externalId())
+                    .durationSeconds((int) ASSUME_ROLE_DURATION.toSeconds())
+                    .build();
+            var delegate = StsAssumeRoleCredentialsProvider.builder()
+                    .stsClient(sts)
+                    .refreshRequest(request)
+                    .asyncCredentialUpdateEnabled(true)
+                    .staleTime(CREDENTIALS_STALE_TIME)
+                    .prefetchTime(CREDENTIALS_PREFETCH_TIME)
+                    .build();
+            LOGGER.info("Created assume-role credentials provider session={}", key.roleSessionName());
+            return new AsyncCredentialsProvider(delegate, credentialsExecutor);
+        }
 
         @Override
-        public String toString() {
-            // Never expose roleArn or externalId.
-            return "CredentialsKey[region=" + region + ", session=" + roleSessionName + "]";
+        public void close() {
+            // Providers first: each refreshes through the STS client closed on the next line.
+            // Closing a provider releases only its own credential cache, never the STS client.
+            providers.close();
+            sts.close();
+            s3.close();
         }
     }
 
     /**
-     * Adapts {@link StsClient}, which is {@code SdkAutoCloseable}, to the cache's
-     * {@link AutoCloseable} contract.
+     * Identifies an assume-role credentials provider within a region. The session name is part of
+     * the key so that each topic keeps a stable {@code claim-check-{topic}} session in CloudTrail
+     * (ADR 0009).
      */
-    private record StsClientHandle(StsClient client) implements AutoCloseable {
+    private record SessionKey(String roleArn, String externalId, String roleSessionName) {
 
         @Override
-        public void close() {
-            client.close();
+        public String toString() {
+            // Never expose roleArn or externalId.
+            return "SessionKey[session=" + roleSessionName + "]";
+        }
+    }
+
+    /**
+     * Hands the proxy identity to a client without handing over its lifetime.
+     *
+     * <p>Closing an SDK client closes every closeable value in its configuration, the credentials
+     * provider included. The same provider backs every regional client here, so passing it
+     * directly would let one evicted client close the identity the surviving clients still sign
+     * with, and a workload-identity provider could no longer refresh. This wrapper is not
+     * closeable, so the SDK leaves it alone and {@link S3Clients#close()} closes the real provider
+     * once, after every client that used it has stopped.
+     */
+    private record SharedCredentialsProvider(AwsCredentialsProvider delegate) implements AwsCredentialsProvider {
+
+        @Override
+        public AwsCredentials resolveCredentials() {
+            return delegate.resolveCredentials();
+        }
+
+        @Override
+        public String toString() {
+            return "SharedCredentialsProvider";
         }
     }
 }

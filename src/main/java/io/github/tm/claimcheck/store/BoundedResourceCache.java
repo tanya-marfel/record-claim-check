@@ -12,6 +12,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Function;
 
 import org.slf4j.Logger;
@@ -31,6 +33,12 @@ import org.slf4j.LoggerFactory;
  * (ADR 0004), so eviction degrades throughput but never correctness. Capacities are sized so that
  * eviction does not occur for a normal number of mappings and topics.
  *
+ * <p>Closing an AWS client tears down its connection pool and blocks while it does, so eviction
+ * hands the close to {@code closer} rather than running it on the thread that happened to ask for
+ * the next resource, which on this path is a proxy event loop (ADR 0007). Only a {@code closer}
+ * that has stopped accepting work makes the caller close inline, because dropping the resource
+ * instead would leak it. {@link #close()} is the shutdown path and closes on the calling thread.
+ *
  * @param <K> cache key type
  * @param <V> cached resource type
  */
@@ -40,16 +48,21 @@ final class BoundedResourceCache<K, V extends AutoCloseable> implements AutoClos
 
     private final String resourceName;
     private final int capacity;
+    private final Executor closer;
     private final Map<K, V> entries;
 
     private boolean closed;
 
-    BoundedResourceCache(String resourceName, int capacity) {
+    /**
+     * @param closer runs the close of an evicted resource away from the calling thread
+     */
+    BoundedResourceCache(String resourceName, int capacity, Executor closer) {
         if (capacity <= 0) {
             throw new IllegalArgumentException("capacity must be positive");
         }
         this.resourceName = Objects.requireNonNull(resourceName, "resourceName");
         this.capacity = capacity;
+        this.closer = Objects.requireNonNull(closer, "closer");
         this.entries = new LinkedHashMap<>(16, 0.75f, true);
     }
 
@@ -82,7 +95,7 @@ final class BoundedResourceCache<K, V extends AutoCloseable> implements AutoClos
         if (evicted != null) {
             LOGGER.info("Evicting cached {} at capacity={}; in-flight operations on it fail retriably",
                     resourceName, capacity);
-            closeQuietly(evicted);
+            closeAsync(evicted);
         }
         return value;
     }
@@ -106,6 +119,18 @@ final class BoundedResourceCache<K, V extends AutoCloseable> implements AutoClos
             entries.clear();
         }
         toClose.forEach(this::closeQuietly);
+    }
+
+    private void closeAsync(V value) {
+        try {
+            closer.execute(() -> closeQuietly(value));
+        } catch (RejectedExecutionException e) {
+            // Leaving the resource unclosed would leak a connection pool, so the caller pays the
+            // close rather than losing it. Reaching this means cleanup is already saturated.
+            LOGGER.warn("Cleanup executor rejected closing an evicted {}; closing on the calling thread",
+                    resourceName);
+            closeQuietly(value);
+        }
     }
 
     private void closeQuietly(V value) {

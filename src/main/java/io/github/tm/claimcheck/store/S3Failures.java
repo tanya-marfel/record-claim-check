@@ -13,6 +13,7 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeoutException;
 
 import software.amazon.awssdk.core.exception.ApiCallAttemptTimeoutException;
@@ -66,7 +67,8 @@ final class S3Failures {
             Throwable throwable
     ) {
         var cause = unwrap(throwable);
-        if (cause instanceof ObjectStoreException alreadyMapped) {
+        var alreadyMapped = findInChain(cause, ObjectStoreException.class);
+        if (alreadyMapped != null) {
             return alreadyMapped;
         }
         var reason = classify(cause);
@@ -77,7 +79,10 @@ final class S3Failures {
      * Classifies {@code cause}, which must already be unwrapped.
      */
     static Reason classify(Throwable cause) {
-        if (cause instanceof ObjectStoreException storeException) {
+        // The SDK wraps a failure raised during credential resolution, so an already-classified
+        // failure can reach here nested rather than at the top of the chain.
+        var storeException = findInChain(cause, ObjectStoreException.class);
+        if (storeException != null) {
             return storeException.reason();
         }
         if (cause instanceof NoSuchKeyException) {
@@ -85,6 +90,10 @@ final class S3Failures {
         }
         if (isTimeout(cause)) {
             return Reason.TIMEOUT;
+        }
+        if (findInChain(cause, RejectedExecutionException.class) != null) {
+            // Work was shed because a bounded queue was full: load, not a permanent failure.
+            return Reason.THROTTLED_OR_UNAVAILABLE;
         }
         if (cause instanceof SdkServiceException serviceException) {
             return classifyServiceException(serviceException);
@@ -143,6 +152,20 @@ final class S3Failures {
             current = current.getCause() == current ? null : current.getCause();
         }
         return false;
+    }
+
+    /**
+     * Returns the first {@code type} in {@code cause}'s chain, or {@code null} when there is none.
+     */
+    private static <T extends Throwable> T findInChain(Throwable cause, Class<T> type) {
+        var current = cause;
+        while (current != null) {
+            if (type.isInstance(current)) {
+                return type.cast(current);
+            }
+            current = current.getCause() == current ? null : current.getCause();
+        }
+        return null;
     }
 
     private static String errorCodeOf(SdkServiceException exception) {

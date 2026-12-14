@@ -10,12 +10,16 @@ package io.github.tm.claimcheck.store;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.identity.spi.AwsCredentialsIdentity;
 import software.amazon.awssdk.identity.spi.IdentityProvider;
 import software.amazon.awssdk.identity.spi.ResolveIdentityRequest;
 import software.amazon.awssdk.utils.SdkAutoCloseable;
+
+import io.github.tm.claimcheck.spi.ObjectStoreException;
+import io.github.tm.claimcheck.spi.ObjectStoreException.Reason;
 
 /**
  * Resolves credentials from a delegate {@link AwsCredentialsProvider} on {@code executor} rather
@@ -29,6 +33,10 @@ import software.amazon.awssdk.utils.SdkAutoCloseable;
  *
  * <p>The SDK's own provider is used rather than a hand-written assume-role cache so that refresh,
  * prefetch, and expiry handling stay with the maintained implementation.
+ *
+ * <p>{@code executor} has a bounded queue. When it is full, the request is shed as a retriable
+ * failure instead of being queued: a backlog of credential work would hold heap and would, in any
+ * case, outlive the API call timeout of the requests waiting on it (ADR 0004).
  */
 final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsIdentity>, AutoCloseable {
 
@@ -47,7 +55,15 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
 
     @Override
     public CompletableFuture<? extends AwsCredentialsIdentity> resolveIdentity(ResolveIdentityRequest request) {
-        return CompletableFuture.supplyAsync(delegate::resolveCredentials, executor);
+        try {
+            return CompletableFuture.supplyAsync(delegate::resolveCredentials, executor);
+        } catch (RejectedExecutionException e) {
+            // Returned rather than thrown: the caller is an SDK identity resolution that may run
+            // on an event loop, and a failed stage keeps the failure on the request's own path.
+            return CompletableFuture.failedFuture(new ObjectStoreException(
+                    Reason.THROTTLED_OR_UNAVAILABLE,
+                    "credential resolution rejected: resolver queue is full"));
+        }
     }
 
     @Override

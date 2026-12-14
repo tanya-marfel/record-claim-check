@@ -39,6 +39,31 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class S3FailuresTest {
 
+    @Test
+    void returnsAnAlreadyClassifiedFailureFoundDeeperInTheChain() {
+        // The SDK wraps whatever credential resolution threw, so a failure this store already
+        // classified arrives nested rather than at the top of the chain.
+        var shed = new ObjectStoreException(Reason.THROTTLED_OR_UNAVAILABLE, "resolver queue is full");
+        var wrapped = SdkClientException.builder()
+                .message("Unable to load credentials")
+                .cause(new java.util.concurrent.CompletionException(shed))
+                .build();
+
+        var mapped = S3Failures.toObjectStoreException("get", TARGET, wrapped);
+
+        assertSame(shed, mapped, "an already-classified failure keeps its reason and message");
+    }
+
+    @Test
+    void classifiesShedWorkAsThrottledRatherThanUnknown() {
+        var rejected = SdkClientException.builder()
+                .message("Unable to load credentials")
+                .cause(new java.util.concurrent.RejectedExecutionException("queue is full"))
+                .build();
+
+        assertEquals(Reason.THROTTLED_OR_UNAVAILABLE, S3Failures.classify(rejected));
+    }
+
     private static final StorageTarget TARGET = new StorageTarget(
             "orders-large-payloads",
             "example-claim-checks-orders",

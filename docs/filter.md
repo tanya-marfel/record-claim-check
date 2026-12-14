@@ -175,7 +175,7 @@ The proxy assumes each mapping's role using its own identity from the default AW
 
 Implement `ProduceRequestFilter` and `FetchResponseFilter`, not the generic request and response interfaces. Rewrite records with `RecordStream` from `kroxylicious-kafka-message-tools` so batches, headers, control records, and producer fields stay intact.
 
-Resolve storage from the mapping snapshot. Create stores and credentials providers on first use, keep them in size-bounded caches, and close them when evicted and from `FilterFactory.close`. Filter methods must not block. Uploads and downloads return `CompletionStage`.
+Resolve storage from the mapping snapshot. Create stores and credentials providers on first use, keep them in size-bounded caches, and close them when evicted and from `FilterFactory.close`. Close an evicted resource away from the filter thread: tearing down a client's connection pool blocks. Group resources whose lifetimes depend on each other, so none is left using a closed one. Filter methods must not block. Uploads and downloads return `CompletionStage`. Bound anything that can queue behind a slow dependency, and shed rather than accumulate.
 
 Log topic, partition, value size, and a short digest prefix. Do not log payloads, full object keys, URLs, credentials, or authorization headers.
 
