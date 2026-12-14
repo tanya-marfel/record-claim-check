@@ -12,13 +12,13 @@ Implemented and tested:
 - **Pluggable Kroxylicious SPIs** (`io.github.tm.claimcheck.spi`): stateless `MappingSourceFactory` and `ObjectStoreFactory` plugin contracts, `StorageTarget`, and `ObjectStoreException` (with fixed `ObjectStoreException.Reason` outcomes).
 - **Storage mappings and resolver** (`io.github.tm.claimcheck.mapping`): mapping validation, fail-closed glob topic ownership enforcement, immutable `MappingSnapshot`, lock-free `StorageResolver`, and the built-in `FileMappingSource` YAML plugin with background reload watching.
 - **Non-blocking `ClaimCheck` filter** (`io.github.tm.claimcheck`): `ClaimCheck` (`FilterFactory`), `ClaimCheckConfig`, and `ClaimCheckFilter` (`ProduceRequestFilter` and `FetchResponseFilter`) using `RecordStream` to preserve record metadata, headers, compression, control batches, and producer fields, resolving Fetch/Produce v13+ topic IDs asynchronously, verifying restored size and SHA-256, and enforcing [ADR 0004](docs/adr/0004-fail-closed-on-storage-errors.md) fail-closed error codes.
-- **`S3ObjectStore`** (`io.github.tm.claimcheck.store`): non-blocking AWS SDK v2 `S3AsyncClient` plugin that assumes each mapping's IAM role through STS, sends the `roleArn` account as the expected bucket owner, keeps clients and credentials providers in size-bounded caches closed on eviction and at shutdown, bounds call and attempt timeouts and retries, and maps SDK failures onto the fixed `ObjectStoreException.Reason` outcomes.
+- **`S3ObjectStore`** (`io.github.tm.claimcheck.store`): non-blocking AWS SDK v2 `S3AsyncClient` plugin that assumes each mapping's IAM role through STS, sends the `roleArn` account as the expected bucket owner, keeps clients and credentials providers in size-bounded caches closed on eviction and at shutdown, streams downloads under the size the record's envelope declares, bounds call and attempt timeouts and retries, and maps SDK failures onto the fixed `ObjectStoreException.Reason` outcomes.
 - **Automated unit and in-VM integration tests**: verified with a test-only `InMemoryObjectStore` plugin (`src/test`), an in-VM KRaft Kafka 4.3.1 broker with real Java `KafkaProducer` and `KafkaConsumer` clients, and a disposable LocalStack container exercising the real S3 and STS calls.
 
 Still planned:
 
 - **Plugin packaging and Kubernetes/kind end-to-end manifests.**
-- **Further operational hardening**: in-flight concurrency bounds and metrics. Object downloads are currently buffered whole in memory, bounded only by the filter's `maxValueBytes` check on the envelope before the download starts.
+- **Further operational hardening**: in-flight concurrency bounds across partitions, and metrics. A download is held in memory while it is verified, bounded by the envelope's declared size (itself bounded by `maxValueBytes`) rather than by what the bucket happens to hold.
 
 Target behavior is defined in [docs/filter.md](docs/filter.md). See [docs/architecture.md](docs/architecture.md), [docs/tech-stack.md](docs/tech-stack.md), and [docs/adr](docs/adr) for component layout, dependencies, and accepted decisions.
 

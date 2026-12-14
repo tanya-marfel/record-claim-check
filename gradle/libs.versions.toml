@@ -3,6 +3,7 @@ kroxylicious = "0.25.0"
 kafka = "4.3.1"
 awssdk = "2.33.0"
 jackson = "2.22.3"
+reactive-streams = "1.0.4"
 junit = "6.1.3"
 
 [libraries]
@@ -19,6 +20,7 @@ awssdk-s3 = { module = "software.amazon.awssdk:s3" }
 awssdk-sts = { module = "software.amazon.awssdk:sts" }
 awssdk-url-connection-client = { module = "software.amazon.awssdk:url-connection-client" }
 awssdk-netty-nio-client = { module = "software.amazon.awssdk:netty-nio-client" }
+reactive-streams = { module = "org.reactivestreams:reactive-streams", version.ref = "reactive-streams" }
 junit-jupiter = { module = "org.junit.jupiter:junit-jupiter", version.ref = "junit" }
 junit-platform-launcher = { module = "org.junit.platform:junit-platform-launcher", version.ref = "junit" }
 kroxylicious-kafka-message-tools = { module = "io.kroxylicious:kroxylicious-kafka-message-tools" }

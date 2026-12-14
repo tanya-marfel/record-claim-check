@@ -55,6 +55,9 @@ class S3StoreTest {
             "payments.large"
     );
 
+    /** Generous bound for cases that are not about the size limit itself. */
+    private static final long MAX_BYTES = 64 * 1024;
+
     private static final String OBJECT_KEY =
             "claim-checks/orders.large/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 
@@ -90,7 +93,7 @@ class S3StoreTest {
         var stored = "restored-record-value".getBytes(StandardCharsets.UTF_8);
         supplier.client().storedObject(stored);
 
-        assertArrayEquals(stored, join(store.get(ORDERS_TARGET, OBJECT_KEY)));
+        assertArrayEquals(stored, join(store.get(ORDERS_TARGET, OBJECT_KEY, MAX_BYTES)));
 
         var request = supplier.client().getRequests().getFirst();
         assertEquals("example-claim-checks-orders", request.bucket());
@@ -100,7 +103,7 @@ class S3StoreTest {
 
     @Test
     void getAttachesTheMappingsAssumedRoleCredentials() {
-        store.get(ORDERS_TARGET, OBJECT_KEY);
+        store.get(ORDERS_TARGET, OBJECT_KEY, MAX_BYTES);
 
         var override = supplier.client().getRequests().getFirst().overrideConfiguration().orElseThrow();
         assertSame(supplier.credentials(), override.credentialsIdentityProvider().orElseThrow());
@@ -120,7 +123,7 @@ class S3StoreTest {
     void missingObjectFailsGetWithNotFound() {
         supplier.client().failGet(NoSuchKeyException.builder().build());
 
-        assertEquals(Reason.NOT_FOUND, reasonOf(store.get(ORDERS_TARGET, OBJECT_KEY)));
+        assertEquals(Reason.NOT_FOUND, reasonOf(store.get(ORDERS_TARGET, OBJECT_KEY, MAX_BYTES)));
     }
 
     @Test
@@ -140,7 +143,7 @@ class S3StoreTest {
                 .awsErrorDetails(AwsErrorDetails.builder().errorCode("AccessDenied").build())
                 .build());
 
-        assertEquals(Reason.ACCESS_DENIED, reasonOf(store.get(ORDERS_TARGET, OBJECT_KEY)));
+        assertEquals(Reason.ACCESS_DENIED, reasonOf(store.get(ORDERS_TARGET, OBJECT_KEY, MAX_BYTES)));
     }
 
     @Test
@@ -148,7 +151,7 @@ class S3StoreTest {
         supplier.failClientLookup(SdkClientException.create("no credentials configured"));
 
         var putStage = store.put(ORDERS_TARGET, OBJECT_KEY, new byte[1]);
-        var getStage = store.get(ORDERS_TARGET, OBJECT_KEY);
+        var getStage = store.get(ORDERS_TARGET, OBJECT_KEY, MAX_BYTES);
 
         assertEquals(Reason.OTHER, reasonOf(putStage));
         assertEquals(Reason.OTHER, reasonOf(getStage));
@@ -159,7 +162,7 @@ class S3StoreTest {
         store.close();
 
         assertEquals(Reason.OTHER, reasonOf(store.put(ORDERS_TARGET, OBJECT_KEY, new byte[1])));
-        assertEquals(Reason.OTHER, reasonOf(store.get(ORDERS_TARGET, OBJECT_KEY)));
+        assertEquals(Reason.OTHER, reasonOf(store.get(ORDERS_TARGET, OBJECT_KEY, MAX_BYTES)));
         assertTrue(supplier.client().putRequests().isEmpty());
         assertTrue(supplier.client().getRequests().isEmpty());
     }
@@ -184,7 +187,7 @@ class S3StoreTest {
     @Test
     void rejectsNullTarget() {
         assertThrows(NullPointerException.class, () -> store.put(null, OBJECT_KEY, new byte[1]));
-        assertThrows(NullPointerException.class, () -> store.get(null, OBJECT_KEY));
+        assertThrows(NullPointerException.class, () -> store.get(null, OBJECT_KEY, MAX_BYTES));
     }
 
     @Test
@@ -197,7 +200,51 @@ class S3StoreTest {
     @ValueSource(strings = {"   ", "\t"})
     void rejectsBlankObjectKey(String objectKey) {
         assertThrows(IllegalArgumentException.class, () -> store.put(ORDERS_TARGET, objectKey, new byte[1]));
-        assertThrows(IllegalArgumentException.class, () -> store.get(ORDERS_TARGET, objectKey));
+        assertThrows(IllegalArgumentException.class, () -> store.get(ORDERS_TARGET, objectKey, MAX_BYTES));
+    }
+
+    @Test
+    void rejectsAnObjectLargerThanTheRecordClaims() {
+        supplier.client().storedObject(new byte[64 * 1024]);
+
+        var failure = failureOf(store.get(ORDERS_TARGET, OBJECT_KEY, 1024));
+
+        assertEquals(Reason.OTHER, failure.reason(),
+                "an oversized object is a storage problem, not a record the consumer should disown");
+    }
+
+    @Test
+    void rejectsAnObjectThatUnderstatesItsLength() {
+        // The response claims the envelope's size but the body keeps coming: the bound is
+        // enforced on the bytes as they arrive, not on what the response says about them.
+        supplier.client().storedObject(new byte[64 * 1024]);
+        supplier.client().declaredContentLength(1024L);
+
+        assertEquals(Reason.OTHER, reasonOf(store.get(ORDERS_TARGET, OBJECT_KEY, 1024)));
+    }
+
+    @Test
+    void acceptsAnObjectExactlyAtTheLimit() {
+        var stored = new byte[1024];
+        supplier.client().storedObject(stored);
+
+        assertArrayEquals(stored, join(store.get(ORDERS_TARGET, OBJECT_KEY, stored.length)));
+    }
+
+    @Test
+    void theOversizeFailureNamesNeitherTheKeyNorTheBucket() {
+        supplier.client().storedObject(new byte[4096]);
+
+        var message = failureOf(store.get(ORDERS_TARGET, OBJECT_KEY, 16)).getMessage();
+
+        assertFalse(message.contains(OBJECT_KEY));
+        assertFalse(message.contains("example-claim-checks-orders"));
+        assertTrue(message.contains("orders-large-payloads"), "operators still need the storage id");
+    }
+
+    @Test
+    void rejectsANegativeSizeLimit() {
+        assertThrows(IllegalArgumentException.class, () -> store.get(ORDERS_TARGET, OBJECT_KEY, -1));
     }
 
     @Test
@@ -207,6 +254,11 @@ class S3StoreTest {
                 .anyMatch(method -> method.getName().toLowerCase(java.util.Locale.ROOT).contains("delete"));
 
         assertFalse(hasDelete);
+    }
+
+    private static ObjectStoreException failureOf(CompletionStage<?> stage) {
+        var failure = assertThrows(CompletionException.class, () -> stage.toCompletableFuture().join());
+        return (ObjectStoreException) failure.getCause();
     }
 
     private static <T> T join(CompletionStage<T> stage) {

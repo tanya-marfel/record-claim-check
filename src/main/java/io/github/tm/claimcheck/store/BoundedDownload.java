@@ -1,0 +1,166 @@
+/*
+ * Copyright 2026 Tanya Marfel
+ *
+ * Licensed under the Apache Software License version 2.0, available at
+ * http://www.apache.org/licenses/LICENSE-2.0
+ */
+
+package io.github.tm.claimcheck.store;
+
+import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
+import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
+
+import org.reactivestreams.Subscriber;
+import org.reactivestreams.Subscription;
+
+import software.amazon.awssdk.core.async.SdkPublisher;
+
+import io.github.tm.claimcheck.spi.ObjectStoreException;
+
+/**
+ * Collects a streamed object body into a byte array, refusing to buffer more than the caller
+ * allows (ADR 0010).
+ *
+ * <p>The claim-check envelope in the record states the payload's size, and the filter has already
+ * checked that size against {@code maxValueBytes}. The object in the bucket, however, is whatever
+ * is stored under that key: it may be larger than the envelope claims, through a stale overwrite
+ * or a tampered bucket. Buffering the whole response before comparing lengths would let such an
+ * object exhaust proxy memory, so the limit is applied to the bytes as they arrive and the
+ * subscription is cancelled as soon as it is passed.
+ *
+ * <p>One element is requested at a time, so at most a single chunk is in flight beyond what has
+ * been accumulated, and the accumulated bytes never exceed {@code maxBytes}.
+ */
+final class BoundedDownload {
+
+    /** Starting buffer size when the response does not declare a content length. */
+    private static final int DEFAULT_INITIAL_CAPACITY = 8 * 1024;
+
+    private BoundedDownload() {
+    }
+
+    /**
+     * Subscribes to {@code body} and completes with its bytes, or completes exceptionally with
+     * {@code tooLarge} when the object exceeds {@code maxBytes}.
+     *
+     * @param contentLength the length the response declares, or {@code null} when it declares none
+     */
+    static CompletableFuture<byte[]> collect(
+            SdkPublisher<ByteBuffer> body,
+            Long contentLength,
+            long maxBytes,
+            Supplier<ObjectStoreException> tooLarge
+    ) {
+        Objects.requireNonNull(body, "body");
+        Objects.requireNonNull(tooLarge, "tooLarge");
+        if (maxBytes < 0) {
+            throw new IllegalArgumentException("maxBytes must not be negative");
+        }
+        var result = new CompletableFuture<byte[]>();
+        if (contentLength != null && contentLength > maxBytes) {
+            // Reject before a single byte is buffered; the body is cancelled rather than drained.
+            body.subscribe(new CancellingSubscriber());
+            result.completeExceptionally(tooLarge.get());
+            return result;
+        }
+        var declared = contentLength == null ? DEFAULT_INITIAL_CAPACITY : contentLength;
+        var initialCapacity = (int) Math.max(0, Math.min(declared, maxBytes));
+        body.subscribe(new BoundedCollector(maxBytes, initialCapacity, tooLarge, result));
+        return result;
+    }
+
+    /**
+     * Accumulates chunks until the body completes, cancelling as soon as {@code maxBytes} is passed.
+     */
+    private static final class BoundedCollector implements Subscriber<ByteBuffer> {
+
+        private final long maxBytes;
+        private final Supplier<ObjectStoreException> tooLarge;
+        private final CompletableFuture<byte[]> result;
+        private final ByteArrayOutputStream buffer;
+        private final AtomicBoolean cancelled = new AtomicBoolean(false);
+
+        private Subscription subscription;
+        private long received;
+
+        private BoundedCollector(
+                long maxBytes,
+                int initialCapacity,
+                Supplier<ObjectStoreException> tooLarge,
+                CompletableFuture<byte[]> result
+        ) {
+            this.maxBytes = maxBytes;
+            this.tooLarge = tooLarge;
+            this.result = result;
+            this.buffer = new ByteArrayOutputStream(initialCapacity);
+        }
+
+        @Override
+        public void onSubscribe(Subscription subscription) {
+            this.subscription = subscription;
+            subscription.request(1);
+        }
+
+        @Override
+        public void onNext(ByteBuffer chunk) {
+            if (cancelled.get()) {
+                return;
+            }
+            var length = chunk.remaining();
+            if (received + length > maxBytes) {
+                if (cancelled.compareAndSet(false, true)) {
+                    subscription.cancel();
+                    result.completeExceptionally(tooLarge.get());
+                }
+                return;
+            }
+            received += length;
+            var bytes = new byte[length];
+            chunk.get(bytes);
+            buffer.write(bytes, 0, length);
+            subscription.request(1);
+        }
+
+        @Override
+        public void onError(Throwable error) {
+            // A cancelled subscription may still report the cancellation as an error; the
+            // oversize failure already completed the result, and completion is idempotent.
+            result.completeExceptionally(error);
+        }
+
+        @Override
+        public void onComplete() {
+            result.complete(buffer.toByteArray());
+        }
+    }
+
+    /**
+     * Cancels the body without reading it, used when the declared length already exceeds the limit.
+     */
+    private static final class CancellingSubscriber implements Subscriber<ByteBuffer> {
+
+        @Override
+        public void onSubscribe(Subscription subscription) {
+            subscription.cancel();
+        }
+
+        @Override
+        public void onNext(ByteBuffer chunk) {
+            // Nothing is accumulated: the subscription was cancelled on subscribe.
+        }
+
+        @Override
+        public void onError(Throwable error) {
+            // The failure is already reported as an oversize rejection.
+        }
+
+        @Override
+        public void onComplete() {
+            // The failure is already reported as an oversize rejection.
+        }
+    }
+}

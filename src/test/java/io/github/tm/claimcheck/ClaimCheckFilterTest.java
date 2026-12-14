@@ -336,7 +336,7 @@ class ClaimCheckFilterTest {
             }
 
             @Override
-            public CompletionStage<byte[]> get(StorageTarget target, String objectKey) {
+            public CompletionStage<byte[]> get(StorageTarget target, String objectKey, long maxBytes) {
                 return null;
             }
 
@@ -426,6 +426,19 @@ class ClaimCheckFilterTest {
 
         store.corrupt(ORDERS_BUCKET, key, Arrays.copyOf(payload, 50));
         assertFetchError(ORDERS_TOPIC, validEnv, Errors.CORRUPT_MESSAGE);
+    }
+
+    @Test
+    void fetchRejectsAnObjectLargerThanTheEnvelopeClaimsWithoutReturningIt() {
+        // A stale overwrite or a tampered bucket can leave a far larger object under the key.
+        // The store refuses it on size, so the proxy never buffers it and never restores it.
+        var payload = bytesOf('L', 200);
+        var validEnv = offloadAndGetEnvelope(ORDERS_TOPIC, payload);
+        var key = objectKey(ORDERS_TOPIC, ClaimCheckSupport.sha256(payload));
+
+        store.corrupt(ORDERS_BUCKET, key, bytesOf('L', 64 * 1024));
+
+        assertFetchError(ORDERS_TOPIC, validEnv, Errors.UNKNOWN_SERVER_ERROR);
     }
 
     @Test

@@ -134,9 +134,12 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
         }
 
         @Override
-        public CompletionStage<byte[]> get(StorageTarget target, String objectKey) {
+        public CompletionStage<byte[]> get(StorageTarget target, String objectKey, long maxBytes) {
             Objects.requireNonNull(target, "target");
             validateObjectKey(objectKey);
+            if (maxBytes < 0) {
+                throw new IllegalArgumentException("maxBytes must not be negative");
+            }
 
             if (closed.get()) {
                 return CompletableFuture.failedStage(
@@ -148,14 +151,14 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
 
             if (delayGets) {
                 var future = new CompletableFuture<byte[]>();
-                pendingGets.add(new PendingOp<>(future, () -> executeGet(id)));
+                pendingGets.add(new PendingOp<>(future, () -> executeGet(id, maxBytes)));
                 if (closed.get()) {
                     failPendingOperations();
                 }
                 return future;
             }
 
-            return executeGetNow(id);
+            return executeGetNow(id, maxBytes);
         }
 
         @Override
@@ -321,28 +324,40 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
             return null;
         }
 
-        private CompletionStage<byte[]> executeGetNow(ObjectId id) {
+        private CompletionStage<byte[]> executeGetNow(ObjectId id, long maxBytes) {
             try {
-                return CompletableFuture.completedStage(executeGet(id));
+                return CompletableFuture.completedStage(executeGet(id, maxBytes));
             } catch (ObjectStoreException e) {
                 return CompletableFuture.failedStage(e);
             }
         }
 
-        private byte[] executeGet(ObjectId id) {
+        private byte[] executeGet(ObjectId id, long maxBytes) {
             ObjectStoreException.Reason failure = resolveGetFailure(id);
             if (failure != null) {
                 throw new ObjectStoreException(failure, "injected get failure: " + failure);
             }
             byte[] corrupted = corruptedReads.get(id);
             if (corrupted != null) {
-                return corrupted.clone();
+                return bounded(corrupted, maxBytes);
             }
             byte[] stored = objects.get(id);
             if (stored == null) {
                 throw new ObjectStoreException(ObjectStoreException.Reason.NOT_FOUND, "object not found");
             }
-            return stored.clone();
+            return bounded(stored, maxBytes);
+        }
+
+        /**
+         * Enforces the caller's size bound as a real store does, so tests of the fetch path see
+         * the same failure when an object is larger than the record's envelope claims.
+         */
+        private byte[] bounded(byte[] bytes, long maxBytes) {
+            if (bytes.length > maxBytes) {
+                throw new ObjectStoreException(ObjectStoreException.Reason.OTHER,
+                        "stored object exceeds maxBytes=" + maxBytes);
+            }
+            return bytes.clone();
         }
 
         private ObjectStoreException.Reason resolvePutFailure(ObjectId id) {

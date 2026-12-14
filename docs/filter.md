@@ -87,7 +87,7 @@ A failed upload fails the produce. The proxy does not send the original value or
 - When `acks` is not 0, return a short-circuit `ProduceResponse` with a per-partition error.
 - When `acks` is 0, close the connection. That produce has no response.
 
-A failed download fails the fetch. The proxy does not return the envelope as the record value.
+A failed download fails the fetch. The proxy does not return the envelope as the record value. A download is bounded by the size the envelope declares: an object larger than that is refused while it arrives, so the proxy never buffers it whole and never restores it.
 
 - Set the error on the affected partition and clear that partition's records.
 - Other partitions in the same fetch may succeed.

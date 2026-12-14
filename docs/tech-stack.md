@@ -38,6 +38,7 @@ Kroxylicious loads filter plugins into a proxy runtime that already supplies `kr
 | `software.amazon.awssdk:s3` | `2.33.0` (BOM) | `implementation` | S3 object uploads/downloads and AWS `Region` metadata for mapping validation |
 | `software.amazon.awssdk:sts` | `2.33.0` (BOM) | `implementation` | Per-mapping `sts:AssumeRole` credentials providers ([ADR 0009](adr/0009-assume-one-role-per-storage-mapping.md)) |
 | `software.amazon.awssdk:netty-nio-client` | `2.33.0` (BOM) | `implementation` | Async HTTP client backing `S3AsyncClient`; `software.amazon.awssdk:s3` does not bring it transitively, and without it the async client fails to build ([ADR 0007](adr/0007-shared-nonblocking-object-store.md)) |
+| `org.reactivestreams:reactive-streams` | `1.0.4` | `implementation` | Subscriber and Subscription types for the SDK's streaming response API; the store subscribes to `GetObject` response bodies itself so a download can be bounded and cancelled while it arrives ([ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md)) |
 | `software.amazon.awssdk:url-connection-client` | `2.33.0` (BOM) | `implementation` | Sync HTTP client for the `StsClient` that `StsAssumeRoleCredentialsProvider` refreshes credentials with; that refresh runs on the store's own executor, never on a filter thread ([ADR 0009](adr/0009-assume-one-role-per-storage-mapping.md)) |
 
 ### No Kubernetes Dependency in Core

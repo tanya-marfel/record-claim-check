@@ -229,7 +229,9 @@ final class FetchRestorer {
             return CompletableFuture.completedStage(true);
         }
         return ClaimCheckSupport.safeAsync(
-                () -> objectStore.get(task.target, task.objectKey),
+                // The envelope's originalSize bounds what the store may buffer: an object larger
+                // than the record claims is rejected while it is being received, not after.
+                () -> objectStore.get(task.target, task.objectKey, task.envelope.originalSize()),
                 dispatchExecutor
         ).handle((bytes, throwable) -> {
             if (throwable != null) {

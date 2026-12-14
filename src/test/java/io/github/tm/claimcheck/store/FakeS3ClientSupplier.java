@@ -14,7 +14,6 @@ import java.util.concurrent.CompletableFuture;
 
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
-import software.amazon.awssdk.core.ResponseBytes;
 import software.amazon.awssdk.core.async.AsyncRequestBody;
 import software.amazon.awssdk.core.async.AsyncResponseTransformer;
 import software.amazon.awssdk.identity.spi.AwsCredentialsIdentity;
@@ -103,6 +102,7 @@ final class FakeS3ClientSupplier implements S3ClientSupplier {
 
         private byte[] lastPutBody;
         private byte[] storedObject = "stored-value".getBytes(StandardCharsets.UTF_8);
+        private Long declaredContentLength;
         private Throwable putFailure;
         private Throwable getFailure;
         private boolean closed;
@@ -118,7 +118,6 @@ final class FakeS3ClientSupplier implements S3ClientSupplier {
         }
 
         @Override
-        @SuppressWarnings("unchecked")
         public <ReturnT> CompletableFuture<ReturnT> getObject(
                 GetObjectRequest request,
                 AsyncResponseTransformer<GetObjectResponse, ReturnT> transformer
@@ -127,11 +126,13 @@ final class FakeS3ClientSupplier implements S3ClientSupplier {
             if (getFailure != null) {
                 return CompletableFuture.failedFuture(getFailure);
             }
-            // S3Store always asks for AsyncResponseTransformer.toBytes(); streaming behaviour is
-            // covered by the LocalStack integration test rather than re-implemented here.
-            var response = GetObjectResponse.builder().contentLength((long) storedObject.length).build();
-            return CompletableFuture.completedFuture(
-                    (ReturnT) ResponseBytes.fromByteArray(response, storedObject));
+            // Drive the transformer as the SDK does, so the store's own streaming collector runs
+            // here rather than being bypassed by a pre-assembled result.
+            var future = transformer.prepare();
+            var declared = declaredContentLength != null ? declaredContentLength : (long) storedObject.length;
+            transformer.onResponse(GetObjectResponse.builder().contentLength(declared).build());
+            transformer.onStream(AsyncRequestBody.fromBytes(storedObject));
+            return future;
         }
 
         @Override
@@ -162,6 +163,13 @@ final class FakeS3ClientSupplier implements S3ClientSupplier {
 
         void storedObject(byte[] bytes) {
             this.storedObject = bytes;
+        }
+
+        /**
+         * Makes the response understate the object's size, as a tampered or stale object would.
+         */
+        void declaredContentLength(Long contentLength) {
+            this.declaredContentLength = contentLength;
         }
 
         void failPut(Throwable failure) {

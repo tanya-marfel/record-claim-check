@@ -65,6 +65,9 @@ class S3StoreIntegrationTest {
     private static final String ACCOUNT_ID = "000000000000";
 
     private static final String TOPIC = "orders.large";
+    /** Above every payload these tests store; the size limit has its own test. */
+    private static final long MAX_BYTES = 8L * 1024 * 1024;
+
     private static final String OBJECT_KEY = "claim-checks/" + TOPIC + "/" + "a".repeat(64);
 
     private static final StaticCredentialsProvider PROXY_IDENTITY =
@@ -117,7 +120,7 @@ class S3StoreIntegrationTest {
 
         join(store.put(target(), OBJECT_KEY, value));
 
-        assertArrayEquals(value, join(store.get(target(), OBJECT_KEY)));
+        assertArrayEquals(value, join(store.get(target(), OBJECT_KEY, MAX_BYTES)));
     }
 
     @Test
@@ -130,7 +133,7 @@ class S3StoreIntegrationTest {
 
         join(store.put(target(), key, value));
 
-        assertArrayEquals(value, join(store.get(target(), key)));
+        assertArrayEquals(value, join(store.get(target(), key, MAX_BYTES)));
     }
 
     @Test
@@ -141,7 +144,7 @@ class S3StoreIntegrationTest {
         join(store.put(target(), key, value));
         join(store.put(target(), key, value));
 
-        assertArrayEquals(value, join(store.get(target(), key)));
+        assertArrayEquals(value, join(store.get(target(), key, MAX_BYTES)));
         assertEquals(1, countObjects(key));
     }
 
@@ -151,14 +154,14 @@ class S3StoreIntegrationTest {
 
         join(store.put(target(), key, new byte[0]));
 
-        assertArrayEquals(new byte[0], join(store.get(target(), key)));
+        assertArrayEquals(new byte[0], join(store.get(target(), key, MAX_BYTES)));
     }
 
     @Test
     void missingObjectIsReportedAsNotFound() {
         var key = "claim-checks/" + TOPIC + "/" + "e".repeat(64);
 
-        assertEquals(Reason.NOT_FOUND, reasonOf(store.get(target(), key)));
+        assertEquals(Reason.NOT_FOUND, reasonOf(store.get(target(), key, MAX_BYTES)));
     }
 
     @Test
@@ -172,16 +175,27 @@ class S3StoreIntegrationTest {
                 null,
                 TOPIC);
 
-        var reason = reasonOf(store.get(missingBucket, OBJECT_KEY));
+        var reason = reasonOf(store.get(missingBucket, OBJECT_KEY, MAX_BYTES));
 
         assertEquals(Reason.OTHER, reason, "a missing bucket must stay retriable, not surface as a corrupt record");
+    }
+
+    @Test
+    void anObjectLargerThanTheRecordClaimsIsRejectedRatherThanBuffered() {
+        var key = "claim-checks/" + TOPIC + "/" + "f".repeat(64);
+        var value = new byte[256 * 1024];
+
+        join(store.put(target(), key, value));
+
+        assertEquals(Reason.OTHER, reasonOf(store.get(target(), key, 1024)),
+                "the store must refuse an object larger than the envelope claims");
     }
 
     @Test
     void closedStoreRefusesFurtherOperations() {
         store.close();
 
-        assertEquals(Reason.OTHER, reasonOf(store.get(target(), OBJECT_KEY)));
+        assertEquals(Reason.OTHER, reasonOf(store.get(target(), OBJECT_KEY, MAX_BYTES)));
     }
 
     private void createBucket() {
