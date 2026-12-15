@@ -55,30 +55,53 @@ final class BoundedDownload {
             long maxBytes,
             Supplier<ObjectStoreException> tooLarge
     ) {
+        var result = new CompletableFuture<byte[]>();
+        collectInto(body, contentLength, maxBytes, tooLarge, result);
+        return result;
+    }
+
+    /**
+     * Subscribes to {@code body} and completes {@code result} with its bytes, or completes it
+     * exceptionally with {@code tooLarge} when the object exceeds {@code maxBytes}.
+     *
+     * <p>Completing {@code result} elsewhere, which is what the SDK does when it abandons a call
+     * on a timeout, stops the collection: the subscription is cancelled at the next chunk rather
+     * than filling a buffer for a request whose outcome is already decided.
+     *
+     * @param contentLength the length the response declares, or {@code null} when it declares none
+     */
+    static void collectInto(
+            SdkPublisher<ByteBuffer> body,
+            Long contentLength,
+            long maxBytes,
+            Supplier<ObjectStoreException> tooLarge,
+            CompletableFuture<byte[]> result
+    ) {
         Objects.requireNonNull(body, "body");
         Objects.requireNonNull(tooLarge, "tooLarge");
+        Objects.requireNonNull(result, "result");
         if (maxBytes < 0) {
             throw new IllegalArgumentException("maxBytes must not be negative");
         }
         if (contentLength != null && contentLength > maxBytes) {
-            return rejectWithoutBuffering(body, tooLarge);
+            rejectWithoutBuffering(body, tooLarge, result);
+            return;
         }
-        var result = new CompletableFuture<byte[]>();
         var declared = contentLength == null ? DEFAULT_INITIAL_CAPACITY : contentLength;
         var initialCapacity = (int) Math.max(0, Math.min(declared, maxBytes));
         body.subscribe(new BoundedCollector(maxBytes, initialCapacity, tooLarge, result));
-        return result;
     }
 
     /**
      * Rejects before a single byte is buffered: the body is cancelled rather than drained.
      */
-    private static CompletableFuture<byte[]> rejectWithoutBuffering(
+    private static void rejectWithoutBuffering(
             SdkPublisher<ByteBuffer> body,
-            Supplier<ObjectStoreException> tooLarge
+            Supplier<ObjectStoreException> tooLarge,
+            CompletableFuture<byte[]> result
     ) {
         body.subscribe(new CancellingSubscriber());
-        return CompletableFuture.failedFuture(tooLarge.get());
+        result.completeExceptionally(tooLarge.get());
     }
 
     /**
@@ -122,10 +145,13 @@ final class BoundedDownload {
             if (cancelled.get()) {
                 return;
             }
+            if (result.isDone()) {
+                cancelOnce();
+                return;
+            }
             var length = chunk.remaining();
             if (received + length > maxBytes) {
-                if (cancelled.compareAndSet(false, true)) {
-                    subscription.cancel();
+                if (cancelOnce()) {
                     result.completeExceptionally(tooLarge.get());
                 }
                 return;
@@ -145,6 +171,18 @@ final class BoundedDownload {
         @Override
         public void onComplete() {
             result.complete(buffer.toByteArray());
+        }
+
+        /**
+         * Cancels the subscription unless it is already cancelled, reporting whether this call was
+         * the one that did it, so that only one outcome is recorded.
+         */
+        private boolean cancelOnce() {
+            if (cancelled.compareAndSet(false, true)) {
+                subscription.cancel();
+                return true;
+            }
+            return false;
         }
     }
 

@@ -13,10 +13,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import software.amazon.awssdk.core.async.AsyncRequestBody;
-import software.amazon.awssdk.core.async.AsyncResponseTransformer;
-import software.amazon.awssdk.core.async.ResponsePublisher;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
-import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 
 import io.github.tm.claimcheck.spi.ObjectStore;
@@ -39,7 +36,9 @@ import io.github.tm.claimcheck.spi.StorageTarget;
  * response body is streamed and the subscription cancelled as soon as more bytes arrive than the
  * record's envelope claims, so an object larger than the record describes is never read in full
  * (ADR 0010). The filter has already rejected an envelope whose {@code originalSize} exceeds
- * {@code maxValueBytes}, which bounds {@code maxBytes} itself.
+ * {@code maxValueBytes}, which bounds {@code maxBytes} itself. Collection runs inside a
+ * {@link BoundedBytesTransformer} so that the client's call timeout covers the transfer rather
+ * than stopping at the response headers.
  */
 final class S3Store implements ObjectStore {
 
@@ -93,24 +92,11 @@ final class S3Store implements ObjectStore {
                     .overrideConfiguration(override -> override.credentialsProvider(credentials))
                     .build();
             return clients.clientFor(target)
-                    .getObject(request, AsyncResponseTransformer.toPublisher())
-                    .thenCompose(publisher -> receive(publisher, target, maxBytes))
+                    .getObject(request, new BoundedBytesTransformer(maxBytes, () -> oversized(target, maxBytes)))
                     .exceptionallyCompose(error -> failed("get", target, error));
         } catch (RuntimeException e) {
             return failed("get", target, e);
         }
-    }
-
-    private static CompletableFuture<byte[]> receive(
-            ResponsePublisher<GetObjectResponse> publisher,
-            StorageTarget target,
-            long maxBytes
-    ) {
-        return BoundedDownload.collect(
-                publisher,
-                publisher.response().contentLength(),
-                maxBytes,
-                () -> oversized(target, maxBytes));
     }
 
     /**
