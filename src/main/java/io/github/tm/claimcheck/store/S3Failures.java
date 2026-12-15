@@ -36,8 +36,10 @@ import io.github.tm.claimcheck.spi.StorageTarget;
  * and a {@code 403} returned in place of a {@code 404} (which S3 does when the assumed role lacks
  * {@code s3:ListBucket} on the prefix, see ADR 0009) are therefore never reported as missing.
  *
- * <p>Messages carry the operation, storage id, topic, and HTTP status only. Object keys, bucket
- * names, payloads, endpoints, and credentials never appear in them.
+ * <p>Messages carry the operation, storage id, topic, and HTTP status only. The SDK failure is
+ * not attached as the cause: it is replaced by a {@link RedactedCause} summarizing its type chain,
+ * status, error code, and request id. Object keys, bucket names, payloads, endpoints, and
+ * credentials therefore appear nowhere in a reported failure, message or cause.
  */
 final class S3Failures {
 
@@ -53,6 +55,12 @@ final class S3Failures {
             "unauthorizedoperation");
 
     private static final Set<String> NOT_FOUND_CODES = Set.of("nosuchkey");
+
+    /** Exception types named in a redacted summary before it is truncated. */
+    private static final int MAX_SUMMARIZED_CAUSES = 5;
+
+    /** Longest service-supplied field kept in a redacted summary. */
+    private static final int MAX_FIELD_LENGTH = 64;
 
     private S3Failures() {
     }
@@ -72,7 +80,8 @@ final class S3Failures {
             return alreadyMapped;
         }
         var reason = classify(cause);
-        return new ObjectStoreException(reason, describe(operation, target, reason, cause), cause);
+        return new ObjectStoreException(
+                reason, describe(operation, target, reason, cause), redacted(cause));
     }
 
     /**
@@ -198,6 +207,72 @@ final class S3Failures {
         return "S3 %s failed reason=%s%s %s".formatted(operation, reason, status, target);
     }
 
+    /**
+     * Replaces the SDK failure with a cause carrying its shape but none of its text.
+     *
+     * <p>An {@link ObjectStoreException} must not carry record payloads, credentials, signed URLs,
+     * full object keys, or configuration values in its message or in any of its causes. SDK
+     * messages do carry such values: a client failure quotes the endpoint it could not reach, and
+     * a signing or argument failure quotes the request it was given, object key included. Rendering
+     * one in a stack trace would publish them. The chain of exception types, the HTTP status, the
+     * service error code, and the request id say what went wrong without quoting anything, so those
+     * are kept and every message is dropped. The original stack trace is kept because its frames
+     * name code rather than data.
+     */
+    private static Throwable redacted(Throwable cause) {
+        var redacted = new RedactedCause(summarize(cause));
+        redacted.setStackTrace(cause.getStackTrace());
+        return redacted;
+    }
+
+    /**
+     * Summarizes {@code cause} as its chain of exception types followed, for a service failure, by
+     * the fields S3 defines: status, error code, and request id.
+     */
+    private static String summarize(Throwable cause) {
+        var summary = new StringBuilder(typeChainOf(cause));
+        if (cause instanceof SdkServiceException serviceException) {
+            summary.append(" status=").append(serviceException.statusCode());
+            appendIfPlainToken(summary, "errorCode", errorCodeOf(serviceException));
+            appendIfPlainToken(summary, "requestId", serviceException.requestId());
+        }
+        return summary.toString();
+    }
+
+    /**
+     * Names the exception types in {@code cause}'s chain, outermost first. A type name identifies
+     * the kind of failure, a refused connection against an expired certificate for example, and
+     * contains nothing the SDK was given.
+     */
+    private static String typeChainOf(Throwable cause) {
+        var types = new StringBuilder();
+        var current = cause;
+        for (int depth = 0; current != null && depth < MAX_SUMMARIZED_CAUSES; depth++) {
+            types.append(depth == 0 ? "" : " <- ").append(current.getClass().getSimpleName());
+            current = current.getCause() == current ? null : current.getCause();
+        }
+        return types.toString();
+    }
+
+    /**
+     * Appends a service-supplied field only when it is a short, plain token. The value arrives in a
+     * response header or body, so it is untrusted however ordinary it usually looks; anything else
+     * is dropped rather than rendered.
+     */
+    private static void appendIfPlainToken(StringBuilder summary, String field, String value) {
+        if (value == null || value.isBlank() || value.length() > MAX_FIELD_LENGTH) {
+            return;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            boolean plain = Character.isLetterOrDigit(c) && c < 128 || c == '.' || c == '_' || c == '-';
+            if (!plain) {
+                return;
+            }
+        }
+        summary.append(' ').append(field).append('=').append(value);
+    }
+
     private static String normalize(String errorCode) {
         return errorCode == null ? "" : errorCode.toLowerCase(Locale.ROOT);
     }
@@ -209,5 +284,17 @@ final class S3Failures {
             current = current.getCause();
         }
         return current;
+    }
+
+    /**
+     * Stands in for an SDK failure inside an {@link ObjectStoreException}'s chain. It carries a
+     * summary of that failure and its stack trace, and never its message or its own causes, so the
+     * whole chain can be rendered wherever the filter reports a storage error.
+     */
+    static final class RedactedCause extends RuntimeException {
+
+        private RedactedCause(String summary) {
+            super(summary);
+        }
     }
 }

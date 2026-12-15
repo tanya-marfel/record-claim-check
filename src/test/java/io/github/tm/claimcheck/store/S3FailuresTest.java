@@ -10,6 +10,8 @@ package io.github.tm.claimcheck.store;
 import java.io.IOException;
 import java.net.ConnectException;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
@@ -23,6 +25,7 @@ import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
 import software.amazon.awssdk.core.exception.ApiCallAttemptTimeoutException;
 import software.amazon.awssdk.core.exception.ApiCallTimeoutException;
 import software.amazon.awssdk.core.exception.SdkClientException;
+import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.services.s3.model.NoSuchBucketException;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.S3Exception;
@@ -32,8 +35,11 @@ import io.github.tm.claimcheck.spi.ObjectStoreException;
 import io.github.tm.claimcheck.spi.ObjectStoreException.Reason;
 import io.github.tm.claimcheck.spi.StorageTarget;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -222,12 +228,130 @@ class S3FailuresTest {
     }
 
     @Test
-    void originalFailureIsRetainedAsTheCause() {
+    void theSdkFailureIsNeverAttachedAsTheCause() {
         var original = s3Exception(500, "InternalError");
 
         var mapped = S3Failures.toObjectStoreException("put", TARGET, new CompletionException(original));
 
-        assertSame(original, mapped.getCause());
+        assertNotSame(original, mapped.getCause());
+        for (var link : chainOf(mapped)) {
+            assertFalse(link instanceof SdkException,
+                    "an SDK exception reached the chain: " + link.getClass().getName());
+        }
+    }
+
+    @Test
+    void theChainEndsAtTheRedactedCause() {
+        var mapped = S3Failures.toObjectStoreException("get", TARGET, s3Exception(404, "NoSuchKey"));
+
+        var cause = mapped.getCause();
+
+        assertTrue(cause instanceof S3Failures.RedactedCause, String.valueOf(cause));
+        assertNull(cause.getCause(), "a redacted cause carries no further causes");
+    }
+
+    @Test
+    void noServiceMessageTextSurvivesAnywhereInTheChain() {
+        var original = s3ExceptionWithMessage(400, "InvalidArgument",
+                "Invalid argument for key orders.large/9f2b" + "c7 token=should-not-appear");
+
+        var mapped = S3Failures.toObjectStoreException("get", TARGET, original);
+
+        assertNowhereInChain(mapped, "should-not-appear");
+        assertNowhereInChain(mapped, "9f2b" + "c7");
+        assertNowhereInChain(mapped, "Invalid argument for key");
+    }
+
+    @Test
+    void aClientFailureNeverRepeatsTheEndpointItCouldNotReach() {
+        var original = SdkClientException.builder()
+                .message("Unable to execute HTTP request: Connect to minio.example:9000 failed")
+                .cause(new ConnectException("Connection refused: minio.example/203.0.113.7:9000"))
+                .build();
+
+        var mapped = S3Failures.toObjectStoreException("put", TARGET, original);
+
+        assertNowhereInChain(mapped, "minio.example");
+        assertNowhereInChain(mapped, "203.0.113.7");
+        assertNowhereInChain(mapped, "9000");
+    }
+
+    @Test
+    void theRedactedCauseKeepsTheStatusErrorCodeAndRequestId() {
+        var original = s3ExceptionWithRequestId(503, "SlowDown", "XY7Z-REQUEST-9");
+
+        var mapped = S3Failures.toObjectStoreException("put", TARGET, original);
+        var summary = mapped.getCause().getMessage();
+
+        assertTrue(summary.contains("status=503"), summary);
+        assertTrue(summary.contains("errorCode=SlowDown"), summary);
+        assertTrue(summary.contains("requestId=XY7Z-REQUEST-9"), summary);
+    }
+
+    @Test
+    void theRedactedCauseNamesTheChainOfExceptionTypes() {
+        var original = SdkClientException.builder()
+                .message("Unable to execute HTTP request")
+                .cause(new ConnectException("Connection refused"))
+                .build();
+
+        var mapped = S3Failures.toObjectStoreException("get", TARGET, original);
+        var summary = mapped.getCause().getMessage();
+
+        assertTrue(summary.contains("SdkClientException"), summary);
+        assertTrue(summary.contains("ConnectException"), summary);
+    }
+
+    @Test
+    void aServiceFieldThatIsNotAPlainTokenIsDropped() {
+        var original = s3ExceptionWithRequestId(500, "InternalError", "id with spaces and <angle> brackets");
+
+        var mapped = S3Failures.toObjectStoreException("put", TARGET, original);
+        var summary = mapped.getCause().getMessage();
+
+        assertFalse(summary.contains("requestId"), summary);
+        assertNowhereInChain(mapped, "angle");
+    }
+
+    @Test
+    void anOverlongServiceFieldIsDropped() {
+        var original = s3ExceptionWithRequestId(500, "InternalError", "a".repeat(65));
+
+        var mapped = S3Failures.toObjectStoreException("put", TARGET, original);
+
+        assertFalse(mapped.getCause().getMessage().contains("requestId"), mapped.getCause().getMessage());
+    }
+
+    @Test
+    void theRedactedCauseKeepsTheOriginalStackTraceSoTheFailureIsStillLocatable() {
+        var original = s3Exception(500, "InternalError");
+
+        var mapped = S3Failures.toObjectStoreException("put", TARGET, original);
+
+        assertArrayEquals(original.getStackTrace(), mapped.getCause().getStackTrace());
+    }
+
+    /**
+     * Fails when {@code value} appears in the message or rendering of any link in
+     * {@code failure}'s chain, which is what a logged stack trace would print.
+     */
+    private static void assertNowhereInChain(Throwable failure, String value) {
+        for (var link : chainOf(failure)) {
+            var message = String.valueOf(link.getMessage());
+            assertFalse(message.contains(value),
+                    "%s leaked through %s message: %s".formatted(value, link.getClass().getSimpleName(), message));
+            var rendered = link.toString();
+            assertFalse(rendered.contains(value),
+                    "%s leaked through %s toString: %s".formatted(value, link.getClass().getSimpleName(), rendered));
+        }
+    }
+
+    private static List<Throwable> chainOf(Throwable failure) {
+        var chain = new ArrayList<Throwable>();
+        for (var current = failure; current != null && !chain.contains(current); current = current.getCause()) {
+            chain.add(current);
+        }
+        return chain;
     }
 
     /**
@@ -238,6 +362,30 @@ class S3FailuresTest {
         return SdkClientException.builder()
                 .message("Unable to load credentials")
                 .cause(cause)
+                .build();
+    }
+
+    private static S3Exception s3ExceptionWithMessage(int statusCode, String errorCode, String message) {
+        return (S3Exception) S3Exception.builder()
+                .statusCode(statusCode)
+                .awsErrorDetails(AwsErrorDetails.builder()
+                        .errorCode(errorCode)
+                        .errorMessage(message)
+                        .serviceName("S3")
+                        .build())
+                .message(message)
+                .build();
+    }
+
+    private static S3Exception s3ExceptionWithRequestId(int statusCode, String errorCode, String requestId) {
+        return (S3Exception) S3Exception.builder()
+                .statusCode(statusCode)
+                .requestId(requestId)
+                .awsErrorDetails(AwsErrorDetails.builder()
+                        .errorCode(errorCode)
+                        .serviceName("S3")
+                        .build())
+                .message("service error")
                 .build();
     }
 
