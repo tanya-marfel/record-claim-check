@@ -59,10 +59,10 @@ import io.github.tm.claimcheck.spi.StorageTarget;
  *
  * <p>Nothing is created on the thread that asks for it. Building an AWS client reads the shared
  * configuration profile from disk, to resolve defaults such as FIPS endpoints, and starts an HTTP
- * client; under the cache's lock that would stall every other lookup as well as the caller, which
- * on this path is a proxy event loop (ADR 0007). A request whose clients are already cached is
- * answered from a hash lookup with a completed stage, and only a first use for a region or topic
- * is handed to the builder executor.
+ * client, which is far too slow for a proxy event loop (ADR 0007). A request whose clients are
+ * already cached is answered from two hash lookups with a completed stage; only a first use for a
+ * region or topic is handed to the builder executor, and the wait for it is paid by a builder
+ * thread rather than by the event loop or by a lookup for any other region or topic.
  */
 final class S3Clients implements S3ClientSupplier {
 
@@ -215,10 +215,11 @@ final class S3Clients implements S3ClientSupplier {
     /**
      * Creates whatever is missing on the builder executor.
      *
-     * <p>Concurrent first requests for the same region do not build it twice: the cache creates
-     * under its own lock, so the second request waits there, on a builder thread rather than on
-     * the thread that asked. A rejected submission means the builder queue is full, which is load,
-     * so it becomes a retriable failure rather than a wait.
+     * <p>Concurrent first requests for the same region do not build it twice: the cache lets one
+     * of them build and the rest wait on that build, on builder threads rather than on the threads
+     * that asked. That wait is off the cache's monitor, so a cold region holds up neither a warm
+     * lookup nor a build for another region. A rejected submission means the builder queue is
+     * full, which is load, so it becomes a retriable failure rather than a wait.
      */
     private CompletionStage<S3Access> buildAccess(String region, SessionKey key) {
         try {
