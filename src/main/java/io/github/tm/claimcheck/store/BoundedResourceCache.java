@@ -24,9 +24,10 @@ import org.slf4j.LoggerFactory;
  * when they are evicted and when the cache itself is closed (ADR 0007, ADR 0009).
  *
  * <p>Lookups are guarded by a short critical section rather than a lock-free structure: the body
- * is a hash lookup, and entries are created only on first use, so a filter thread never waits on
- * I/O here. Creation of a new value does run under the lock, which keeps a single client or
- * credentials provider from being built twice for the same key.
+ * is a hash lookup. Creation of a new value does run under the lock, which keeps a single client
+ * or credentials provider from being built twice for the same key, but it also means a caller
+ * that must not block, a proxy event loop for example, must not call {@link #get(Object, Function)}
+ * at all: it asks {@link #peek(Object)} first and hands creation to an executor when that misses.
  *
  * <p>Eviction closes a resource that may still have operations in flight. Those operations fail,
  * and the filter maps the failure to a retriable error rather than to missing or incorrect data
@@ -98,6 +99,24 @@ final class BoundedResourceCache<K, V extends AutoCloseable> implements AutoClos
             closeAsync(evicted);
         }
         return value;
+    }
+
+    /**
+     * Returns the resource cached under {@code key}, or {@code null} when there is none.
+     *
+     * <p>Nothing is created. This is the lookup a caller makes when it may not pay for creation
+     * itself, a proxy event loop for example, so that it can hand the work to an executor and only
+     * then call {@link #get(Object, Function)}. The entry counts as used, so a resource found here
+     * is not the next one evicted.
+     *
+     * @throws IllegalStateException if the cache has been closed
+     */
+    synchronized V peek(K key) {
+        Objects.requireNonNull(key, "key");
+        if (closed) {
+            throw new IllegalStateException(resourceName + " cache is closed");
+        }
+        return entries.get(key);
     }
 
     /**

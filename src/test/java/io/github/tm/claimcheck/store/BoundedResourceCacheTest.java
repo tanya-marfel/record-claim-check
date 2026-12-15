@@ -19,6 +19,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class BoundedResourceCacheTest {
@@ -193,6 +195,46 @@ class BoundedResourceCacheTest {
 
         assertTrue(resource.closed, "shutdown closes on the calling thread so it is deterministic");
         assertTrue(queued.isEmpty());
+    }
+
+    @Test
+    void peekReturnsNothingRatherThanCreating() {
+        var creations = new AtomicInteger();
+        try (var cache = new BoundedResourceCache<String, Resource>("resource", 4, Runnable::run)) {
+            assertNull(cache.peek("a"),
+                    "a caller that may not pay for creation must be able to ask without starting it");
+            assertEquals(0, creations.get());
+
+            cache.get("a", key -> newResource(key, creations));
+
+            assertNotNull(cache.peek("a"));
+            assertEquals(1, creations.get(), "peeking after creation does not create a second one");
+        }
+    }
+
+    @Test
+    void peekCountsAsUseSoAPeekedResourceIsNotTheNextEvicted() {
+        try (var cache = new BoundedResourceCache<String, Resource>("resource", 2, Runnable::run)) {
+            var first = cache.get("a", Resource::new);
+            cache.get("b", Resource::new);
+
+            cache.peek("a");
+            cache.get("c", Resource::new);
+
+            assertFalse(first.closed, "the peeked resource was the most recently used, so it stays");
+            assertNotNull(cache.peek("a"));
+            assertNull(cache.peek("b"), "the least recently used entry was evicted instead");
+        }
+    }
+
+    @Test
+    void peekOnAClosedCacheFails() {
+        var cache = new BoundedResourceCache<String, Resource>("resource", 4, Runnable::run);
+        cache.get("a", Resource::new);
+
+        cache.close();
+
+        assertThrows(IllegalStateException.class, () -> cache.peek("a"));
     }
 
     private static void markRecentlyUsed(BoundedResourceCache<String, Resource> cache, String key) {
