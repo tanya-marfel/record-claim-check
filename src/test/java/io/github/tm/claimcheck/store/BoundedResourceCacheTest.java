@@ -10,9 +10,12 @@ package io.github.tm.claimcheck.store;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 import org.junit.jupiter.api.Test;
 
@@ -29,6 +32,7 @@ class BoundedResourceCacheTest {
     private static final int ROOMY = 4;
     private static final int ONE_ENTRY = 1;
     private static final int TWO_ENTRIES = 2;
+    private static final long TIMEOUT_SECONDS = 10;
 
     @Test
     void createsOnFirstUseAndReusesAfterwards() {
@@ -194,6 +198,106 @@ class BoundedResourceCacheTest {
         assertTrue(queued.isEmpty());
     }
 
+    @Test
+    void aSlowBuildDoesNotHoldUpLookupsOfOtherKeys() {
+        var buildStarted = new CountDownLatch(1);
+        var releaseBuild = new CountDownLatch(1);
+        try (var cache = cacheOf(ROOMY)) {
+            var warm = cache.get("warm", Resource::new);
+            var slow = new Caller(cache, "slow", key -> blockedBuild(key, buildStarted, releaseBuild));
+            awaitLatch(buildStarted);
+
+            var warmLookup = new Caller(cache, "warm", Resource::new).finish();
+            var otherBuild = new Caller(cache, "other", Resource::new).finish();
+
+            assertSame(warm, warmLookup.resource());
+            assertEquals("other", otherBuild.resource().key);
+            assertTrue(slow.isStillRunning(), "the slow build was still in progress while the others were served");
+
+            releaseBuild.countDown();
+            assertEquals("slow", slow.finish().resource().key);
+        }
+    }
+
+    @Test
+    void callersForTheSameKeyShareOneBuild() {
+        var builds = new AtomicInteger();
+        var buildStarted = new CountDownLatch(1);
+        var releaseBuild = new CountDownLatch(1);
+        try (var cache = cacheOf(ROOMY)) {
+            var builder = new Caller(cache, "a", key -> {
+                builds.incrementAndGet();
+                return blockedBuild(key, buildStarted, releaseBuild);
+            });
+            awaitLatch(buildStarted);
+            var waiter = new Caller(cache, "a", key -> newResource(key, builds));
+            waiter.awaitWaiting();
+
+            releaseBuild.countDown();
+
+            assertSame(builder.finish().resource(), waiter.finish().resource());
+            assertEquals(1, builds.get(), "a caller that arrives during a build waits for it instead of repeating it");
+        }
+    }
+
+    @Test
+    void aFailedBuildIsSharedWithWaitersAndLeavesTheKeyFree() {
+        var failure = new IllegalStateException("no credentials configured");
+        var buildStarted = new CountDownLatch(1);
+        var releaseBuild = new CountDownLatch(1);
+        try (var cache = cacheOf(ROOMY)) {
+            var builder = new Caller(cache, "a", key -> {
+                buildStarted.countDown();
+                awaitLatch(releaseBuild);
+                throw failure;
+            });
+            awaitLatch(buildStarted);
+            var waiter = new Caller(cache, "a", Resource::new);
+            waiter.awaitWaiting();
+
+            releaseBuild.countDown();
+
+            assertSame(failure, builder.finish().failure());
+            assertSame(failure, waiter.finish().failure());
+            assertEquals(0, cache.size(), "a failed build must not leave a reservation behind");
+            assertEquals("a", cache.get("a", Resource::new).key, "the next call builds again");
+        }
+    }
+
+    @Test
+    void aKeyStillBeingBuiltIsNotEvicted() {
+        var buildStarted = new CountDownLatch(1);
+        var releaseBuild = new CountDownLatch(1);
+        try (var cache = cacheOf(ONE_ENTRY)) {
+            var slow = new Caller(cache, "slow", key -> blockedBuild(key, buildStarted, releaseBuild));
+            awaitLatch(buildStarted);
+
+            var other = cache.get("other", Resource::new);
+            releaseBuild.countDown();
+            var built = slow.finish().resource();
+
+            assertFalse(built.closed, "evicting a build in flight would hand its caller a closed resource");
+            assertFalse(other.closed);
+            assertEquals(2, cache.size(), "over capacity by the build in flight, until the next insertion");
+        }
+    }
+
+    @Test
+    void aResourceBuiltAfterTheCacheClosesIsClosedByItsBuilder() {
+        var buildStarted = new CountDownLatch(1);
+        var releaseBuild = new CountDownLatch(1);
+        var cache = cacheOf(ROOMY);
+        var builder = new Caller(cache, "a", key -> blockedBuild(key, buildStarted, releaseBuild));
+        awaitLatch(buildStarted);
+
+        cache.close();
+        releaseBuild.countDown();
+
+        var built = builder.finish().resource();
+        assertTrue(built.closed, "a resource finished after shutdown has no owner left, so it must not leak");
+        assertEquals(1, built.closeCount);
+    }
+
     private static BoundedResourceCache<String, Resource> cacheOf(int capacity) {
         return new BoundedResourceCache<>(NAME, capacity, Runnable::run);
     }
@@ -205,6 +309,76 @@ class BoundedResourceCacheTest {
     private static Resource newResource(String key, AtomicInteger creations) {
         creations.incrementAndGet();
         return new Resource(key);
+    }
+
+    private static Resource blockedBuild(String key, CountDownLatch started, CountDownLatch release) {
+        started.countDown();
+        awaitLatch(release);
+        return new Resource(key);
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+        try {
+            assertTrue(latch.await(TIMEOUT_SECONDS, TimeUnit.SECONDS), "timed out waiting on the test's latch");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("interrupted while waiting on the test's latch", e);
+        }
+    }
+
+    /**
+     * Calls {@code cache.get} on a thread of its own and keeps the outcome, so a test can leave a
+     * build in flight and observe what other callers do meanwhile. A caller that never returns
+     * fails the test at {@link #finish()} rather than hanging it.
+     */
+    private static final class Caller {
+
+        private final Thread thread;
+        private volatile Resource resource;
+        private volatile Throwable failure;
+
+        private Caller(BoundedResourceCache<String, Resource> cache, String key, Function<String, Resource> factory) {
+            this.thread = new Thread(() -> {
+                try {
+                    resource = cache.get(key, factory);
+                } catch (RuntimeException | Error thrown) {
+                    failure = thrown;
+                }
+            });
+            thread.setDaemon(true);
+            thread.start();
+        }
+
+        private void awaitWaiting() {
+            var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS);
+            while (thread.getState() != Thread.State.WAITING) {
+                assertTrue(System.nanoTime() < deadline, "the caller never started waiting");
+                Thread.onSpinWait();
+            }
+        }
+
+        private boolean isStillRunning() {
+            return thread.isAlive();
+        }
+
+        private Caller finish() {
+            try {
+                thread.join(TimeUnit.SECONDS.toMillis(TIMEOUT_SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("interrupted while waiting for the caller", e);
+            }
+            assertFalse(thread.isAlive(), "the caller did not return");
+            return this;
+        }
+
+        private Resource resource() {
+            return resource;
+        }
+
+        private Throwable failure() {
+            return failure;
+        }
     }
 
     private static final class Resource implements AutoCloseable {
