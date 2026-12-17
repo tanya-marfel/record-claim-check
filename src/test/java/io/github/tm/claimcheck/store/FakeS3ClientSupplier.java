@@ -11,7 +11,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
 
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
@@ -33,9 +32,6 @@ import io.github.tm.claimcheck.spi.StorageTarget;
  *
  * <p>Service client interfaces in the AWS SDK declare their operations as {@code default} methods,
  * so the fake client overrides only the two operations the store calls.
- *
- * <p>Access is always already available here, so the stage this returns is complete and the store
- * runs on the calling thread. Creation that has to wait is {@link S3ClientsTest}'s subject.
  */
 final class FakeS3ClientSupplier implements S3ClientSupplier {
 
@@ -43,22 +39,28 @@ final class FakeS3ClientSupplier implements S3ClientSupplier {
     private final IdentityProvider<AwsCredentialsIdentity> credentials =
             StaticCredentialsProvider.create(AwsBasicCredentials.create("test-access-key", "test-secret-key"));
 
-    private final List<StorageTarget> accessRequests = new ArrayList<>();
+    private final List<StorageTarget> clientRequests = new ArrayList<>();
+    private final List<StorageTarget> credentialRequests = new ArrayList<>();
 
     private boolean closed;
-    private RuntimeException lookupFailure;
-    private RuntimeException creationFailure;
+    private RuntimeException clientFailure;
 
     @Override
-    public CompletionStage<S3Access> accessFor(StorageTarget target) {
-        accessRequests.add(target);
-        if (lookupFailure != null) {
-            throw lookupFailure;
+    public S3AsyncClient clientFor(StorageTarget target) {
+        clientRequests.add(target);
+        if (clientFailure != null) {
+            throw clientFailure;
         }
-        if (creationFailure != null) {
-            return CompletableFuture.failedFuture(creationFailure);
+        return client;
+    }
+
+    @Override
+    public IdentityProvider<AwsCredentialsIdentity> credentialsFor(StorageTarget target) {
+        credentialRequests.add(target);
+        if (clientFailure != null) {
+            throw clientFailure;
         }
-        return CompletableFuture.completedFuture(new S3Access(client, credentials));
+        return credentials;
     }
 
     @Override
@@ -78,23 +80,16 @@ final class FakeS3ClientSupplier implements S3ClientSupplier {
         return credentials;
     }
 
-    List<StorageTarget> accessRequests() {
-        return accessRequests;
+    List<StorageTarget> clientRequests() {
+        return clientRequests;
     }
 
-    /**
-     * Fails the lookup on the calling thread, the way a closed or misconfigured supplier does
-     * before it reaches an executor.
-     */
+    List<StorageTarget> credentialRequests() {
+        return credentialRequests;
+    }
+
     void failClientLookup(RuntimeException failure) {
-        this.lookupFailure = failure;
-    }
-
-    /**
-     * Fails the returned stage, the way creation on the builder executor does.
-     */
-    void failClientCreation(RuntimeException failure) {
-        this.creationFailure = failure;
+        this.clientFailure = failure;
     }
 
     /**

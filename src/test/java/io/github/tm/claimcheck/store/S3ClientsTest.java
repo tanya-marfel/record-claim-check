@@ -7,13 +7,6 @@
 
 package io.github.tm.claimcheck.store;
 
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.CompletionException;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.ThreadPoolExecutor;
-import java.util.concurrent.TimeUnit;
-
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -24,18 +17,10 @@ import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.utils.SdkAutoCloseable;
 
-import software.amazon.awssdk.identity.spi.AwsCredentialsIdentity;
-import software.amazon.awssdk.identity.spi.IdentityProvider;
-import software.amazon.awssdk.services.s3.S3AsyncClient;
-
-import io.github.tm.claimcheck.spi.ObjectStoreException;
-import io.github.tm.claimcheck.spi.ObjectStoreException.Reason;
 import io.github.tm.claimcheck.spi.StorageTarget;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertInstanceOf;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -59,9 +44,9 @@ class S3ClientsTest {
     void reusesOneClientPerRegion() {
         clients = newClients();
 
-        var first = clientFor(clients, target("eu-west-1", "orders.large", "role/claim-check/orders"));
-        var second = clientFor(clients, target("eu-west-1", "orders.other", "role/claim-check/other"));
-        var otherRegion = clientFor(clients, target("us-east-1", "orders.large", "role/claim-check/orders"));
+        var first = clients.clientFor(target("eu-west-1", "orders.large", "role/claim-check/orders"));
+        var second = clients.clientFor(target("eu-west-1", "orders.other", "role/claim-check/other"));
+        var otherRegion = clients.clientFor(target("us-east-1", "orders.large", "role/claim-check/orders"));
 
         assertSame(first, second, "mappings sharing a region share one client and connection pool");
         assertNotSame(first, otherRegion);
@@ -72,8 +57,8 @@ class S3ClientsTest {
         clients = newClients();
         var target = target("eu-west-1", "orders.large", "role/claim-check/orders");
 
-        var first = credentialsFor(clients, target);
-        var second = credentialsFor(clients, target);
+        var first = clients.credentialsFor(target);
+        var second = clients.credentialsFor(target);
 
         assertSame(first, second);
     }
@@ -83,10 +68,10 @@ class S3ClientsTest {
         clients = newClients();
         var orders = target("eu-west-1", "orders.large", "role/claim-check/orders");
 
-        var byRole = credentialsFor(clients, target("eu-west-1", "orders.large", "role/claim-check/other"));
-        var byTopic = credentialsFor(clients, target("eu-west-1", "orders.small", "role/claim-check/orders"));
-        var byRegion = credentialsFor(clients, target("us-east-1", "orders.large", "role/claim-check/orders"));
-        var baseline = credentialsFor(clients, orders);
+        var byRole = clients.credentialsFor(target("eu-west-1", "orders.large", "role/claim-check/other"));
+        var byTopic = clients.credentialsFor(target("eu-west-1", "orders.small", "role/claim-check/orders"));
+        var byRegion = clients.credentialsFor(target("us-east-1", "orders.large", "role/claim-check/orders"));
+        var baseline = clients.credentialsFor(orders);
 
         assertNotSame(baseline, byRole);
         assertNotSame(baseline, byTopic);
@@ -96,20 +81,20 @@ class S3ClientsTest {
     @Test
     void closeIsIdempotentAndRefusesLaterUse() {
         clients = newClients();
-        clientFor(clients, target("eu-west-1", "orders.large", "role/claim-check/orders"));
+        clients.clientFor(target("eu-west-1", "orders.large", "role/claim-check/orders"));
 
         clients.close();
         clients.close();
 
         assertThrows(IllegalStateException.class,
-                () -> clientFor(clients, target("eu-west-1", "orders.large", "role/claim-check/orders")));
+                () -> clients.clientFor(target("eu-west-1", "orders.large", "role/claim-check/orders")));
     }
 
     @Test
     void acceptsAPlaintextEndpointForLocalDevelopment() {
         clients = new S3Clients(new S3ObjectStoreConfig("http://localhost:4566", true), PROXY_IDENTITY);
 
-        var client = clientFor(clients, target("us-east-1", "orders.large", "role/claim-check/orders"));
+        var client = clients.clientFor(target("us-east-1", "orders.large", "role/claim-check/orders"));
 
         assertTrue(client != null);
     }
@@ -152,8 +137,8 @@ class S3ClientsTest {
     void closingAClientDoesNotCloseTheSharedProxyIdentity() {
         var identity = new TrackingIdentity();
         clients = new S3Clients(S3ObjectStoreConfig.defaults(), identity);
-        clientFor(clients, target("eu-west-1", "orders.large", "role/claim-check/orders"));
-        credentialsFor(clients, target("eu-west-1", "orders.large", "role/claim-check/orders"));
+        clients.clientFor(target("eu-west-1", "orders.large", "role/claim-check/orders"));
+        clients.credentialsFor(target("eu-west-1", "orders.large", "role/claim-check/orders"));
 
         clients.close();
         clients = null;
@@ -168,10 +153,10 @@ class S3ClientsTest {
     void evictingARegionAlsoDropsTheCredentialsProvidersBuiltFromItsStsClient() {
         clients = new S3Clients(S3ObjectStoreConfig.defaults(), PROXY_IDENTITY, 1, 8);
         var orders = target("eu-west-1", "orders.large", "role/claim-check/orders");
-        var first = credentialsFor(clients, orders);
+        var first = clients.credentialsFor(orders);
 
-        credentialsFor(clients, target("us-east-1", "orders.large", "role/claim-check/orders"));
-        var afterEviction = credentialsFor(clients, orders);
+        clients.credentialsFor(target("us-east-1", "orders.large", "role/claim-check/orders"));
+        var afterEviction = clients.credentialsFor(orders);
 
         assertNotSame(first, afterEviction,
                 "a provider must not outlive the STS client it was built from");
@@ -181,117 +166,15 @@ class S3ClientsTest {
     void aRegionsClientsAreRebuiltTogetherAfterEviction() {
         clients = new S3Clients(S3ObjectStoreConfig.defaults(), PROXY_IDENTITY, 1, 8);
         var orders = target("eu-west-1", "orders.large", "role/claim-check/orders");
-        var first = clientFor(clients, orders);
+        var first = clients.clientFor(orders);
 
-        clientFor(clients, target("us-east-1", "orders.large", "role/claim-check/orders"));
+        clients.clientFor(target("us-east-1", "orders.large", "role/claim-check/orders"));
 
-        assertNotSame(first, clientFor(clients, orders));
-    }
-
-    @Test
-    void aColdRegionIsNeverBuiltOnTheCallingThread() {
-        var builder = new HeldExecutor();
-        clients = new S3Clients(S3ObjectStoreConfig.defaults(), PROXY_IDENTITY, 8, 8, builder);
-
-        var pending = clients.accessFor(target("eu-west-1", "orders.large", "role/claim-check/orders"));
-
-        assertFalse(pending.toCompletableFuture().isDone(),
-                "building a client reads the shared config profile and starts an HTTP client, "
-                        + "which must not happen on a proxy event loop");
-
-        builder.release();
-
-        assertNotNull(pending.toCompletableFuture().join().client());
-    }
-
-    @Test
-    void aWarmRegionIsAnsweredWithoutLeavingTheCallingThread() {
-        var builder = new HeldExecutor();
-        clients = new S3Clients(S3ObjectStoreConfig.defaults(), PROXY_IDENTITY, 8, 8, builder);
-        var orders = target("eu-west-1", "orders.large", "role/claim-check/orders");
-        builder.release();
-        clients.accessFor(orders).toCompletableFuture().join();
-
-        builder.hold();
-        var repeated = clients.accessFor(orders);
-
-        assertTrue(repeated.toCompletableFuture().isDone(),
-                "a request whose clients are cached is two hash lookups, not a thread handoff");
-        builder.release();
-    }
-
-    @Test
-    void aNewTopicInAWarmRegionIsStillBuiltOffTheCallingThread() {
-        var builder = new HeldExecutor();
-        clients = new S3Clients(S3ObjectStoreConfig.defaults(), PROXY_IDENTITY, 8, 8, builder);
-        builder.release();
-        clients.accessFor(target("eu-west-1", "orders.large", "role/claim-check/orders"))
-                .toCompletableFuture().join();
-
-        builder.hold();
-        var newTopic = clients.accessFor(target("eu-west-1", "orders.small", "role/claim-check/orders"));
-
-        assertFalse(newTopic.toCompletableFuture().isDone(),
-                "building a credentials provider starts a background refresh thread, "
-                        + "so it does not belong on the calling thread either");
-        builder.release();
-    }
-
-    @Test
-    void aFullBuilderQueueShedsRetriablyRatherThanWaiting() {
-        var builder = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
-                new ArrayBlockingQueue<>(1), new ThreadPoolExecutor.AbortPolicy());
-        clients = new S3Clients(S3ObjectStoreConfig.defaults(), PROXY_IDENTITY, 8, 8, builder);
-        var occupied = new CountDownLatch(1);
-        builder.execute(() -> await(occupied));
-        clients.accessFor(target("eu-west-1", "orders.large", "role/claim-check/orders"));
-
-        var shed = clients.accessFor(target("us-east-1", "orders.large", "role/claim-check/orders"));
-
-        var failure = assertThrows(CompletionException.class, shed.toCompletableFuture()::join);
-        var reported = assertInstanceOf(ObjectStoreException.class, failure.getCause());
-        assertEquals(Reason.THROTTLED_OR_UNAVAILABLE, reported.reason(),
-                "a cold-start burst is load, so it is retriable rather than a permanent failure");
-        occupied.countDown();
+        assertNotSame(first, clients.clientFor(orders));
     }
 
     private S3Clients newClients() {
         return new S3Clients(S3ObjectStoreConfig.defaults(), PROXY_IDENTITY);
-    }
-
-    private static void await(CountDownLatch latch) {
-        try {
-            latch.await(20, TimeUnit.SECONDS);
-        }
-        catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-    }
-
-    /**
-     * A single-threaded builder executor a test can hold shut, so that the thread asking for a
-     * client can be observed while the client is still unbuilt.
-     */
-    private static final class HeldExecutor extends ThreadPoolExecutor {
-
-        private volatile CountDownLatch gate = new CountDownLatch(1);
-
-        private HeldExecutor() {
-            super(1, 1, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>());
-        }
-
-        private void hold() {
-            gate = new CountDownLatch(1);
-        }
-
-        private void release() {
-            gate.countDown();
-        }
-
-        @Override
-        protected void beforeExecute(Thread thread, Runnable task) {
-            await(gate);
-        }
     }
 
     /**
@@ -323,25 +206,5 @@ class S3ClientsTest {
                 "example-external-id-change-me",
                 topic
         );
-    }
-
-    /**
-     * Resolves the access for {@code target} and waits for it, so that a test reads like the
-     * single call it is. Creation happens on the supplier's builder executor, which is the point
-     * of the stage; nothing here is a filter thread, so waiting is fine.
-     */
-    private static S3Access accessFor(S3Clients clients, StorageTarget target) {
-        return clients.accessFor(target).toCompletableFuture().join();
-    }
-
-    private static S3AsyncClient clientFor(S3Clients clients, StorageTarget target) {
-        return accessFor(clients, target).client();
-    }
-
-    private static IdentityProvider<AwsCredentialsIdentity> credentialsFor(
-            S3Clients clients,
-            StorageTarget target
-    ) {
-        return accessFor(clients, target).credentials();
     }
 }

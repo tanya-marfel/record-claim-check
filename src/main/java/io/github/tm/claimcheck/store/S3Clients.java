@@ -10,11 +10,8 @@ package io.github.tm.claimcheck.store;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -28,6 +25,8 @@ import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration;
 import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
+import software.amazon.awssdk.identity.spi.AwsCredentialsIdentity;
+import software.amazon.awssdk.identity.spi.IdentityProvider;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.S3Configuration;
@@ -36,8 +35,6 @@ import software.amazon.awssdk.services.sts.auth.StsAssumeRoleCredentialsProvider
 import software.amazon.awssdk.services.sts.model.AssumeRoleRequest;
 import software.amazon.awssdk.utils.SdkAutoCloseable;
 
-import io.github.tm.claimcheck.spi.ObjectStoreException;
-import io.github.tm.claimcheck.spi.ObjectStoreException.Reason;
 import io.github.tm.claimcheck.spi.StorageTarget;
 
 /**
@@ -57,12 +54,10 @@ import io.github.tm.claimcheck.spi.StorageTarget;
  * connection pool. The proxy's own identity, from the default credential chain, is used only to
  * call {@code sts:AssumeRole}; it is never used against a team bucket.
  *
- * <p>Nothing is created on the thread that asks for it. Building an AWS client reads the shared
- * configuration profile from disk, to resolve SDK defaults, and starts an HTTP client, which is
- * far too slow for a proxy event loop (ADR 0007). A request whose clients are already cached is
- * answered from two hash lookups with a completed stage; only a first use for a region or topic is
- * handed to the builder executor, and the wait for it is paid by a builder thread rather than by
- * the event loop or by a lookup for any other region or topic.
+ * <p>The first use of a region or topic builds its resources on the calling thread. Building an
+ * AWS client reads the shared configuration profile from disk and starts an HTTP client, so this
+ * is the one place a filter thread can block (ADR 0007). Every later request is answered from the
+ * cache.
  */
 final class S3Clients implements S3ClientSupplier {
 
@@ -87,19 +82,6 @@ final class S3Clients implements S3ClientSupplier {
     /** Bounds pending resource closes; an entry is only queued when a cache evicts. */
     private static final int MAX_PENDING_CLEANUPS = 128;
 
-    /**
-     * Two at a time is enough: a region or topic is built once and then cached, so this runs at
-     * startup, on a mapping change, and after an eviction, never in steady state.
-     */
-    private static final int CLIENT_BUILDER_THREADS = 2;
-
-    /**
-     * Bounds the cold-start work waiting at once. A burst of first requests across many mappings
-     * is shed as retriable rather than queued without limit, which would hold heap and leave every
-     * queued request to time out anyway.
-     */
-    private static final int MAX_PENDING_CLIENT_BUILDS = 64;
-
     /** Bounds a single S3 call, including retries, so a stalled store cannot hold a stage open. */
     private static final Duration API_CALL_TIMEOUT = Duration.ofSeconds(30);
 
@@ -121,17 +103,16 @@ final class S3Clients implements S3ClientSupplier {
     private final AwsCredentialsProvider sharedProxyIdentity;
     private final ExecutorService credentialsExecutor;
     private final ExecutorService cleanupExecutor;
-    private final ExecutorService builderExecutor;
     private final int maxProvidersPerRegion;
     private final BoundedResourceCache<String, RegionResources> regions;
 
     S3Clients(S3ObjectStoreConfig config) {
         this(config, DefaultCredentialsProvider.builder().build(), true,
-                MAX_REGIONS, MAX_CREDENTIALS_PROVIDERS_PER_REGION, null);
+                MAX_REGIONS, MAX_CREDENTIALS_PROVIDERS_PER_REGION);
     }
 
     S3Clients(S3ObjectStoreConfig config, AwsCredentialsProvider proxyIdentity) {
-        this(config, proxyIdentity, false, MAX_REGIONS, MAX_CREDENTIALS_PROVIDERS_PER_REGION, null);
+        this(config, proxyIdentity, false, MAX_REGIONS, MAX_CREDENTIALS_PROVIDERS_PER_REGION);
     }
 
     /**
@@ -144,22 +125,7 @@ final class S3Clients implements S3ClientSupplier {
             int maxRegions,
             int maxProvidersPerRegion
     ) {
-        this(config, proxyIdentity, false, maxRegions, maxProvidersPerRegion, null);
-    }
-
-    /**
-     * Takes the builder executor as well, so that a test can hold creation open and observe what
-     * the calling thread does while a region is still being built.
-     */
-    S3Clients(
-            S3ObjectStoreConfig config,
-            AwsCredentialsProvider proxyIdentity,
-            int maxRegions,
-            int maxProvidersPerRegion,
-            ExecutorService builderExecutor
-    ) {
-        this(config, proxyIdentity, false, maxRegions, maxProvidersPerRegion,
-                Objects.requireNonNull(builderExecutor, "builderExecutor"));
+        this(config, proxyIdentity, false, maxRegions, maxProvidersPerRegion);
     }
 
     private S3Clients(
@@ -167,8 +133,7 @@ final class S3Clients implements S3ClientSupplier {
             AwsCredentialsProvider proxyIdentity,
             boolean ownsProxyIdentity,
             int maxRegions,
-            int maxProvidersPerRegion,
-            ExecutorService suppliedBuilderExecutor
+            int maxProvidersPerRegion
     ) {
         this.config = Objects.requireNonNull(config, "config");
         this.proxyIdentity = Objects.requireNonNull(proxyIdentity, "proxyIdentity");
@@ -177,9 +142,6 @@ final class S3Clients implements S3ClientSupplier {
         this.credentialsExecutor = boundedPool(
                 CREDENTIALS_THREADS, MAX_PENDING_CREDENTIAL_RESOLUTIONS, "claim-check-credentials-");
         this.cleanupExecutor = boundedPool(1, MAX_PENDING_CLEANUPS, "claim-check-store-cleanup-");
-        this.builderExecutor = suppliedBuilderExecutor != null
-                ? suppliedBuilderExecutor
-                : boundedPool(CLIENT_BUILDER_THREADS, MAX_PENDING_CLIENT_BUILDS, "claim-check-client-builder-");
         this.maxProvidersPerRegion = maxProvidersPerRegion;
         this.regions = new BoundedResourceCache<>("regional AWS clients", maxRegions, cleanupExecutor);
 
@@ -190,71 +152,26 @@ final class S3Clients implements S3ClientSupplier {
     }
 
     @Override
-    public CompletionStage<S3Access> accessFor(StorageTarget target) {
-        var key = sessionKeyFor(target);
-        var cached = cachedAccess(target.region(), key);
-        return cached != null
-                ? CompletableFuture.completedFuture(cached)
-                : buildAccess(target.region(), key);
+    public S3AsyncClient clientFor(StorageTarget target) {
+        return regionFor(target).s3();
     }
 
-    /**
-     * Returns the access for {@code region} and {@code key} when the region's clients and the
-     * session's credentials provider are both already cached, and {@code null} when either would
-     * have to be built. Two hash lookups, no creation: safe wherever the caller runs.
-     */
-    private S3Access cachedAccess(String region, SessionKey key) {
-        var resources = regions.peek(region);
-        if (resources == null) {
-            return null;
-        }
-        var credentials = resources.cachedCredentialsFor(key);
-        return credentials == null ? null : new S3Access(resources.s3(), credentials);
-    }
-
-    /**
-     * Creates whatever is missing on the builder executor.
-     *
-     * <p>Concurrent first requests for the same region do not build it twice: the cache lets one
-     * of them build and the rest wait on that build, on builder threads rather than on the threads
-     * that asked. That wait is off the cache's monitor, so a cold region holds up neither a warm
-     * lookup nor a build for another region. A rejected submission means the builder queue is
-     * full, which is load, so it becomes a retriable failure rather than a wait.
-     */
-    private CompletionStage<S3Access> buildAccess(String region, SessionKey key) {
-        try {
-            return CompletableFuture.supplyAsync(() -> {
-                var resources = regions.get(region, this::buildRegion);
-                return new S3Access(resources.s3(), resources.credentialsFor(key));
-            }, builderExecutor);
-        }
-        catch (RejectedExecutionException e) {
-            return CompletableFuture.failedFuture(new ObjectStoreException(
-                    Reason.THROTTLED_OR_UNAVAILABLE,
-                    "AWS client creation rejected: builder queue is full"));
-        }
-    }
-
-    private static SessionKey sessionKeyFor(StorageTarget target) {
-        return new SessionKey(
+    @Override
+    public IdentityProvider<AwsCredentialsIdentity> credentialsFor(StorageTarget target) {
+        var key = new SessionKey(
                 target.roleArn(),
                 target.externalId(),
                 roleSessionName(target.topic()));
+        return regionFor(target).credentialsFor(key);
     }
 
     /**
-     * Stops creating clients, closes the regional resources, lets the closes that earlier
-     * evictions queued finish, stops credential resolution, and only then closes the proxy
-     * identity when this instance created it, so that the identity outlives every client that
-     * signed with it.
-     *
-     * <p>Creation stops first, and waits rather than interrupts: a build that is already running
-     * finishes and registers its clients in the cache, which then closes them. Interrupting it
-     * could leave a connection pool open with nothing holding it.
+     * Closes the regional resources, lets the closes that earlier evictions queued finish, stops
+     * credential resolution, and only then closes the proxy identity when this instance created
+     * it, so that the identity outlives every client that signed with it.
      */
     @Override
     public void close() {
-        stopClientCreation();
         regions.close();
         finishQueuedCleanups();
         stopCredentialResolution();
@@ -276,6 +193,10 @@ final class S3Clients implements S3ClientSupplier {
             sanitized.append(allowed ? c : '-');
         }
         return sanitized.toString();
+    }
+
+    private RegionResources regionFor(StorageTarget target) {
+        return regions.get(target.region(), this::buildRegion);
     }
 
     private RegionResources buildRegion(String region) {
@@ -326,11 +247,6 @@ final class S3Clients implements S3ClientSupplier {
                 .apiCallAttemptTimeout(API_CALL_ATTEMPT_TIMEOUT)
                 .retryStrategy(retry -> retry.maxAttempts(MAX_ATTEMPTS))
                 .build();
-    }
-
-    private void stopClientCreation() {
-        builderExecutor.shutdown();
-        awaitTermination(builderExecutor, "Client builder");
     }
 
     private void finishQueuedCleanups() {
@@ -416,15 +332,6 @@ final class S3Clients implements S3ClientSupplier {
 
         private AsyncCredentialsProvider credentialsFor(SessionKey key) {
             return providers.get(key, this::buildCredentialsProvider);
-        }
-
-        /**
-         * Returns the provider for {@code key} when it is already built, and {@code null}
-         * otherwise. Building one starts a background refresh thread, so it does not belong on the
-         * thread that asked for it either.
-         */
-        private AsyncCredentialsProvider cachedCredentialsFor(SessionKey key) {
-            return providers.peek(key);
         }
 
         private AsyncCredentialsProvider buildCredentialsProvider(SessionKey key) {

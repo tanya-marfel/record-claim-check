@@ -84,8 +84,8 @@ class S3StoreTest {
 
         var override = supplier.client().putRequests().getFirst().overrideConfiguration().orElseThrow();
         assertSame(supplier.credentials(), override.credentialsIdentityProvider().orElseThrow());
-        assertEquals(1, supplier.accessRequests().size());
-        assertEquals(ORDERS_TARGET, supplier.accessRequests().getFirst());
+        assertEquals(1, supplier.credentialRequests().size());
+        assertEquals(ORDERS_TARGET, supplier.credentialRequests().getFirst());
     }
 
     @Test
@@ -114,7 +114,7 @@ class S3StoreTest {
         store.put(ORDERS_TARGET, OBJECT_KEY, "a".getBytes(StandardCharsets.UTF_8));
         store.put(PAYMENTS_TARGET, OBJECT_KEY, "b".getBytes(StandardCharsets.UTF_8));
 
-        assertEquals(2, supplier.accessRequests().size());
+        assertEquals(2, supplier.clientRequests().size());
         assertEquals("444455556666", supplier.client().putRequests().get(1).expectedBucketOwner());
         assertEquals("example-claim-checks-payments", supplier.client().putRequests().get(1).bucket());
     }

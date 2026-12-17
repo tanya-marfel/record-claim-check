@@ -32,11 +32,6 @@ import io.github.tm.claimcheck.spi.StorageTarget;
  * <p>There is deliberately no delete operation: object lifetime is the bucket's lifecycle rule
  * (ADR 0005).
  *
- * <p>Clients and credentials are asked for as a stage rather than fetched directly, because the
- * first request for a region or topic has to build them and that must not happen on the calling
- * thread (ADR 0007). Once they are cached the stage is already complete, so a warm request issues
- * its S3 call without leaving the thread it arrived on.
- *
  * <p>A download is buffered in memory, bounded by the {@code maxBytes} the caller passes: the
  * response body is streamed and the subscription cancelled as soon as more bytes arrive than the
  * record's envelope claims, so an object larger than the record describes is never read in full
@@ -63,8 +58,17 @@ final class S3Store implements ObjectStore {
             return closedStage();
         }
         try {
-            return clients.accessFor(target)
-                    .thenCompose(access -> upload(access, target, objectKey, value))
+            var credentials = clients.credentialsFor(target);
+            var request = PutObjectRequest.builder()
+                    .bucket(target.bucketName())
+                    .key(objectKey)
+                    .expectedBucketOwner(target.accountId())
+                    .contentLength((long) value.length)
+                    .overrideConfiguration(override -> override.credentialsProvider(credentials))
+                    .build();
+            return clients.clientFor(target)
+                    .putObject(request, AsyncRequestBody.fromBytes(value))
+                    .<Void>thenApply(response -> null)
                     .exceptionallyCompose(error -> failed("put", target, error));
         } catch (RuntimeException e) {
             return failed("put", target, e);
@@ -80,46 +84,19 @@ final class S3Store implements ObjectStore {
             return closedStage();
         }
         try {
-            return clients.accessFor(target)
-                    .thenCompose(access -> download(access, target, objectKey, maxBytes))
+            var credentials = clients.credentialsFor(target);
+            var request = GetObjectRequest.builder()
+                    .bucket(target.bucketName())
+                    .key(objectKey)
+                    .expectedBucketOwner(target.accountId())
+                    .overrideConfiguration(override -> override.credentialsProvider(credentials))
+                    .build();
+            return clients.clientFor(target)
+                    .getObject(request, new BoundedBytesTransformer(maxBytes, () -> oversized(target, maxBytes)))
                     .exceptionallyCompose(error -> failed("get", target, error));
         } catch (RuntimeException e) {
             return failed("get", target, e);
         }
-    }
-
-    private static CompletionStage<Void> upload(
-            S3Access access,
-            StorageTarget target,
-            String objectKey,
-            byte[] value
-    ) {
-        var request = PutObjectRequest.builder()
-                .bucket(target.bucketName())
-                .key(objectKey)
-                .expectedBucketOwner(target.accountId())
-                .contentLength((long) value.length)
-                .overrideConfiguration(override -> override.credentialsProvider(access.credentials()))
-                .build();
-        return access.client()
-                .putObject(request, AsyncRequestBody.fromBytes(value))
-                .thenApply(response -> null);
-    }
-
-    private static CompletionStage<byte[]> download(
-            S3Access access,
-            StorageTarget target,
-            String objectKey,
-            long maxBytes
-    ) {
-        var request = GetObjectRequest.builder()
-                .bucket(target.bucketName())
-                .key(objectKey)
-                .expectedBucketOwner(target.accountId())
-                .overrideConfiguration(override -> override.credentialsProvider(access.credentials()))
-                .build();
-        return access.client()
-                .getObject(request, new BoundedBytesTransformer(maxBytes, () -> oversized(target, maxBytes)));
     }
 
     /**

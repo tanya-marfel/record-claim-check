@@ -7,7 +7,9 @@
 
 package io.github.tm.claimcheck.store;
 
-import java.util.concurrent.CompletionStage;
+import software.amazon.awssdk.identity.spi.AwsCredentialsIdentity;
+import software.amazon.awssdk.identity.spi.IdentityProvider;
+import software.amazon.awssdk.services.s3.S3AsyncClient;
 
 import io.github.tm.claimcheck.spi.StorageTarget;
 
@@ -20,18 +22,15 @@ import io.github.tm.claimcheck.spi.StorageTarget;
 interface S3ClientSupplier extends AutoCloseable {
 
     /**
-     * Returns the client and credentials for {@code target}, creating either on first use.
-     *
-     * <p>The stage is already complete when both are cached, which is every request after the
-     * first for a region and topic. Otherwise creation happens on this supplier's own executor and
-     * the stage completes there, because building an AWS client reads the shared configuration
-     * profile from disk and starts an HTTP client, and resolving it under the cache's lock would
-     * hold up every other lookup. Neither may happen on a proxy event loop (ADR 0007).
-     *
-     * <p>The stage fails rather than waits when creation cannot be accepted, so a cold-start burst
-     * is shed retriably instead of queueing without limit.
+     * Returns the client for {@code target}'s region, creating it on first use.
      */
-    CompletionStage<S3Access> accessFor(StorageTarget target);
+    S3AsyncClient clientFor(StorageTarget target);
+
+    /**
+     * Returns the credentials provider that assumes {@code target}'s role, created on first use.
+     * The returned provider must never block the calling thread (ADR 0007, ADR 0009).
+     */
+    IdentityProvider<AwsCredentialsIdentity> credentialsFor(StorageTarget target);
 
     @Override
     void close();
