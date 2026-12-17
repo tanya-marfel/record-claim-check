@@ -8,7 +8,9 @@
 package io.github.tm.claimcheck.store;
 
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 
@@ -37,11 +39,21 @@ import io.github.tm.claimcheck.spi.ObjectStoreException.Reason;
  * <p>{@code executor} has a bounded queue. When it is full, the request is shed as a retriable
  * failure instead of being queued: a backlog of credential work would hold heap and would, in any
  * case, outlive the API call timeout of the requests waiting on it (ADR 0004).
+ *
+ * <p>Every resolution handed out is tracked until it completes, so that {@link #close()} can fail
+ * the ones still outstanding. The executor behind this provider is shut down with {@code
+ * shutdownNow}, which discards whatever is still queued without running it; an untracked
+ * resolution would then never complete, and the produce or fetch waiting on it would hang rather
+ * than fail (ADR 0004). Eviction closes a provider the same way, so a request caught by it fails
+ * retriably alongside the S3 client that was evicted with it.
  */
 final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsIdentity>, AutoCloseable {
 
     private final AwsCredentialsProvider delegate;
     private final Executor executor;
+    private final Set<CompletableFuture<?>> outstanding = ConcurrentHashMap.newKeySet();
+
+    private volatile boolean closed;
 
     AsyncCredentialsProvider(AwsCredentialsProvider delegate, Executor executor) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
@@ -55,11 +67,47 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
 
     @Override
     public CompletableFuture<? extends AwsCredentialsIdentity> resolveIdentity(ResolveIdentityRequest request) {
+        if (closed) {
+            return providerClosed();
+        }
+        CompletableFuture<? extends AwsCredentialsIdentity> resolution;
         try {
-            return CompletableFuture.supplyAsync(delegate::resolveCredentials, executor);
+            resolution = CompletableFuture.supplyAsync(delegate::resolveCredentials, executor);
         } catch (RejectedExecutionException e) {
             return resolverQueueFull();
         }
+        return tracked(resolution);
+    }
+
+    /**
+     * Follows {@code resolution} until it completes, and abandons it when this provider has closed
+     * in the meantime, so that a close racing a resolution cannot leave one outstanding.
+     */
+    private CompletableFuture<? extends AwsCredentialsIdentity> tracked(
+            CompletableFuture<? extends AwsCredentialsIdentity> resolution
+    ) {
+        outstanding.add(resolution);
+        resolution.whenComplete((identity, error) -> outstanding.remove(resolution));
+        if (closed) {
+            abandon(resolution);
+        }
+        return resolution;
+    }
+
+    /**
+     * Fails a resolution that will never be answered. The reason is retriable: the provider is
+     * going away, which is shutdown or eviction, not a verdict on the request.
+     */
+    private static void abandon(CompletableFuture<?> resolution) {
+        resolution.completeExceptionally(new ObjectStoreException(
+                Reason.THROTTLED_OR_UNAVAILABLE,
+                "credential resolution abandoned: the provider is closed"));
+    }
+
+    private static CompletableFuture<AwsCredentialsIdentity> providerClosed() {
+        return CompletableFuture.failedFuture(new ObjectStoreException(
+                Reason.THROTTLED_OR_UNAVAILABLE,
+                "credential resolution refused: the provider is closed"));
     }
 
     /**
@@ -73,8 +121,15 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
                 "credential resolution rejected: resolver queue is full"));
     }
 
+    /**
+     * Stops answering, fails whatever was still outstanding, and only then releases the delegate,
+     * so that no resolution is left waiting on a provider that has gone.
+     */
     @Override
     public void close() {
+        closed = true;
+        outstanding.forEach(AsyncCredentialsProvider::abandon);
+        outstanding.clear();
         if (delegate instanceof SdkAutoCloseable closeable) {
             closeable.close();
         }

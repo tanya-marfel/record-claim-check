@@ -8,10 +8,14 @@
 package io.github.tm.claimcheck.store;
 
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
@@ -110,6 +114,67 @@ class AsyncCredentialsProviderTest {
         var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, Runnable::run);
 
         provider.close();
+    }
+
+    @Test
+    void aResolutionStillQueuedWhenTheProviderClosesIsFailedRatherThanLeftPending() throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        var occupied = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        try {
+            executor.execute(() -> {
+                occupied.countDown();
+                awaitQuietly(release);
+            });
+            assertTrue(occupied.await(5, TimeUnit.SECONDS), "the resolver thread was never occupied");
+            var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, executor);
+            var queued = provider.resolveIdentity(ResolveIdentityRequest.builder().build());
+            assertFalse(queued.isDone(), "the resolution is queued behind the occupied thread");
+
+            provider.close();
+            executor.shutdownNow();
+
+            var failure = assertThrows(ExecutionException.class, () -> queued.get(5, TimeUnit.SECONDS),
+                    "shutdownNow discards a queued task, so an untracked resolution would never complete")
+                    .getCause();
+            var storeException = assertInstanceOf(ObjectStoreException.class, failure);
+            assertEquals(Reason.THROTTLED_OR_UNAVAILABLE, storeException.reason(),
+                    "a request abandoned at shutdown must stay retriable rather than hang");
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void aResolutionAskedForAfterCloseNeverReachesTheDelegate() {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            var resolves = new AtomicInteger();
+            var provider = new AsyncCredentialsProvider(
+                    () -> {
+                        resolves.incrementAndGet();
+                        return CREDENTIALS;
+                    },
+                    executor);
+            provider.close();
+
+            var refused = provider.resolveIdentity(ResolveIdentityRequest.builder().build());
+
+            var failure = assertThrows(CompletionException.class, refused::join).getCause();
+            assertInstanceOf(ObjectStoreException.class, failure);
+            assertEquals(0, resolves.get(), "a closed provider must not call STS");
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    private static void awaitQuietly(CountDownLatch release) {
+        try {
+            release.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private static final class CloseableProvider implements AwsCredentialsProvider, SdkAutoCloseable {
