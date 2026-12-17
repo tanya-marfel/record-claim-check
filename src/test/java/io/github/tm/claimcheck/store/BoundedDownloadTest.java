@@ -10,6 +10,7 @@ package io.github.tm.claimcheck.store;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 
 import org.junit.jupiter.api.Test;
@@ -33,12 +34,19 @@ class BoundedDownloadTest {
     private static final ObjectStoreException TOO_LARGE =
             new ObjectStoreException(Reason.OTHER, "stored object exceeds maxBytes");
 
+    private static final int CHUNK = 1024;
+    private static final int LIMIT = 8 * CHUNK;
+    private static final int OBJECT_OF_PARTIAL_CHUNKS = 4 * CHUNK + CHUNK / 2;
+    private static final int UNALIGNED_CHUNK = 100;
+    private static final Long NO_DECLARED_LENGTH = null;
+    private static final int BYTE_PATTERN_PERIOD = 251;
+
     @Test
     void collectsEveryChunkOfAnObjectWithinTheLimit() {
-        var data = bytes(5000);
-        var body = new RecordingBody(data, 1024);
+        var data = bytes(OBJECT_OF_PARTIAL_CHUNKS);
+        var body = new RecordingBody(data, CHUNK);
 
-        var result = BoundedDownload.collect(body, (long) data.length, 8192, () -> TOO_LARGE);
+        var result = collect(body, data.length, LIMIT);
 
         assertArrayEquals(data, result.join());
         assertFalse(body.cancelled, "a body that fits is read to completion, never cancelled");
@@ -46,38 +54,39 @@ class BoundedDownloadTest {
 
     @Test
     void acceptsAnObjectExactlyAtTheLimit() {
-        var data = bytes(1024);
-        var body = new RecordingBody(data, 100);
+        var data = bytes(CHUNK);
+        var body = new RecordingBody(data, UNALIGNED_CHUNK);
 
-        var result = BoundedDownload.collect(body, (long) data.length, data.length, () -> TOO_LARGE);
+        var result = collect(body, data.length, data.length);
 
         assertArrayEquals(data, result.join());
     }
 
     @Test
     void collectsAnEmptyObject() {
-        var body = new RecordingBody(new byte[0], 1024);
+        var body = new RecordingBody(new byte[0], CHUNK);
 
-        var result = BoundedDownload.collect(body, 0L, 1024, () -> TOO_LARGE);
+        var result = collect(body, 0L, CHUNK);
 
         assertArrayEquals(new byte[0], result.join());
     }
 
     @Test
     void collectsWhenTheResponseDeclaresNoContentLength() {
-        var data = bytes(3000);
-        var body = new RecordingBody(data, 512);
+        var data = bytes(OBJECT_OF_PARTIAL_CHUNKS);
+        var body = new RecordingBody(data, CHUNK / 2);
 
-        var result = BoundedDownload.collect(body, null, 8192, () -> TOO_LARGE);
+        var result = collect(body, NO_DECLARED_LENGTH, LIMIT);
 
         assertArrayEquals(data, result.join());
     }
 
     @Test
     void rejectsADeclaredLengthOverTheLimitWithoutBufferingAnyBytes() {
-        var body = new RecordingBody(bytes(1_000_000), 8192);
+        var hugeLength = 1000L * LIMIT;
+        var body = new RecordingBody(bytes(CHUNK), CHUNK);
 
-        var result = BoundedDownload.collect(body, 1_000_000L, 1024, () -> TOO_LARGE);
+        var result = collect(body, hugeLength, CHUNK);
 
         assertSame(TOO_LARGE, failureOf(result));
         assertTrue(body.delivered.isEmpty(), "no chunk is accepted once the declared length is too large");
@@ -86,21 +95,22 @@ class BoundedDownloadTest {
 
     @Test
     void cancelsAnObjectThatGrowsPastTheLimitDespiteAnUnderstatedLength() {
-        var body = new RecordingBody(bytes(64 * 1024), 1024);
+        var limit = 2 * CHUNK;
+        var body = new RecordingBody(bytes(64 * CHUNK), CHUNK);
 
-        var result = BoundedDownload.collect(body, 2048L, 2048, () -> TOO_LARGE);
+        var result = collect(body, limit, limit);
 
         assertSame(TOO_LARGE, failureOf(result));
         assertTrue(body.cancelled);
-        assertTrue(body.deliveredBytes() <= 2048 + 1024,
+        assertTrue(body.deliveredBytes() <= limit + CHUNK,
                 "at most the limit plus the chunk that crossed it is ever held: " + body.deliveredBytes());
     }
 
     @Test
     void cancelsWhenNoLengthIsDeclaredAndTheBodyRunsPastTheLimit() {
-        var body = new RecordingBody(bytes(16 * 1024), 512);
+        var body = new RecordingBody(bytes(16 * CHUNK), CHUNK / 2);
 
-        var result = BoundedDownload.collect(body, null, 1024, () -> TOO_LARGE);
+        var result = collect(body, NO_DECLARED_LENGTH, CHUNK);
 
         assertSame(TOO_LARGE, failureOf(result));
         assertTrue(body.cancelled);
@@ -110,28 +120,52 @@ class BoundedDownloadTest {
     void propagatesAFailureRaisedByTheBody() {
         var failure = new IllegalStateException("connection reset");
 
-        var result = BoundedDownload.collect(bodyFailingWith(failure), null, 1024, () -> TOO_LARGE);
+        var result = collect(bodyFailingWith(failure), NO_DECLARED_LENGTH, CHUNK);
 
         assertSame(failure, failureOf(result));
     }
 
     @Test
     void rejectsANegativeLimit() {
-        var body = new RecordingBody(new byte[0], 16);
+        var body = new RecordingBody(new byte[0], CHUNK);
 
-        assertThrows(IllegalArgumentException.class,
-                () -> BoundedDownload.collect(body, 0L, -1, () -> TOO_LARGE));
+        assertThrows(IllegalArgumentException.class, () -> collect(body, 0L, -1));
     }
 
     @Test
-    void requiresABodyAndAFailureSupplier() {
+    void requiresABodyAResultAndAFailureSupplier() {
+        var body = new RecordingBody(new byte[0], CHUNK);
+        var result = new CompletableFuture<byte[]>();
+
         assertThrows(NullPointerException.class,
-                () -> BoundedDownload.collect(null, 0L, 16, () -> TOO_LARGE));
+                () -> BoundedDownload.collectInto(null, 0L, CHUNK, () -> TOO_LARGE, result));
         assertThrows(NullPointerException.class,
-                () -> BoundedDownload.collect(new RecordingBody(new byte[0], 16), 0L, 16, null));
+                () -> BoundedDownload.collectInto(body, 0L, CHUNK, null, result));
+        assertThrows(NullPointerException.class,
+                () -> BoundedDownload.collectInto(body, 0L, CHUNK, () -> TOO_LARGE, null));
     }
 
-    private static Throwable failureOf(java.util.concurrent.CompletableFuture<byte[]> result) {
+    @Test
+    void aNegativeLimitIsRejectedByTheSharedCheck() {
+        assertThrows(IllegalArgumentException.class, () -> BoundedDownload.requireNonNegative(-1));
+        assertEquals(0, BoundedDownload.requireNonNegative(0), "zero is a usable limit");
+    }
+
+    private static CompletableFuture<byte[]> collect(SdkPublisher<ByteBuffer> body, long declaredLength, long limit) {
+        return collect(body, Long.valueOf(declaredLength), limit);
+    }
+
+    private static CompletableFuture<byte[]> collect(
+            SdkPublisher<ByteBuffer> body,
+            Long declaredLength,
+            long limit
+    ) {
+        var result = new CompletableFuture<byte[]>();
+        BoundedDownload.collectInto(body, declaredLength, limit, () -> TOO_LARGE, result);
+        return result;
+    }
+
+    private static Throwable failureOf(CompletableFuture<byte[]> result) {
         return assertThrows(CompletionException.class, result::join).getCause();
     }
 
@@ -151,7 +185,7 @@ class BoundedDownloadTest {
     private static byte[] bytes(int length) {
         var data = new byte[length];
         for (int i = 0; i < length; i++) {
-            data[i] = (byte) (i % 251);
+            data[i] = (byte) (i % BYTE_PATTERN_PERIOD);
         }
         return data;
     }

@@ -44,20 +44,13 @@ final class BoundedDownload {
     }
 
     /**
-     * Subscribes to {@code body} and completes with its bytes, or completes exceptionally with
-     * {@code tooLarge} when the object exceeds {@code maxBytes}.
-     *
-     * @param contentLength the length the response declares, or {@code null} when it declares none
+     * Returns {@code maxBytes} when it is a usable limit, and rejects a negative one.
      */
-    static CompletableFuture<byte[]> collect(
-            SdkPublisher<ByteBuffer> body,
-            Long contentLength,
-            long maxBytes,
-            Supplier<ObjectStoreException> tooLarge
-    ) {
-        var result = new CompletableFuture<byte[]>();
-        collectInto(body, contentLength, maxBytes, tooLarge, result);
-        return result;
+    static long requireNonNegative(long maxBytes) {
+        if (maxBytes < 0) {
+            throw new IllegalArgumentException("maxBytes must not be negative");
+        }
+        return maxBytes;
     }
 
     /**
@@ -80,9 +73,7 @@ final class BoundedDownload {
         Objects.requireNonNull(body, "body");
         Objects.requireNonNull(tooLarge, "tooLarge");
         Objects.requireNonNull(result, "result");
-        if (maxBytes < 0) {
-            throw new IllegalArgumentException("maxBytes must not be negative");
-        }
+        requireNonNegative(maxBytes);
         if (contentLength != null && contentLength > maxBytes) {
             rejectWithoutBuffering(body, tooLarge, result);
             return;

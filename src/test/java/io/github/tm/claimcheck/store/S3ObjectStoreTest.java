@@ -27,6 +27,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class S3ObjectStoreTest {
 
+    private static final String PLUGIN_NAME = "S3ObjectStore";
+
     @Test
     void isDiscoverableUnderTheNameTheFilterConfigurationUses() {
         var channel = new EmbeddedChannel();
@@ -34,9 +36,9 @@ class S3ObjectStoreTest {
             var registry = new ServiceBasedPluginFactoryRegistry();
             FilterFactoryContext context = new NettyFilterContext(channel.eventLoop(), registry);
 
-            assertTrue(context.pluginImplementationNames(ObjectStoreFactory.class).contains("S3ObjectStore"));
+            assertTrue(context.pluginImplementationNames(ObjectStoreFactory.class).contains(PLUGIN_NAME));
 
-            var bySimpleName = context.pluginInstance(ObjectStoreFactory.class, "S3ObjectStore");
+            var bySimpleName = context.pluginInstance(ObjectStoreFactory.class, PLUGIN_NAME);
             var byFqcn = context.pluginInstance(ObjectStoreFactory.class, S3ObjectStore.class.getName());
 
             assertInstanceOf(S3ObjectStore.class, bySimpleName);
@@ -51,7 +53,7 @@ class S3ObjectStoreTest {
         var configParser = new ConfigParser();
 
         assertEquals(S3ObjectStoreConfig.class,
-                configParser.pluginFactory(ObjectStoreFactory.class).configType("S3ObjectStore"));
+                configParser.pluginFactory(ObjectStoreFactory.class).configType(PLUGIN_NAME));
         assertEquals(S3ObjectStoreConfig.class,
                 S3ObjectStore.class.getAnnotation(Plugin.class).configType());
     }

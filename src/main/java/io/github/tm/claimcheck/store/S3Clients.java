@@ -9,13 +9,8 @@ package io.github.tm.claimcheck.store;
 
 import java.time.Duration;
 import java.util.Objects;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.ThreadFactory;
-import java.util.concurrent.ThreadPoolExecutor;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -23,6 +18,7 @@ import org.slf4j.LoggerFactory;
 import software.amazon.awssdk.auth.credentials.AwsCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
+import software.amazon.awssdk.awscore.client.builder.AwsClientBuilder;
 import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration;
 import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
 import software.amazon.awssdk.identity.spi.AwsCredentialsIdentity;
@@ -71,6 +67,8 @@ final class S3Clients implements S3ClientSupplier {
 
     private static final int CREDENTIALS_THREADS = 4;
 
+    private static final String CREDENTIALS_THREAD_PREFIX = "claim-check-credentials-";
+
     /**
      * Bounds the credential work that may be waiting at once. A resolve is normally an in-memory
      * read of cached credentials; only a first use or a refresh the background prefetch missed
@@ -78,6 +76,10 @@ final class S3Clients implements S3ClientSupplier {
      * limit, which would hold heap and leave every queued request to time out anyway.
      */
     private static final int MAX_PENDING_CREDENTIAL_RESOLUTIONS = 256;
+
+    private static final int CLEANUP_THREADS = 1;
+
+    private static final String CLEANUP_THREAD_PREFIX = "claim-check-store-cleanup-";
 
     /** Bounds pending resource closes; an entry is only queued when a cache evicts. */
     private static final int MAX_PENDING_CLEANUPS = 128;
@@ -91,11 +93,22 @@ final class S3Clients implements S3ClientSupplier {
     /** Bounds retries so a failing store cannot consume the call budget indefinitely. */
     private static final int MAX_ATTEMPTS = 3;
 
+    /** How long shutdown waits for each executor to finish. */
     private static final Duration SHUTDOWN_TIMEOUT = Duration.ofSeconds(5);
 
+    /** Credentials this close to expiry are refreshed before they are handed out. */
     private static final Duration CREDENTIALS_STALE_TIME = Duration.ofMinutes(1);
+
+    /** The background refresh starts this long before the credentials expire. */
     private static final Duration CREDENTIALS_PREFETCH_TIME = Duration.ofMinutes(5);
+
+    /** Lifetime requested for each assumed-role session. */
     private static final Duration ASSUME_ROLE_DURATION = Duration.ofHours(1);
+
+    private static final String SESSION_NAME_PREFIX = "claim-check-";
+    private static final int MAX_SESSION_NAME_LENGTH = 64;
+    private static final String SESSION_NAME_PUNCTUATION = "+=,.@-_";
+    private static final char SESSION_NAME_REPLACEMENT = '-';
 
     private final S3ObjectStoreConfig config;
     private final AwsCredentialsProvider proxyIdentity;
@@ -139,9 +152,10 @@ final class S3Clients implements S3ClientSupplier {
         this.proxyIdentity = Objects.requireNonNull(proxyIdentity, "proxyIdentity");
         this.ownsProxyIdentity = ownsProxyIdentity;
         this.sharedProxyIdentity = new SharedCredentialsProvider(proxyIdentity);
-        this.credentialsExecutor = boundedPool(
-                CREDENTIALS_THREADS, MAX_PENDING_CREDENTIAL_RESOLUTIONS, "claim-check-credentials-");
-        this.cleanupExecutor = boundedPool(1, MAX_PENDING_CLEANUPS, "claim-check-store-cleanup-");
+        this.credentialsExecutor = BoundedExecutors.fixedPool(
+                CREDENTIALS_THREADS, MAX_PENDING_CREDENTIAL_RESOLUTIONS, CREDENTIALS_THREAD_PREFIX);
+        this.cleanupExecutor = BoundedExecutors.fixedPool(
+                CLEANUP_THREADS, MAX_PENDING_CLEANUPS, CLEANUP_THREAD_PREFIX);
         this.maxProvidersPerRegion = maxProvidersPerRegion;
         this.regions = new BoundedResourceCache<>("regional AWS clients", maxRegions, cleanupExecutor);
 
@@ -153,7 +167,7 @@ final class S3Clients implements S3ClientSupplier {
 
     @Override
     public S3AsyncClient clientFor(StorageTarget target) {
-        return regionFor(target).s3();
+        return regionFor(target).s3;
     }
 
     @Override
@@ -180,19 +194,19 @@ final class S3Clients implements S3ClientSupplier {
 
     /**
      * Builds the STS role session name for {@code topic}: {@code claim-check-{topic}} reduced to
-     * the characters STS accepts and truncated to 64 characters (ADR 0009). It carries no payload
+     * the characters STS accepts and truncated to {@value #MAX_SESSION_NAME_LENGTH} characters (ADR 0009). It carries no payload
      * data, object key, or credential.
      */
     static String roleSessionName(String topic) {
-        var raw = "claim-check-" + topic;
-        var sanitized = new StringBuilder(Math.min(raw.length(), 64));
-        for (int i = 0; i < raw.length() && sanitized.length() < 64; i++) {
-            char c = raw.charAt(i);
-            boolean allowed = Character.isLetterOrDigit(c) && c < 128
-                    || c == '+' || c == '=' || c == ',' || c == '.' || c == '@' || c == '-' || c == '_';
-            sanitized.append(allowed ? c : '-');
-        }
-        return sanitized.toString();
+        return (SESSION_NAME_PREFIX + topic).chars()
+                .limit(MAX_SESSION_NAME_LENGTH)
+                .map(c -> isAllowedInSessionName((char) c) ? c : SESSION_NAME_REPLACEMENT)
+                .collect(StringBuilder::new, StringBuilder::appendCodePoint, StringBuilder::append)
+                .toString();
+    }
+
+    private static boolean isAllowedInSessionName(char c) {
+        return Ascii.isLetterOrDigit(c) || SESSION_NAME_PUNCTUATION.indexOf(c) >= 0;
     }
 
     private RegionResources regionFor(StorageTarget target) {
@@ -214,31 +228,32 @@ final class S3Clients implements S3ClientSupplier {
     }
 
     private S3AsyncClient buildS3Client(String region) {
-        var builder = S3AsyncClient.builder()
-                .region(Region.of(region))
-                .credentialsProvider(sharedProxyIdentity)
-                .overrideConfiguration(overrideConfiguration())
+        return configured(S3AsyncClient.builder(), region)
                 .serviceConfiguration(S3Configuration.builder()
                         .pathStyleAccessEnabled(config.pathStyleAccess())
-                        .build());
-        var endpoint = config.endpointUri();
-        if (endpoint != null) {
-            builder.endpointOverride(endpoint);
-        }
-        return builder.build();
+                        .build())
+                .build();
     }
 
     private StsClient buildStsClient(String region) {
-        var builder = StsClient.builder()
-                .region(Region.of(region))
-                .credentialsProvider(sharedProxyIdentity)
+        return configured(StsClient.builder(), region)
                 .httpClient(UrlConnectionHttpClient.builder().build())
+                .build();
+    }
+
+    /**
+     * Applies what every client here shares: the region, the proxy identity, the timeouts and
+     * retry limit, and the endpoint override when one is configured.
+     */
+    private <B extends AwsClientBuilder<B, ?>> B configured(B builder, String region) {
+        builder.region(Region.of(region))
+                .credentialsProvider(sharedProxyIdentity)
                 .overrideConfiguration(overrideConfiguration());
         var endpoint = config.endpointUri();
         if (endpoint != null) {
             builder.endpointOverride(endpoint);
         }
-        return builder.build();
+        return builder;
     }
 
     private ClientOverrideConfiguration overrideConfiguration() {
@@ -251,54 +266,18 @@ final class S3Clients implements S3ClientSupplier {
 
     private void finishQueuedCleanups() {
         cleanupExecutor.shutdown();
-        awaitTermination(cleanupExecutor, "Store cleanup");
+        BoundedExecutors.awaitTermination(cleanupExecutor, "Store cleanup", SHUTDOWN_TIMEOUT);
     }
 
     private void stopCredentialResolution() {
         credentialsExecutor.shutdownNow();
-        awaitTermination(credentialsExecutor, "Credentials");
+        BoundedExecutors.awaitTermination(credentialsExecutor, "Credentials", SHUTDOWN_TIMEOUT);
     }
 
     private void closeProxyIdentityIfOwned() {
         if (ownsProxyIdentity && proxyIdentity instanceof SdkAutoCloseable closeable) {
             closeable.close();
         }
-    }
-
-    private static void awaitTermination(ExecutorService executor, String name) {
-        try {
-            if (!executor.awaitTermination(SHUTDOWN_TIMEOUT.toSeconds(), TimeUnit.SECONDS)) {
-                LOGGER.warn("{} executor did not terminate within {}", name, SHUTDOWN_TIMEOUT);
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-    }
-
-    /**
-     * Builds a fixed pool whose queue is bounded, so work that cannot keep up is rejected at
-     * submission rather than accumulating on the heap. Rejection is handled by the caller: a
-     * credential resolution becomes a retriable failure, and a resource close falls back to the
-     * calling thread.
-     */
-    private static ExecutorService boundedPool(int threads, int queueCapacity, String threadPrefix) {
-        return new ThreadPoolExecutor(
-                threads,
-                threads,
-                0L,
-                TimeUnit.MILLISECONDS,
-                new ArrayBlockingQueue<>(queueCapacity),
-                daemonThreads(threadPrefix),
-                new ThreadPoolExecutor.AbortPolicy());
-    }
-
-    private static ThreadFactory daemonThreads(String prefix) {
-        var counter = new AtomicInteger();
-        return runnable -> {
-            var thread = new Thread(runnable, prefix + counter.incrementAndGet());
-            thread.setDaemon(true);
-            return thread;
-        };
     }
 
     /**
@@ -326,10 +305,6 @@ final class S3Clients implements S3ClientSupplier {
                     "assume-role credentials provider", maxProviders, cleanupExecutor);
         }
 
-        private S3AsyncClient s3() {
-            return s3;
-        }
-
         private AsyncCredentialsProvider credentialsFor(SessionKey key) {
             return providers.get(key, this::buildCredentialsProvider);
         }
@@ -339,7 +314,7 @@ final class S3Clients implements S3ClientSupplier {
                     .roleArn(key.roleArn())
                     .roleSessionName(key.roleSessionName())
                     .externalId(key.externalId())
-                    .durationSeconds((int) ASSUME_ROLE_DURATION.toSeconds())
+                    .durationSeconds(Math.toIntExact(ASSUME_ROLE_DURATION.toSeconds()))
                     .build();
             var delegate = StsAssumeRoleCredentialsProvider.builder()
                     .stsClient(sts)

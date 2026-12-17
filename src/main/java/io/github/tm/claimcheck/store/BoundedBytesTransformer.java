@@ -42,10 +42,7 @@ final class BoundedBytesTransformer implements AsyncResponseTransformer<GetObjec
     private volatile Long contentLength;
 
     BoundedBytesTransformer(long maxBytes, Supplier<ObjectStoreException> tooLarge) {
-        if (maxBytes < 0) {
-            throw new IllegalArgumentException("maxBytes must not be negative");
-        }
-        this.maxBytes = maxBytes;
+        this.maxBytes = BoundedDownload.requireNonNegative(maxBytes);
         this.tooLarge = Objects.requireNonNull(tooLarge, "tooLarge");
     }
 

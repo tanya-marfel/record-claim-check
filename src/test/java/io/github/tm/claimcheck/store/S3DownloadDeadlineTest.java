@@ -28,6 +28,7 @@ import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.core.async.AsyncResponseTransformer;
 import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration;
+import software.amazon.awssdk.http.HttpStatusCode;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.S3Configuration;
@@ -54,6 +55,9 @@ class S3DownloadDeadlineTest {
     private static final String OBJECT_KEY = "orders.large/0f1e2d3c";
     private static final long MAX_BYTES = 1024 * 1024;
 
+    /** How much of the body the stub sends before it stalls. */
+    private static final int BYTES_BEFORE_STALL = 16;
+
     /** Declared in the response, far more than the stub actually sends. */
     private static final long DECLARED_LENGTH = 64 * 1024;
 
@@ -76,9 +80,9 @@ class S3DownloadDeadlineTest {
         server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
         server.setExecutor(serverThreads);
         server.createContext("/", exchange -> {
-            exchange.sendResponseHeaders(200, DECLARED_LENGTH);
+            exchange.sendResponseHeaders(HttpStatusCode.OK, DECLARED_LENGTH);
             try (var body = exchange.getResponseBody()) {
-                body.write(new byte[16]);
+                body.write(new byte[BYTES_BEFORE_STALL]);
                 body.flush();
                 stopStalling.await(PATIENCE.toSeconds(), TimeUnit.SECONDS);
             }

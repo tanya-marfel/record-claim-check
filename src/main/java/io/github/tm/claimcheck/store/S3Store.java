@@ -11,8 +11,13 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
+import software.amazon.awssdk.awscore.AwsRequestOverrideConfiguration;
 import software.amazon.awssdk.core.async.AsyncRequestBody;
+import software.amazon.awssdk.identity.spi.AwsCredentialsIdentity;
+import software.amazon.awssdk.identity.spi.IdentityProvider;
+import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 
@@ -54,62 +59,35 @@ final class S3Store implements ObjectStore {
         Objects.requireNonNull(target, "target");
         requireObjectKey(objectKey);
         Objects.requireNonNull(value, "value");
-        if (closed.get()) {
-            return closedStage();
-        }
-        try {
-            var credentials = clients.credentialsFor(target);
+        return execute(S3Operation.PUT, target, (client, credentials) -> {
             var request = PutObjectRequest.builder()
                     .bucket(target.bucketName())
                     .key(objectKey)
                     .expectedBucketOwner(target.accountId())
                     .contentLength((long) value.length)
-                    .overrideConfiguration(override -> override.credentialsProvider(credentials))
+                    .overrideConfiguration(signedWith(credentials))
                     .build();
-            return clients.clientFor(target)
-                    .putObject(request, AsyncRequestBody.fromBytes(value))
-                    .<Void>thenApply(response -> null)
-                    .exceptionallyCompose(error -> failed("put", target, error));
-        } catch (RuntimeException e) {
-            return failed("put", target, e);
-        }
+            return client.putObject(request, AsyncRequestBody.fromBytes(value))
+                    .<Void>thenApply(response -> null);
+        });
     }
 
     @Override
     public CompletionStage<byte[]> get(StorageTarget target, String objectKey, long maxBytes) {
         Objects.requireNonNull(target, "target");
         requireObjectKey(objectKey);
-        requireMaxBytes(maxBytes);
-        if (closed.get()) {
-            return closedStage();
-        }
-        try {
-            var credentials = clients.credentialsFor(target);
+        BoundedDownload.requireNonNegative(maxBytes);
+        return execute(S3Operation.GET, target, (client, credentials) -> {
             var request = GetObjectRequest.builder()
                     .bucket(target.bucketName())
                     .key(objectKey)
                     .expectedBucketOwner(target.accountId())
-                    .overrideConfiguration(override -> override.credentialsProvider(credentials))
+                    .overrideConfiguration(signedWith(credentials))
                     .build();
-            return clients.clientFor(target)
-                    .getObject(request, new BoundedBytesTransformer(maxBytes, () -> oversized(target, maxBytes)))
-                    .exceptionallyCompose(error -> failed("get", target, error));
-        } catch (RuntimeException e) {
-            return failed("get", target, e);
-        }
-    }
-
-    /**
-     * Reports an object larger than the record's envelope claims. It is not {@code NOT_FOUND}:
-     * the fetch path turns that reason into {@code CORRUPT_MESSAGE} for the consumer, and an
-     * oversized object is an operational problem with storage, not a record the broker should
-     * disown (ADR 0004).
-     */
-    private static ObjectStoreException oversized(StorageTarget target, long maxBytes) {
-        return new ObjectStoreException(
-                Reason.OTHER,
-                "S3 get failed reason=%s stored object exceeds maxBytes=%d %s"
-                        .formatted(Reason.OTHER, maxBytes, target));
+            var body = new BoundedBytesTransformer(
+                    maxBytes, () -> S3Failures.storedObjectTooLarge(target, maxBytes));
+            return client.getObject(request, body);
+        });
     }
 
     @Override
@@ -119,7 +97,30 @@ final class S3Store implements ObjectStore {
         }
     }
 
-    private static <T> CompletableFuture<T> failed(String operation, StorageTarget target, Throwable error) {
+    /**
+     * Sends {@code request} to {@code target}'s client with that target's credentials, and reports
+     * any failure, thrown or asynchronous, as an {@link ObjectStoreException}.
+     */
+    private <T> CompletionStage<T> execute(S3Operation operation, StorageTarget target, Request<T> request) {
+        if (closed.get()) {
+            return closedStage();
+        }
+        try {
+            var credentials = clients.credentialsFor(target);
+            return request.send(clients.clientFor(target), credentials)
+                    .exceptionallyCompose(error -> failed(operation, target, error));
+        } catch (RuntimeException e) {
+            return failed(operation, target, e);
+        }
+    }
+
+    private static Consumer<AwsRequestOverrideConfiguration.Builder> signedWith(
+            IdentityProvider<AwsCredentialsIdentity> credentials
+    ) {
+        return override -> override.credentialsProvider(credentials);
+    }
+
+    private static <T> CompletableFuture<T> failed(S3Operation operation, StorageTarget target, Throwable error) {
         return CompletableFuture.failedFuture(S3Failures.toObjectStoreException(operation, target, error));
     }
 
@@ -128,15 +129,15 @@ final class S3Store implements ObjectStore {
                 new ObjectStoreException(Reason.OTHER, "S3 object store is closed"));
     }
 
-    private static void requireMaxBytes(long maxBytes) {
-        if (maxBytes < 0) {
-            throw new IllegalArgumentException("maxBytes must not be negative");
-        }
-    }
-
     private static void requireObjectKey(String objectKey) {
         if (objectKey == null || objectKey.isBlank()) {
             throw new IllegalArgumentException("objectKey must not be blank");
         }
+    }
+
+    @FunctionalInterface
+    private interface Request<T> {
+
+        CompletableFuture<T> send(S3AsyncClient client, IdentityProvider<AwsCredentialsIdentity> credentials);
     }
 }

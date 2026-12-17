@@ -38,6 +38,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AsyncCredentialsProviderTest {
 
+    private static final long WAIT_SECONDS = 5;
+
     private static final AwsBasicCredentials CREDENTIALS =
             AwsBasicCredentials.create("test-access-key", "test-secret-key");
 
@@ -126,7 +128,7 @@ class AsyncCredentialsProviderTest {
                 occupied.countDown();
                 awaitQuietly(release);
             });
-            assertTrue(occupied.await(5, TimeUnit.SECONDS), "the resolver thread was never occupied");
+            assertTrue(occupied.await(WAIT_SECONDS, TimeUnit.SECONDS), "the resolver thread was never occupied");
             var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, executor);
             var queued = provider.resolveIdentity(ResolveIdentityRequest.builder().build());
             assertFalse(queued.isDone(), "the resolution is queued behind the occupied thread");
@@ -134,7 +136,7 @@ class AsyncCredentialsProviderTest {
             provider.close();
             executor.shutdownNow();
 
-            var failure = assertThrows(ExecutionException.class, () -> queued.get(5, TimeUnit.SECONDS),
+            var failure = assertThrows(ExecutionException.class, () -> queued.get(WAIT_SECONDS, TimeUnit.SECONDS),
                     "shutdownNow discards a queued task, so an untracked resolution would never complete")
                     .getCause();
             var storeException = assertInstanceOf(ObjectStoreException.class, failure);
@@ -171,7 +173,7 @@ class AsyncCredentialsProviderTest {
 
     private static void awaitQuietly(CountDownLatch release) {
         try {
-            release.await(5, TimeUnit.SECONDS);
+            release.await(WAIT_SECONDS, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }

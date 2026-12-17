@@ -9,7 +9,6 @@ package io.github.tm.claimcheck.store;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.time.Duration;
 import java.util.concurrent.CompletionException;
 
 import org.junit.jupiter.api.Test;
@@ -25,7 +24,6 @@ import io.github.tm.claimcheck.spi.ObjectStoreException.Reason;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -38,6 +36,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class BoundedBytesTransformerTest {
 
     private static final long MAX_BYTES = 64 * 1024;
+    private static final long SMALL_LIMIT = 1024;
+    private static final long SOME_TIMEOUT_MILLIS = 1_000L;
 
     private static final ObjectStoreException TOO_LARGE =
             new ObjectStoreException(Reason.OTHER, "stored object exceeds maxBytes");
@@ -48,7 +48,7 @@ class BoundedBytesTransformerTest {
         var body = new ManualBody();
 
         var result = transformer.prepare();
-        transformer.onResponse(responseDeclaring(1024L));
+        transformer.onResponse(responseDeclaring(SMALL_LIMIT));
         transformer.onStream(body);
 
         assertFalse(result.isDone(),
@@ -76,10 +76,10 @@ class BoundedBytesTransformerTest {
     @Test
     void aCallFailureTheSdkReportsFailsTheResult() {
         var transformer = new BoundedBytesTransformer(MAX_BYTES, () -> TOO_LARGE);
-        var timeout = ApiCallTimeoutException.create(Duration.ofSeconds(30).toMillis());
+        var timeout = ApiCallTimeoutException.create(SOME_TIMEOUT_MILLIS);
 
         var result = transformer.prepare();
-        transformer.onResponse(responseDeclaring(1024L));
+        transformer.onResponse(responseDeclaring(SMALL_LIMIT));
         transformer.onStream(new ManualBody());
         transformer.exceptionOccurred(timeout);
 
@@ -96,7 +96,7 @@ class BoundedBytesTransformerTest {
         transformer.onResponse(responseDeclaring(MAX_BYTES));
         transformer.onStream(body);
         body.emit("first");
-        transformer.exceptionOccurred(ApiCallTimeoutException.create(1000L));
+        transformer.exceptionOccurred(ApiCallTimeoutException.create(SOME_TIMEOUT_MILLIS));
         body.emit("second");
 
         assertTrue(body.cancelled, "a body nobody is waiting for is cancelled, not drained");
@@ -112,7 +112,7 @@ class BoundedBytesTransformerTest {
         var firstBody = new ManualBody();
         transformer.onStream(firstBody);
         firstBody.emit("from-the-first-attempt");
-        transformer.exceptionOccurred(ApiCallTimeoutException.create(1000L));
+        transformer.exceptionOccurred(ApiCallTimeoutException.create(SOME_TIMEOUT_MILLIS));
 
         var retried = transformer.prepare();
         transformer.onResponse(responseDeclaring(5L));
@@ -127,11 +127,11 @@ class BoundedBytesTransformerTest {
 
     @Test
     void anObjectThatDeclaresMoreThanTheLimitIsRejectedWithoutReadingIt() {
-        var transformer = new BoundedBytesTransformer(1024, () -> TOO_LARGE);
+        var transformer = new BoundedBytesTransformer(SMALL_LIMIT, () -> TOO_LARGE);
         var body = new ManualBody();
 
         var result = transformer.prepare();
-        transformer.onResponse(responseDeclaring(4096L));
+        transformer.onResponse(responseDeclaring(4 * SMALL_LIMIT));
         transformer.onStream(body);
 
         var failure = assertThrows(CompletionException.class, result::join);
@@ -141,13 +141,14 @@ class BoundedBytesTransformerTest {
 
     @Test
     void aResponseWithoutADeclaredLengthIsStillBounded() {
-        var transformer = new BoundedBytesTransformer(4, () -> TOO_LARGE);
+        var tinyLimit = 4;
+        var transformer = new BoundedBytesTransformer(tinyLimit, () -> TOO_LARGE);
         var body = new ManualBody();
 
         var result = transformer.prepare();
         transformer.onResponse(responseDeclaring(null));
         transformer.onStream(body);
-        body.emit("overlong");
+        body.emit("x".repeat(tinyLimit + 1));
 
         var failure = assertThrows(CompletionException.class, result::join);
         assertSame(TOO_LARGE, failure.getCause());
@@ -155,10 +156,7 @@ class BoundedBytesTransformerTest {
 
     @Test
     void aNegativeLimitIsRejected() {
-        var failure = assertThrows(IllegalArgumentException.class,
-                () -> new BoundedBytesTransformer(-1, () -> TOO_LARGE));
-
-        assertInstanceOf(IllegalArgumentException.class, failure);
+        assertThrows(IllegalArgumentException.class, () -> new BoundedBytesTransformer(-1, () -> TOO_LARGE));
     }
 
     private static GetObjectResponse responseDeclaring(Long contentLength) {

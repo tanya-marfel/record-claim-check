@@ -19,15 +19,17 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class S3ObjectStoreConfigTest {
 
+    private static final String SECRET_MARKER = "should-not-appear";
+
     @Test
     void aMalformedEndpointIsNeverRepeatedAnywhereInTheFailure() {
-        var endpoint = "https://minio.example:9000/ bucket?token=should-not-appear";
+        var endpoint = "https://minio.example:9000/ bucket?token=" + SECRET_MARKER;
 
         var failure = assertThrows(IllegalArgumentException.class,
                 () -> new S3ObjectStoreConfig(endpoint, true));
 
         for (var current = (Throwable) failure; current != null; current = current.getCause()) {
-            assertFalse(String.valueOf(current.getMessage()).contains("should-not-appear"),
+            assertFalse(String.valueOf(current.getMessage()).contains(SECRET_MARKER),
                     "no exception in the chain may repeat the endpoint");
             assertFalse(String.valueOf(current.getMessage()).contains("minio.example"));
         }
@@ -93,12 +95,12 @@ class S3ObjectStoreConfigTest {
 
     @Test
     void rejectedEndpointIsNotEchoedInTheMessage() {
-        var secretish = "https://bucket-name.internal.example.com/with/a/path?token=should-not-appear";
+        var secretish = "https://bucket-name.internal.example.com/with/a/path?token=" + SECRET_MARKER;
 
         var error = assertThrows(IllegalArgumentException.class,
                 () -> new S3ObjectStoreConfig("ftp://" + secretish, false));
 
-        assertFalse(String.valueOf(error.getMessage()).contains("should-not-appear"));
+        assertFalse(String.valueOf(error.getMessage()).contains(SECRET_MARKER));
     }
 
     @Test

@@ -54,8 +54,7 @@ public record S3ObjectStoreConfig(String endpointOverride, Boolean pathStyleAcce
      * only for local test and development stores such as MinIO or LocalStack.
      */
     public boolean usesPlaintextEndpoint() {
-        return endpointOverride != null
-                && HTTP.equals(URI.create(endpointOverride).getScheme().toLowerCase(Locale.ROOT));
+        return endpointOverride != null && HTTP.equals(schemeOf(URI.create(endpointOverride)));
     }
 
     private static void validateEndpoint(String endpoint) {
@@ -66,10 +65,14 @@ public record S3ObjectStoreConfig(String endpointOverride, Boolean pathStyleAcce
         if (!uri.isAbsolute() || uri.getHost() == null) {
             throw new IllegalArgumentException("endpointOverride must be an absolute URI with a host");
         }
-        var scheme = uri.getScheme().toLowerCase(Locale.ROOT);
+        var scheme = schemeOf(uri);
         if (!HTTPS.equals(scheme) && !HTTP.equals(scheme)) {
             throw new IllegalArgumentException("endpointOverride must use http or https");
         }
+    }
+
+    private static String schemeOf(URI uri) {
+        return uri.getScheme().toLowerCase(Locale.ROOT);
     }
 
     /**

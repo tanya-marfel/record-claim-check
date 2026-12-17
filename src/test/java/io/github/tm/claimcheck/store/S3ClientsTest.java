@@ -19,8 +19,12 @@ import software.amazon.awssdk.utils.SdkAutoCloseable;
 
 import io.github.tm.claimcheck.spi.StorageTarget;
 
+import static io.github.tm.claimcheck.store.TestTargets.ORDERS_REGION;
+import static io.github.tm.claimcheck.store.TestTargets.ORDERS_ROLE_PATH;
+import static io.github.tm.claimcheck.store.TestTargets.ORDERS_TOPIC;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -28,8 +32,22 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class S3ClientsTest {
 
+    private static final AwsBasicCredentials PROXY_CREDENTIALS =
+            AwsBasicCredentials.create("test-access-key", "test-secret-key");
+
     private static final StaticCredentialsProvider PROXY_IDENTITY =
-            StaticCredentialsProvider.create(AwsBasicCredentials.create("test-access-key", "test-secret-key"));
+            StaticCredentialsProvider.create(PROXY_CREDENTIALS);
+
+    private static final String OTHER_REGION = "us-east-1";
+    private static final String OTHER_ROLE_PATH = "role/claim-check/other";
+    private static final String OTHER_TOPIC = "orders.other";
+    private static final String SMALL_ORDERS_TOPIC = "orders.small";
+
+    private static final String SESSION_NAME_PREFIX = "claim-check-";
+    private static final int STS_SESSION_NAME_LIMIT = 64;
+
+    private static final int ONE_REGION = 1;
+    private static final int PROVIDERS_PER_REGION = 8;
 
     private S3Clients clients;
 
@@ -44,9 +62,9 @@ class S3ClientsTest {
     void reusesOneClientPerRegion() {
         clients = newClients();
 
-        var first = clients.clientFor(target("eu-west-1", "orders.large", "role/claim-check/orders"));
-        var second = clients.clientFor(target("eu-west-1", "orders.other", "role/claim-check/other"));
-        var otherRegion = clients.clientFor(target("us-east-1", "orders.large", "role/claim-check/orders"));
+        var first = clients.clientFor(ordersIn(ORDERS_REGION));
+        var second = clients.clientFor(TestTargets.orders(ORDERS_REGION, OTHER_TOPIC, OTHER_ROLE_PATH));
+        var otherRegion = clients.clientFor(ordersIn(OTHER_REGION));
 
         assertSame(first, second, "mappings sharing a region share one client and connection pool");
         assertNotSame(first, otherRegion);
@@ -55,7 +73,7 @@ class S3ClientsTest {
     @Test
     void reusesOneCredentialsProviderPerRoleExternalIdRegionAndTopic() {
         clients = newClients();
-        var target = target("eu-west-1", "orders.large", "role/claim-check/orders");
+        var target = ordersIn(ORDERS_REGION);
 
         var first = clients.credentialsFor(target);
         var second = clients.credentialsFor(target);
@@ -66,12 +84,11 @@ class S3ClientsTest {
     @Test
     void separatesCredentialsProvidersThatDifferInRoleOrTopic() {
         clients = newClients();
-        var orders = target("eu-west-1", "orders.large", "role/claim-check/orders");
 
-        var byRole = clients.credentialsFor(target("eu-west-1", "orders.large", "role/claim-check/other"));
-        var byTopic = clients.credentialsFor(target("eu-west-1", "orders.small", "role/claim-check/orders"));
-        var byRegion = clients.credentialsFor(target("us-east-1", "orders.large", "role/claim-check/orders"));
-        var baseline = clients.credentialsFor(orders);
+        var baseline = clients.credentialsFor(ordersIn(ORDERS_REGION));
+        var byRole = clients.credentialsFor(TestTargets.orders(ORDERS_REGION, ORDERS_TOPIC, OTHER_ROLE_PATH));
+        var byTopic = clients.credentialsFor(TestTargets.orders(ORDERS_REGION, SMALL_ORDERS_TOPIC, ORDERS_ROLE_PATH));
+        var byRegion = clients.credentialsFor(ordersIn(OTHER_REGION));
 
         assertNotSame(baseline, byRole);
         assertNotSame(baseline, byTopic);
@@ -81,22 +98,19 @@ class S3ClientsTest {
     @Test
     void closeIsIdempotentAndRefusesLaterUse() {
         clients = newClients();
-        clients.clientFor(target("eu-west-1", "orders.large", "role/claim-check/orders"));
+        clients.clientFor(ordersIn(ORDERS_REGION));
 
         clients.close();
         clients.close();
 
-        assertThrows(IllegalStateException.class,
-                () -> clients.clientFor(target("eu-west-1", "orders.large", "role/claim-check/orders")));
+        assertThrows(IllegalStateException.class, () -> clients.clientFor(ordersIn(ORDERS_REGION)));
     }
 
     @Test
     void acceptsAPlaintextEndpointForLocalDevelopment() {
         clients = new S3Clients(new S3ObjectStoreConfig("http://localhost:4566", true), PROXY_IDENTITY);
 
-        var client = clients.clientFor(target("us-east-1", "orders.large", "role/claim-check/orders"));
-
-        assertTrue(client != null);
+        assertNotNull(clients.clientFor(ordersIn(OTHER_REGION)));
     }
 
     @ParameterizedTest
@@ -115,30 +129,35 @@ class S3ClientsTest {
     void roleSessionNameReplacesCharactersStsDoesNotAccept() {
         var sessionName = S3Clients.roleSessionName("orders/large payloads:v1#é");
 
-        assertEquals("claim-check-orders-large-payloads-v1--", sessionName);
+        assertEquals(SESSION_NAME_PREFIX + "orders-large-payloads-v1--", sessionName);
     }
 
     @Test
     void roleSessionNameIsTruncatedToTheStsLimit() {
-        var sessionName = S3Clients.roleSessionName("t".repeat(200));
+        var sessionName = S3Clients.roleSessionName("t".repeat(3 * STS_SESSION_NAME_LIMIT));
 
-        assertEquals(64, sessionName.length());
-        assertTrue(sessionName.startsWith("claim-check-t"));
+        assertEquals(STS_SESSION_NAME_LIMIT, sessionName.length());
+        assertTrue(sessionName.startsWith(SESSION_NAME_PREFIX + "t"));
+    }
+
+    @Test
+    void roleSessionNameJustWithinTheStsLimitIsKeptWhole() {
+        var topic = "t".repeat(STS_SESSION_NAME_LIMIT - SESSION_NAME_PREFIX.length());
+
+        assertEquals(SESSION_NAME_PREFIX + topic, S3Clients.roleSessionName(topic));
     }
 
     @Test
     void roleSessionNameCarriesNothingButTheTopic() {
-        var sessionName = S3Clients.roleSessionName("orders.large");
-
-        assertEquals("claim-check-orders.large", sessionName);
+        assertEquals(SESSION_NAME_PREFIX + ORDERS_TOPIC, S3Clients.roleSessionName(ORDERS_TOPIC));
     }
 
     @Test
     void closingAClientDoesNotCloseTheSharedProxyIdentity() {
         var identity = new TrackingIdentity();
         clients = new S3Clients(S3ObjectStoreConfig.defaults(), identity);
-        clients.clientFor(target("eu-west-1", "orders.large", "role/claim-check/orders"));
-        clients.credentialsFor(target("eu-west-1", "orders.large", "role/claim-check/orders"));
+        clients.clientFor(ordersIn(ORDERS_REGION));
+        clients.credentialsFor(ordersIn(ORDERS_REGION));
 
         clients.close();
         clients = null;
@@ -151,11 +170,11 @@ class S3ClientsTest {
 
     @Test
     void evictingARegionAlsoDropsTheCredentialsProvidersBuiltFromItsStsClient() {
-        clients = new S3Clients(S3ObjectStoreConfig.defaults(), PROXY_IDENTITY, 1, 8);
-        var orders = target("eu-west-1", "orders.large", "role/claim-check/orders");
+        clients = newClientsHoldingOneRegion();
+        var orders = ordersIn(ORDERS_REGION);
         var first = clients.credentialsFor(orders);
 
-        clients.credentialsFor(target("us-east-1", "orders.large", "role/claim-check/orders"));
+        clients.credentialsFor(ordersIn(OTHER_REGION));
         var afterEviction = clients.credentialsFor(orders);
 
         assertNotSame(first, afterEviction,
@@ -164,17 +183,25 @@ class S3ClientsTest {
 
     @Test
     void aRegionsClientsAreRebuiltTogetherAfterEviction() {
-        clients = new S3Clients(S3ObjectStoreConfig.defaults(), PROXY_IDENTITY, 1, 8);
-        var orders = target("eu-west-1", "orders.large", "role/claim-check/orders");
+        clients = newClientsHoldingOneRegion();
+        var orders = ordersIn(ORDERS_REGION);
         var first = clients.clientFor(orders);
 
-        clients.clientFor(target("us-east-1", "orders.large", "role/claim-check/orders"));
+        clients.clientFor(ordersIn(OTHER_REGION));
 
         assertNotSame(first, clients.clientFor(orders));
     }
 
     private S3Clients newClients() {
         return new S3Clients(S3ObjectStoreConfig.defaults(), PROXY_IDENTITY);
+    }
+
+    private S3Clients newClientsHoldingOneRegion() {
+        return new S3Clients(S3ObjectStoreConfig.defaults(), PROXY_IDENTITY, ONE_REGION, PROVIDERS_PER_REGION);
+    }
+
+    private static StorageTarget ordersIn(String region) {
+        return TestTargets.orders(region, ORDERS_TOPIC, ORDERS_ROLE_PATH);
     }
 
     /**
@@ -187,24 +214,12 @@ class S3ClientsTest {
 
         @Override
         public AwsBasicCredentials resolveCredentials() {
-            return AwsBasicCredentials.create("test-access-key", "test-secret-key");
+            return PROXY_CREDENTIALS;
         }
 
         @Override
         public void close() {
             closed = true;
         }
-    }
-
-    private static StorageTarget target(String region, String topic, String rolePath) {
-        return new StorageTarget(
-                "orders-large-payloads",
-                "example-claim-checks-orders",
-                region,
-                "arn:aws:iam::111122223333:" + rolePath,
-                "111122223333",
-                "example-external-id-change-me",
-                topic
-        );
     }
 }

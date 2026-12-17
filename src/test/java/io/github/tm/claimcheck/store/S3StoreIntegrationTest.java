@@ -64,11 +64,20 @@ class S3StoreIntegrationTest {
     /** LocalStack's own account id, so the expected bucket owner check passes against it. */
     private static final String ACCOUNT_ID = "000000000000";
 
-    private static final String TOPIC = "orders.large";
-    /** Above every payload these tests store; the size limit has its own test. */
-    private static final long MAX_BYTES = 8L * 1024 * 1024;
+    private static final String TOPIC = TestTargets.ORDERS_TOPIC;
+    private static final String STORAGE_ID = TestTargets.ORDERS_STORAGE_ID;
+    private static final String ROLE_PATH = TestTargets.ORDERS_ROLE_PATH;
+    private static final String EXTERNAL_ID = TestTargets.ORDERS_EXTERNAL_ID;
 
-    private static final String OBJECT_KEY = "claim-checks/" + TOPIC + "/" + "a".repeat(64);
+    private static final int KIB = 1024;
+
+    /** Above every payload these tests store; the size limit has its own test. */
+    private static final long MAX_BYTES = 8L * KIB * KIB;
+
+    private static final int CLAIM_CHECK_DIGEST_LENGTH = 64;
+    private static final int BYTE_PATTERN_PERIOD = 251;
+
+    private static final String OBJECT_KEY = objectKey('a');
 
     private static final StaticCredentialsProvider PROXY_IDENTITY =
             StaticCredentialsProvider.create(AwsBasicCredentials.create("test", "test"));
@@ -125,11 +134,11 @@ class S3StoreIntegrationTest {
 
     @Test
     void roundTripsAValueLargerThanTheDefaultThreshold() {
-        var value = new byte[2 * 1024 * 1024];
+        var value = new byte[2 * KIB * KIB];
         for (int i = 0; i < value.length; i++) {
-            value[i] = (byte) (i % 251);
+            value[i] = (byte) (i % BYTE_PATTERN_PERIOD);
         }
-        var key = "claim-checks/" + TOPIC + "/" + "b".repeat(64);
+        var key = objectKey('b');
 
         join(store.put(target(), key, value));
 
@@ -139,7 +148,7 @@ class S3StoreIntegrationTest {
     @Test
     void repeatedUploadOfTheSameBytesOverwritesTheSameObject() {
         var value = "retried produce".getBytes(StandardCharsets.UTF_8);
-        var key = "claim-checks/" + TOPIC + "/" + "c".repeat(64);
+        var key = objectKey('c');
 
         join(store.put(target(), key, value));
         join(store.put(target(), key, value));
@@ -150,7 +159,7 @@ class S3StoreIntegrationTest {
 
     @Test
     void emptyValueRoundTrips() {
-        var key = "claim-checks/" + TOPIC + "/" + "d".repeat(64);
+        var key = objectKey('d');
 
         join(store.put(target(), key, new byte[0]));
 
@@ -159,7 +168,7 @@ class S3StoreIntegrationTest {
 
     @Test
     void missingObjectIsReportedAsNotFound() {
-        var key = "claim-checks/" + TOPIC + "/" + "e".repeat(64);
+        var key = objectKey('e');
 
         assertEquals(Reason.NOT_FOUND, reasonOf(store.get(target(), key, MAX_BYTES)));
     }
@@ -167,7 +176,7 @@ class S3StoreIntegrationTest {
     @Test
     void missingBucketIsNotReportedAsAMissingObject() {
         var missingBucket = new StorageTarget(
-                "orders-large-payloads",
+                STORAGE_ID,
                 "example-claim-checks-absent",
                 REGION,
                 roleArn(),
@@ -182,12 +191,13 @@ class S3StoreIntegrationTest {
 
     @Test
     void anObjectLargerThanTheRecordClaimsIsRejectedRatherThanBuffered() {
-        var key = "claim-checks/" + TOPIC + "/" + "f".repeat(64);
-        var value = new byte[256 * 1024];
+        var key = objectKey('f');
+        var smallLimit = KIB;
+        var value = new byte[256 * smallLimit];
 
         join(store.put(target(), key, value));
 
-        assertEquals(Reason.OTHER, reasonOf(store.get(target(), key, 1024)),
+        assertEquals(Reason.OTHER, reasonOf(store.get(target(), key, smallLimit)),
                 "the store must refuse an object larger than the envelope claims");
     }
 
@@ -222,18 +232,15 @@ class S3StoreIntegrationTest {
     }
 
     private static StorageTarget target() {
-        return new StorageTarget(
-                "orders-large-payloads",
-                BUCKET,
-                REGION,
-                roleArn(),
-                ACCOUNT_ID,
-                "example-external-id-change-me",
-                TOPIC);
+        return new StorageTarget(STORAGE_ID, BUCKET, REGION, roleArn(), ACCOUNT_ID, EXTERNAL_ID, TOPIC);
     }
 
     private static String roleArn() {
-        return "arn:aws:iam::" + ACCOUNT_ID + ":role/claim-check/orders";
+        return "arn:aws:iam::" + ACCOUNT_ID + ":" + ROLE_PATH;
+    }
+
+    private static String objectKey(char digestCharacter) {
+        return "claim-checks/" + TOPIC + "/" + String.valueOf(digestCharacter).repeat(CLAIM_CHECK_DIGEST_LENGTH);
     }
 
     private static <T> T join(CompletionStage<T> stage) {

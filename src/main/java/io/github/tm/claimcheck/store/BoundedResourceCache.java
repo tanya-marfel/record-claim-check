@@ -47,6 +47,10 @@ final class BoundedResourceCache<K, V extends AutoCloseable> implements AutoClos
 
     private static final Logger LOGGER = LoggerFactory.getLogger(BoundedResourceCache.class);
 
+    private static final int INITIAL_ENTRIES = 16;
+    private static final float LOAD_FACTOR = 0.75f;
+    private static final boolean LEAST_RECENTLY_USED_ORDER = true;
+
     private final String resourceName;
     private final int capacity;
     private final Executor closer;
@@ -64,7 +68,7 @@ final class BoundedResourceCache<K, V extends AutoCloseable> implements AutoClos
         this.resourceName = Objects.requireNonNull(resourceName, "resourceName");
         this.capacity = capacity;
         this.closer = Objects.requireNonNull(closer, "closer");
-        this.entries = new LinkedHashMap<>(16, 0.75f, true);
+        this.entries = new LinkedHashMap<>(INITIAL_ENTRIES, LOAD_FACTOR, LEAST_RECENTLY_USED_ORDER);
     }
 
     /**
@@ -82,15 +86,8 @@ final class BoundedResourceCache<K, V extends AutoCloseable> implements AutoClos
             }
             value = entries.get(key);
             if (value == null) {
-                value = Objects.requireNonNull(factory.apply(key), resourceName + " factory returned null");
-                entries.put(key, value);
-                if (entries.size() > capacity) {
-                    var eldest = entries.entrySet().iterator();
-                    if (eldest.hasNext()) {
-                        evicted = eldest.next().getValue();
-                        eldest.remove();
-                    }
-                }
+                value = create(key, factory);
+                evicted = evictOverCapacity();
             }
         }
         if (evicted != null) {
@@ -99,6 +96,26 @@ final class BoundedResourceCache<K, V extends AutoCloseable> implements AutoClos
             closeAsync(evicted);
         }
         return value;
+    }
+
+    private V create(K key, Function<K, V> factory) {
+        var value = Objects.requireNonNull(factory.apply(key), resourceName + " factory returned null");
+        entries.put(key, value);
+        return value;
+    }
+
+    /**
+     * Removes and returns the least recently used resource when the cache is over capacity, or
+     * returns {@code null} when it is not. Must be called with the monitor held.
+     */
+    private V evictOverCapacity() {
+        if (entries.size() <= capacity) {
+            return null;
+        }
+        var eldest = entries.entrySet().iterator();
+        var evicted = eldest.next().getValue();
+        eldest.remove();
+        return evicted;
     }
 
     /**

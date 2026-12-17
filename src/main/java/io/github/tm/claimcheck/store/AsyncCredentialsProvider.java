@@ -99,15 +99,11 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
      * going away, which is shutdown or eviction, not a verdict on the request.
      */
     private static void abandon(CompletableFuture<?> resolution) {
-        resolution.completeExceptionally(new ObjectStoreException(
-                Reason.THROTTLED_OR_UNAVAILABLE,
-                "credential resolution abandoned: the provider is closed"));
+        resolution.completeExceptionally(retriableFailure("abandoned: the provider is closed"));
     }
 
     private static CompletableFuture<AwsCredentialsIdentity> providerClosed() {
-        return CompletableFuture.failedFuture(new ObjectStoreException(
-                Reason.THROTTLED_OR_UNAVAILABLE,
-                "credential resolution refused: the provider is closed"));
+        return CompletableFuture.failedFuture(retriableFailure("refused: the provider is closed"));
     }
 
     /**
@@ -116,9 +112,11 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
      * the request's own path.
      */
     private static CompletableFuture<AwsCredentialsIdentity> resolverQueueFull() {
-        return CompletableFuture.failedFuture(new ObjectStoreException(
-                Reason.THROTTLED_OR_UNAVAILABLE,
-                "credential resolution rejected: resolver queue is full"));
+        return CompletableFuture.failedFuture(retriableFailure("rejected: resolver queue is full"));
+    }
+
+    private static ObjectStoreException retriableFailure(String outcome) {
+        return new ObjectStoreException(Reason.THROTTLED_OR_UNAVAILABLE, "credential resolution " + outcome);
     }
 
     /**

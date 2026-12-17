@@ -8,18 +8,25 @@
 package io.github.tm.claimcheck.store;
 
 import java.io.IOException;
-import java.net.ConnectException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeoutException;
+import java.util.stream.Collectors;
 
+import software.amazon.awssdk.awscore.exception.AwsServiceException;
 import software.amazon.awssdk.core.exception.ApiCallAttemptTimeoutException;
 import software.amazon.awssdk.core.exception.ApiCallTimeoutException;
 import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.core.exception.SdkServiceException;
+import software.amazon.awssdk.http.HttpStatusCode;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 
 import io.github.tm.claimcheck.spi.ObjectStoreException;
@@ -56,11 +63,20 @@ final class S3Failures {
 
     private static final Set<String> NOT_FOUND_CODES = Set.of("nosuchkey");
 
+    private static final List<Class<? extends Throwable>> TIMEOUT_TYPES = List.of(
+            ApiCallTimeoutException.class,
+            ApiCallAttemptTimeoutException.class,
+            TimeoutException.class);
+
+    private static final List<Class<? extends Throwable>> NETWORK_FAILURE_TYPES = List.of(IOException.class);
+
     /** Exception types named in a redacted summary before it is truncated. */
     private static final int MAX_SUMMARIZED_CAUSES = 5;
 
     /** Longest service-supplied field kept in a redacted summary. */
     private static final int MAX_FIELD_LENGTH = 64;
+
+    private static final String TYPE_SEPARATOR = " <- ";
 
     private S3Failures() {
     }
@@ -70,18 +86,30 @@ final class S3Failures {
      * against {@code target}.
      */
     static ObjectStoreException toObjectStoreException(
-            String operation,
+            S3Operation operation,
             StorageTarget target,
             Throwable throwable
     ) {
         var cause = unwrap(throwable);
         var alreadyMapped = findInChain(cause, ObjectStoreException.class);
-        if (alreadyMapped != null) {
-            return alreadyMapped;
+        if (alreadyMapped.isPresent()) {
+            return alreadyMapped.get();
         }
         var reason = classify(cause);
         return new ObjectStoreException(
-                reason, describe(operation, target, reason, cause), redacted(cause));
+                reason, message(operation, target, reason, statusDetail(cause)), redacted(cause));
+    }
+
+    /**
+     * Reports an object larger than the record's envelope claims. It is not {@code NOT_FOUND}:
+     * the fetch path turns that reason into {@code CORRUPT_MESSAGE} for the consumer, and an
+     * oversized object is an operational problem with storage, not a record the broker should
+     * disown (ADR 0004).
+     */
+    static ObjectStoreException storedObjectTooLarge(StorageTarget target, long maxBytes) {
+        var detail = " stored object exceeds" + field("maxBytes", maxBytes);
+        return new ObjectStoreException(
+                Reason.OTHER, message(S3Operation.GET, target, Reason.OTHER, detail));
     }
 
     /**
@@ -92,13 +120,13 @@ final class S3Failures {
      */
     static Reason classify(Throwable cause) {
         var nestedStoreFailure = findInChain(cause, ObjectStoreException.class);
-        if (nestedStoreFailure != null) {
-            return nestedStoreFailure.reason();
+        if (nestedStoreFailure.isPresent()) {
+            return nestedStoreFailure.get().reason();
         }
         if (cause instanceof NoSuchKeyException) {
             return Reason.NOT_FOUND;
         }
-        if (isTimeout(cause)) {
+        if (chainContainsAny(cause, TIMEOUT_TYPES)) {
             return Reason.TIMEOUT;
         }
         if (wasShedByFullQueue(cause)) {
@@ -107,8 +135,8 @@ final class S3Failures {
         if (cause instanceof SdkServiceException serviceException) {
             return classifyServiceException(serviceException);
         }
-        if (cause instanceof SdkClientException clientException) {
-            return classifyClientException(clientException);
+        if (cause instanceof SdkClientException && chainContainsAny(cause, NETWORK_FAILURE_TYPES)) {
+            return Reason.THROTTLED_OR_UNAVAILABLE;
         }
         return Reason.OTHER;
     }
@@ -134,23 +162,14 @@ final class S3Failures {
      */
     private static Reason classifyStatusCode(int statusCode) {
         return switch (statusCode) {
-            case 401, 403 -> Reason.ACCESS_DENIED;
-            case 404 -> Reason.OTHER;
-            case 408 -> Reason.TIMEOUT;
-            case 429 -> Reason.THROTTLED_OR_UNAVAILABLE;
-            default -> statusCode >= 500 ? Reason.THROTTLED_OR_UNAVAILABLE : Reason.OTHER;
+            case HttpStatusCode.UNAUTHORIZED, HttpStatusCode.FORBIDDEN -> Reason.ACCESS_DENIED;
+            case HttpStatusCode.NOT_FOUND -> Reason.OTHER;
+            case HttpStatusCode.REQUEST_TIMEOUT -> Reason.TIMEOUT;
+            case HttpStatusCode.THROTTLING -> Reason.THROTTLED_OR_UNAVAILABLE;
+            default -> statusCode >= HttpStatusCode.INTERNAL_SERVER_ERROR
+                    ? Reason.THROTTLED_OR_UNAVAILABLE
+                    : Reason.OTHER;
         };
-    }
-
-    private static Reason classifyClientException(SdkClientException exception) {
-        var current = (Throwable) exception;
-        while (current != null) {
-            if (current instanceof ConnectException || current instanceof IOException) {
-                return Reason.THROTTLED_OR_UNAVAILABLE;
-            }
-            current = current.getCause() == current ? null : current.getCause();
-        }
-        return Reason.OTHER;
     }
 
     /**
@@ -158,53 +177,70 @@ final class S3Failures {
      * permanent failure.
      */
     private static boolean wasShedByFullQueue(Throwable cause) {
-        return findInChain(cause, RejectedExecutionException.class) != null;
-    }
-
-    private static boolean isTimeout(Throwable cause) {
-        var current = cause;
-        while (current != null) {
-            if (current instanceof ApiCallTimeoutException
-                    || current instanceof ApiCallAttemptTimeoutException
-                    || current instanceof TimeoutException) {
-                return true;
-            }
-            current = current.getCause() == current ? null : current.getCause();
-        }
-        return false;
-    }
-
-    /**
-     * Returns the first {@code type} in {@code cause}'s chain, or {@code null} when there is none.
-     */
-    private static <T extends Throwable> T findInChain(Throwable cause, Class<T> type) {
-        var current = cause;
-        while (current != null) {
-            if (type.isInstance(current)) {
-                return type.cast(current);
-            }
-            current = current.getCause() == current ? null : current.getCause();
-        }
-        return null;
+        return findInChain(cause, RejectedExecutionException.class).isPresent();
     }
 
     private static String errorCodeOf(SdkServiceException exception) {
-        if (exception instanceof software.amazon.awssdk.awscore.exception.AwsServiceException awsException) {
+        if (exception instanceof AwsServiceException awsException) {
             var details = awsException.awsErrorDetails();
             return details == null ? null : details.errorCode();
         }
         return null;
     }
 
+    private static String normalize(String errorCode) {
+        return errorCode == null ? "" : errorCode.toLowerCase(Locale.ROOT);
+    }
+
+    private static Throwable unwrap(Throwable throwable) {
+        var current = throwable;
+        while ((current instanceof CompletionException || current instanceof ExecutionException)
+                && current.getCause() != null) {
+            current = current.getCause();
+        }
+        return current;
+    }
+
     /**
-     * Describes the failure using {@code target}'s own {@code toString}, which exposes only the
-     * storage id and topic.
+     * Lists {@code cause} and its causes, outermost first, stopping at a cause that repeats.
      */
-    private static String describe(String operation, StorageTarget target, Reason reason, Throwable cause) {
-        var status = cause instanceof SdkServiceException serviceException
-                ? " status=" + serviceException.statusCode()
+    private static List<Throwable> causeChain(Throwable cause) {
+        var chain = new ArrayList<Throwable>();
+        var seen = Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>());
+        for (var current = cause; current != null && seen.add(current); current = current.getCause()) {
+            chain.add(current);
+        }
+        return chain;
+    }
+
+    /**
+     * Returns the first {@code type} in {@code cause}'s chain, if there is one.
+     */
+    private static <T extends Throwable> Optional<T> findInChain(Throwable cause, Class<T> type) {
+        return causeChain(cause).stream().filter(type::isInstance).map(type::cast).findFirst();
+    }
+
+    private static boolean chainContainsAny(Throwable cause, List<Class<? extends Throwable>> types) {
+        return causeChain(cause).stream()
+                .anyMatch(link -> types.stream().anyMatch(type -> type.isInstance(link)));
+    }
+
+    /**
+     * Formats a failure with {@code target}'s own {@code toString}, which exposes only the storage
+     * id and topic. {@code detail} is empty or starts with a space.
+     */
+    private static String message(S3Operation operation, StorageTarget target, Reason reason, String detail) {
+        return "S3 %s failed reason=%s%s %s".formatted(operation, reason, detail, target);
+    }
+
+    private static String field(String name, Object value) {
+        return " " + name + "=" + value;
+    }
+
+    private static String statusDetail(Throwable cause) {
+        return cause instanceof SdkServiceException serviceException
+                ? field("status", serviceException.statusCode())
                 : "";
-        return "S3 %s failed reason=%s%s %s".formatted(operation, reason, status, target);
     }
 
     /**
@@ -230,11 +266,10 @@ final class S3Failures {
      * the fields S3 defines: status, error code, and request id.
      */
     private static String summarize(Throwable cause) {
-        var summary = new StringBuilder(typeChainOf(cause));
+        var summary = new StringBuilder(typeChainOf(cause)).append(statusDetail(cause));
         if (cause instanceof SdkServiceException serviceException) {
-            summary.append(" status=").append(serviceException.statusCode());
-            appendIfPlainToken(summary, "errorCode", errorCodeOf(serviceException));
-            appendIfPlainToken(summary, "requestId", serviceException.requestId());
+            summary.append(plainTokenField("errorCode", errorCodeOf(serviceException)));
+            summary.append(plainTokenField("requestId", serviceException.requestId()));
         }
         return summary.toString();
     }
@@ -245,45 +280,30 @@ final class S3Failures {
      * contains nothing the SDK was given.
      */
     private static String typeChainOf(Throwable cause) {
-        var types = new StringBuilder();
-        var current = cause;
-        for (int depth = 0; current != null && depth < MAX_SUMMARIZED_CAUSES; depth++) {
-            types.append(depth == 0 ? "" : " <- ").append(current.getClass().getSimpleName());
-            current = current.getCause() == current ? null : current.getCause();
-        }
-        return types.toString();
+        return causeChain(cause).stream()
+                .limit(MAX_SUMMARIZED_CAUSES)
+                .map(link -> link.getClass().getSimpleName())
+                .collect(Collectors.joining(TYPE_SEPARATOR));
     }
 
     /**
-     * Appends a service-supplied field only when it is a short, plain token. The value arrives in a
+     * Renders a service-supplied field only when it is a short, plain token. The value arrives in a
      * response header or body, so it is untrusted however ordinary it usually looks; anything else
      * is dropped rather than rendered.
      */
-    private static void appendIfPlainToken(StringBuilder summary, String field, String value) {
-        if (value == null || value.isBlank() || value.length() > MAX_FIELD_LENGTH) {
-            return;
-        }
-        for (int i = 0; i < value.length(); i++) {
-            char c = value.charAt(i);
-            boolean plain = Character.isLetterOrDigit(c) && c < 128 || c == '.' || c == '_' || c == '-';
-            if (!plain) {
-                return;
-            }
-        }
-        summary.append(' ').append(field).append('=').append(value);
+    private static String plainTokenField(String name, String value) {
+        return isPlainToken(value) ? field(name, value) : "";
     }
 
-    private static String normalize(String errorCode) {
-        return errorCode == null ? "" : errorCode.toLowerCase(Locale.ROOT);
+    private static boolean isPlainToken(String value) {
+        return value != null
+                && !value.isBlank()
+                && value.length() <= MAX_FIELD_LENGTH
+                && value.chars().allMatch(c -> isPlainTokenCharacter((char) c));
     }
 
-    private static Throwable unwrap(Throwable throwable) {
-        var current = throwable;
-        while ((current instanceof CompletionException || current instanceof ExecutionException)
-                && current.getCause() != null) {
-            current = current.getCause();
-        }
-        return current;
+    private static boolean isPlainTokenCharacter(char c) {
+        return Ascii.isLetterOrDigit(c) || c == '.' || c == '_' || c == '-';
     }
 
     /**
