@@ -9,6 +9,7 @@ package io.github.tm.claimcheck.store;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -72,10 +73,15 @@ class S3ObjectStoreConfigTest {
         assertTrue(config.usesPlaintextEndpoint());
     }
 
-    @Test
-    void treatsSchemeCaseInsensitively() {
-        assertTrue(new S3ObjectStoreConfig("HTTP://localhost:4566", false).usesPlaintextEndpoint());
-        assertFalse(new S3ObjectStoreConfig("HTTPS://s3.example.com", false).usesPlaintextEndpoint());
+    @ParameterizedTest
+    @CsvSource({
+            "HTTP://localhost:4566, true",
+            "Http://localhost:4566, true",
+            "HTTPS://s3.example.com, false",
+            "Https://s3.example.com, false"
+    })
+    void treatsSchemeCaseInsensitively(String endpoint, boolean plaintext) {
+        assertEquals(plaintext, new S3ObjectStoreConfig(endpoint, false).usesPlaintextEndpoint());
     }
 
     @ParameterizedTest

@@ -9,15 +9,21 @@ package io.github.tm.claimcheck.store;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
+import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import software.amazon.awssdk.awscore.AwsRequest;
 import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
 import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.http.HttpStatusCode;
@@ -26,6 +32,7 @@ import software.amazon.awssdk.services.s3.model.S3Exception;
 
 import io.github.tm.claimcheck.spi.ObjectStoreException;
 import io.github.tm.claimcheck.spi.ObjectStoreException.Reason;
+import io.github.tm.claimcheck.spi.StorageTarget;
 
 import static io.github.tm.claimcheck.store.TestTargets.ORDERS;
 import static io.github.tm.claimcheck.store.TestTargets.ORDERS_ACCOUNT_ID;
@@ -71,14 +78,14 @@ class S3StoreTest {
         assertArrayEquals(value, supplier.client().lastPutBody());
     }
 
-    @Test
-    void putAttachesTheMappingsAssumedRoleCredentials() {
-        store.put(ORDERS, OBJECT_KEY, "v".getBytes(StandardCharsets.UTF_8));
+    @ParameterizedTest
+    @EnumSource(S3Operation.class)
+    void everyOperationAttachesTheMappingsAssumedRoleCredentials(S3Operation operation) {
+        perform(operation);
 
-        var override = supplier.client().putRequests().getFirst().overrideConfiguration().orElseThrow();
+        var override = requestSentFor(operation).overrideConfiguration().orElseThrow();
         assertSame(supplier.credentials(), override.credentialsIdentityProvider().orElseThrow());
-        assertEquals(1, supplier.credentialRequests().size());
-        assertEquals(ORDERS, supplier.credentialRequests().getFirst());
+        assertEquals(List.of(ORDERS), supplier.credentialRequests());
     }
 
     @Test
@@ -95,14 +102,6 @@ class S3StoreTest {
     }
 
     @Test
-    void getAttachesTheMappingsAssumedRoleCredentials() {
-        store.get(ORDERS, OBJECT_KEY, MAX_BYTES);
-
-        var override = supplier.client().getRequests().getFirst().overrideConfiguration().orElseThrow();
-        assertSame(supplier.credentials(), override.credentialsIdentityProvider().orElseThrow());
-    }
-
-    @Test
     void eachTargetIsResolvedSeparately() {
         store.put(ORDERS, OBJECT_KEY, "a".getBytes(StandardCharsets.UTF_8));
         store.put(PAYMENTS, OBJECT_KEY, "b".getBytes(StandardCharsets.UTF_8));
@@ -112,50 +111,46 @@ class S3StoreTest {
         assertEquals(PAYMENTS_BUCKET, supplier.client().putRequests().get(1).bucket());
     }
 
-    @Test
-    void missingObjectFailsGetWithNotFound() {
-        supplier.client().failGet(NoSuchKeyException.builder().build());
+    @ParameterizedTest
+    @MethodSource("storageFailuresAndTheirReasons")
+    void aStorageFailureIsReportedWithItsReason(S3Operation operation, Throwable failure, Reason expected) {
+        failNext(operation, failure);
 
-        assertEquals(Reason.NOT_FOUND, reasonOf(store.get(ORDERS, OBJECT_KEY, MAX_BYTES)));
+        assertEquals(expected, reasonOf(perform(operation)));
     }
 
-    @Test
-    void unavailableStoreFailsPutRetriably() {
-        supplier.client().failPut(S3Exception.builder()
-                .statusCode(HttpStatusCode.SERVICE_UNAVAILABLE)
-                .awsErrorDetails(AwsErrorDetails.builder().errorCode("SlowDown").build())
-                .build());
-
-        assertEquals(Reason.THROTTLED_OR_UNAVAILABLE, reasonOf(store.put(ORDERS, OBJECT_KEY, ANY_VALUE)));
+    static Stream<Arguments> storageFailuresAndTheirReasons() {
+        return Stream.of(
+                Arguments.argumentSet("get of a missing object",
+                        S3Operation.GET, NoSuchKeyException.builder().build(), Reason.NOT_FOUND),
+                Arguments.argumentSet("get while the store is unavailable",
+                        S3Operation.GET, serviceFailure(HttpStatusCode.SERVICE_UNAVAILABLE, "SlowDown"),
+                        Reason.THROTTLED_OR_UNAVAILABLE),
+                Arguments.argumentSet("put while the store is unavailable",
+                        S3Operation.PUT, serviceFailure(HttpStatusCode.SERVICE_UNAVAILABLE, "SlowDown"),
+                        Reason.THROTTLED_OR_UNAVAILABLE),
+                Arguments.argumentSet("get without permission",
+                        S3Operation.GET, serviceFailure(HttpStatusCode.FORBIDDEN, "AccessDenied"),
+                        Reason.ACCESS_DENIED),
+                Arguments.argumentSet("put without permission",
+                        S3Operation.PUT, serviceFailure(HttpStatusCode.FORBIDDEN, "AccessDenied"),
+                        Reason.ACCESS_DENIED));
     }
 
-    @Test
-    void deniedAccessFailsGetWithAccessDenied() {
-        supplier.client().failGet(S3Exception.builder()
-                .statusCode(HttpStatusCode.FORBIDDEN)
-                .awsErrorDetails(AwsErrorDetails.builder().errorCode("AccessDenied").build())
-                .build());
-
-        assertEquals(Reason.ACCESS_DENIED, reasonOf(store.get(ORDERS, OBJECT_KEY, MAX_BYTES)));
-    }
-
-    @Test
-    void failureToBuildAClientFailsTheStageInsteadOfThrowing() {
+    @ParameterizedTest
+    @EnumSource(S3Operation.class)
+    void failureToBuildAClientFailsTheStageInsteadOfThrowing(S3Operation operation) {
         supplier.failClientLookup(SdkClientException.create("no credentials configured"));
 
-        var putStage = store.put(ORDERS, OBJECT_KEY, ANY_VALUE);
-        var getStage = store.get(ORDERS, OBJECT_KEY, MAX_BYTES);
-
-        assertEquals(Reason.OTHER, reasonOf(putStage));
-        assertEquals(Reason.OTHER, reasonOf(getStage));
+        assertEquals(Reason.OTHER, reasonOf(perform(operation)));
     }
 
-    @Test
-    void closedStoreRefusesOperationsWithoutCallingS3() {
+    @ParameterizedTest
+    @EnumSource(S3Operation.class)
+    void closedStoreRefusesOperationsWithoutCallingS3(S3Operation operation) {
         store.close();
 
-        assertEquals(Reason.OTHER, reasonOf(store.put(ORDERS, OBJECT_KEY, ANY_VALUE)));
-        assertEquals(Reason.OTHER, reasonOf(store.get(ORDERS, OBJECT_KEY, MAX_BYTES)));
+        assertEquals(Reason.OTHER, reasonOf(perform(operation)));
         assertTrue(supplier.client().putRequests().isEmpty());
         assertTrue(supplier.client().getRequests().isEmpty());
     }
@@ -177,10 +172,10 @@ class S3StoreTest {
         assertTrue(supplier.isClosed());
     }
 
-    @Test
-    void rejectsNullTarget() {
-        assertThrows(NullPointerException.class, () -> store.put(null, OBJECT_KEY, ANY_VALUE));
-        assertThrows(NullPointerException.class, () -> store.get(null, OBJECT_KEY, MAX_BYTES));
+    @ParameterizedTest
+    @EnumSource(S3Operation.class)
+    void rejectsNullTarget(S3Operation operation) {
+        assertThrows(NullPointerException.class, () -> perform(operation, null));
     }
 
     @Test
@@ -246,6 +241,38 @@ class S3StoreTest {
 
         assertFalse(hasDelete,
                 "object lifetime belongs to the bucket lifecycle rule, never to the filter (ADR 0005)");
+    }
+
+    private CompletionStage<?> perform(S3Operation operation) {
+        return perform(operation, ORDERS);
+    }
+
+    private CompletionStage<?> perform(S3Operation operation, StorageTarget target) {
+        return switch (operation) {
+            case PUT -> store.put(target, OBJECT_KEY, ANY_VALUE);
+            case GET -> store.get(target, OBJECT_KEY, MAX_BYTES);
+        };
+    }
+
+    private void failNext(S3Operation operation, Throwable failure) {
+        switch (operation) {
+            case PUT -> supplier.client().failPut(failure);
+            case GET -> supplier.client().failGet(failure);
+        }
+    }
+
+    private AwsRequest requestSentFor(S3Operation operation) {
+        return switch (operation) {
+            case PUT -> supplier.client().putRequests().getFirst();
+            case GET -> supplier.client().getRequests().getFirst();
+        };
+    }
+
+    private static S3Exception serviceFailure(int statusCode, String errorCode) {
+        return (S3Exception) S3Exception.builder()
+                .statusCode(statusCode)
+                .awsErrorDetails(AwsErrorDetails.builder().errorCode(errorCode).build())
+                .build();
     }
 
     private static ObjectStoreException failureOf(CompletionStage<?> stage) {

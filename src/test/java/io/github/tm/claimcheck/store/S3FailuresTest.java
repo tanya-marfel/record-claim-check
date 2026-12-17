@@ -83,11 +83,17 @@ class S3FailuresTest {
         assertEquals(Reason.THROTTLED_OR_UNAVAILABLE, S3Failures.classify(rejected));
     }
 
-    @Test
-    void missingObjectIsTheOnlyNotFound() {
-        assertEquals(Reason.NOT_FOUND, S3Failures.classify(NoSuchKeyException.builder().build()));
-        assertEquals(Reason.NOT_FOUND,
-                S3Failures.classify(s3Exception(HttpStatusCode.NOT_FOUND, NO_SUCH_KEY)));
+    @ParameterizedTest
+    @MethodSource("missingObjectFailures")
+    void missingObjectIsTheOnlyNotFound(Throwable failure) {
+        assertEquals(Reason.NOT_FOUND, S3Failures.classify(failure));
+    }
+
+    static Stream<Arguments> missingObjectFailures() {
+        return Stream.of(
+                Arguments.argumentSet("typed NoSuchKeyException", NoSuchKeyException.builder().build()),
+                Arguments.argumentSet("404 carrying the NoSuchKey error code",
+                        s3Exception(HttpStatusCode.NOT_FOUND, NO_SUCH_KEY)));
     }
 
     @Test
@@ -126,12 +132,16 @@ class S3FailuresTest {
                 S3Failures.classify(s3Exception(HttpStatusCode.BAD_REQUEST, errorCode)));
     }
 
-    @Test
-    void errorCodeMatchingIgnoresCase() {
-        assertEquals(Reason.ACCESS_DENIED,
-                S3Failures.classify(s3Exception(HttpStatusCode.BAD_REQUEST, ACCESS_DENIED.toLowerCase(Locale.ROOT))));
-        assertEquals(Reason.NOT_FOUND,
-                S3Failures.classify(s3Exception(HttpStatusCode.NOT_FOUND, NO_SUCH_KEY.toUpperCase(Locale.ROOT))));
+    @ParameterizedTest
+    @MethodSource("errorCodesInAnotherCase")
+    void errorCodeMatchingIgnoresCase(int statusCode, String errorCode, Reason expected) {
+        assertEquals(expected, S3Failures.classify(s3Exception(statusCode, errorCode)));
+    }
+
+    static Stream<Arguments> errorCodesInAnotherCase() {
+        return Stream.of(
+                Arguments.of(HttpStatusCode.BAD_REQUEST, ACCESS_DENIED.toLowerCase(Locale.ROOT), Reason.ACCESS_DENIED),
+                Arguments.of(HttpStatusCode.NOT_FOUND, NO_SUCH_KEY.toUpperCase(Locale.ROOT), Reason.NOT_FOUND));
     }
 
     @ParameterizedTest
@@ -149,51 +159,65 @@ class S3FailuresTest {
                 Arguments.of(HttpStatusCode.GATEWAY_TIMEOUT, "GatewayTimeout"));
     }
 
-    @Test
-    void stsFailuresAreClassifiedLikeS3Failures() {
-        var denied = stsException(HttpStatusCode.FORBIDDEN, ACCESS_DENIED);
-        var unavailable = stsException(HttpStatusCode.SERVICE_UNAVAILABLE, "ServiceUnavailable");
-
-        assertEquals(Reason.ACCESS_DENIED, S3Failures.classify(denied));
-        assertEquals(Reason.THROTTLED_OR_UNAVAILABLE, S3Failures.classify(unavailable));
+    @ParameterizedTest
+    @MethodSource("stsFailures")
+    void stsFailuresAreClassifiedLikeS3Failures(Throwable failure, Reason expected) {
+        assertEquals(expected, S3Failures.classify(failure));
     }
 
-    @Test
-    void timeoutsAreReportedAsTimeout() {
-        assertEquals(Reason.TIMEOUT, S3Failures.classify(ApiCallTimeoutException.create(SOME_TIMEOUT_MILLIS)));
-        assertEquals(Reason.TIMEOUT,
-                S3Failures.classify(ApiCallAttemptTimeoutException.create(SOME_TIMEOUT_MILLIS)));
-        assertEquals(Reason.TIMEOUT, S3Failures.classify(new TimeoutException("timed out")));
-        assertEquals(Reason.TIMEOUT,
-                S3Failures.classify(s3Exception(HttpStatusCode.REQUEST_TIMEOUT, "RequestTimeout")));
+    static Stream<Arguments> stsFailures() {
+        return Stream.of(
+                Arguments.argumentSet("access denied",
+                        stsException(HttpStatusCode.FORBIDDEN, ACCESS_DENIED), Reason.ACCESS_DENIED),
+                Arguments.argumentSet("service unavailable",
+                        stsException(HttpStatusCode.SERVICE_UNAVAILABLE, "ServiceUnavailable"),
+                        Reason.THROTTLED_OR_UNAVAILABLE));
     }
 
-    @Test
-    void timeoutNestedInsideAClientExceptionIsStillATimeout() {
-        var wrapped = SdkClientException.create("call failed", ApiCallTimeoutException.create(SOME_TIMEOUT_MILLIS));
-
-        assertEquals(Reason.TIMEOUT, S3Failures.classify(wrapped));
+    @ParameterizedTest
+    @MethodSource("timeouts")
+    void timeoutsAreReportedAsTimeout(Throwable failure) {
+        assertEquals(Reason.TIMEOUT, S3Failures.classify(failure));
     }
 
-    @Test
-    void connectionFailuresAreThrottledOrUnavailable() {
-        var refused = SdkClientException.create("unable to connect", new ConnectException("connection refused"));
-        var ioFailure = SdkClientException.create("broken pipe", new IOException("broken pipe"));
-
-        assertEquals(Reason.THROTTLED_OR_UNAVAILABLE, S3Failures.classify(refused));
-        assertEquals(Reason.THROTTLED_OR_UNAVAILABLE, S3Failures.classify(ioFailure));
+    static Stream<Arguments> timeouts() {
+        return Stream.of(
+                Arguments.argumentSet("whole call timed out", ApiCallTimeoutException.create(SOME_TIMEOUT_MILLIS)),
+                Arguments.argumentSet("one attempt timed out",
+                        ApiCallAttemptTimeoutException.create(SOME_TIMEOUT_MILLIS)),
+                Arguments.argumentSet("plain TimeoutException", new TimeoutException("timed out")),
+                Arguments.argumentSet("408 from the service",
+                        s3Exception(HttpStatusCode.REQUEST_TIMEOUT, "RequestTimeout")),
+                Arguments.argumentSet("timeout nested inside a client exception",
+                        SdkClientException.create("call failed", ApiCallTimeoutException.create(SOME_TIMEOUT_MILLIS))));
     }
 
-    @Test
-    void unrecognisedFailuresAreOther() {
-        assertEquals(Reason.OTHER, S3Failures.classify(new IllegalStateException("boom")));
-        assertEquals(Reason.OTHER, S3Failures.classify(SdkClientException.create("no cause")));
+    @ParameterizedTest
+    @MethodSource("connectionFailures")
+    void connectionFailuresAreThrottledOrUnavailable(Throwable failure) {
+        assertEquals(Reason.THROTTLED_OR_UNAVAILABLE, S3Failures.classify(failure));
     }
 
-    @Test
-    void anUnrecognisedStatusBelowTheServerErrorsIsOther() {
-        assertEquals(Reason.OTHER,
-                S3Failures.classify(s3Exception(HttpStatusCode.METHOD_NOT_ALLOWED, "MethodNotAllowed")));
+    static Stream<Arguments> connectionFailures() {
+        return Stream.of(
+                Arguments.argumentSet("connection refused",
+                        SdkClientException.create("unable to connect", new ConnectException("connection refused"))),
+                Arguments.argumentSet("broken pipe",
+                        SdkClientException.create("broken pipe", new IOException("broken pipe"))));
+    }
+
+    @ParameterizedTest
+    @MethodSource("unrecognisedFailures")
+    void unrecognisedFailuresAreOther(Throwable failure) {
+        assertEquals(Reason.OTHER, S3Failures.classify(failure));
+    }
+
+    static Stream<Arguments> unrecognisedFailures() {
+        return Stream.of(
+                Arguments.argumentSet("unrelated runtime failure", new IllegalStateException("boom")),
+                Arguments.argumentSet("client failure without a cause", SdkClientException.create("no cause")),
+                Arguments.argumentSet("a status below the server errors",
+                        s3Exception(HttpStatusCode.METHOD_NOT_ALLOWED, "MethodNotAllowed")));
     }
 
     @Test
@@ -349,29 +373,35 @@ class S3FailuresTest {
         assertTrue(summary.contains("SdkClientException <- ConnectException"), summary);
     }
 
-    @Test
-    void aServiceFieldThatIsNotAPlainTokenIsDropped() {
-        var original = s3ExceptionWithRequestId(
-                HttpStatusCode.INTERNAL_SERVER_ERROR, INTERNAL_ERROR, "id with spaces and <angle> brackets");
-
-        assertFalse(redactedSummary(original).contains("requestId"));
-        assertNowhereInChain(S3Failures.toObjectStoreException(S3Operation.PUT, ORDERS, original), "angle");
-    }
-
-    @Test
-    void aServiceFieldAtTheLengthLimitIsKept() {
-        var requestId = "a".repeat(LONGEST_KEPT_FIELD);
+    @ParameterizedTest
+    @MethodSource("serviceFieldsThatAreKept")
+    void aShortPlainServiceFieldIsKept(String requestId) {
         var original = s3ExceptionWithRequestId(HttpStatusCode.INTERNAL_SERVER_ERROR, INTERNAL_ERROR, requestId);
 
-        assertTrue(redactedSummary(original).contains("requestId=" + requestId));
+        var summary = redactedSummary(original);
+
+        assertTrue(summary.contains("requestId=" + requestId), summary);
     }
 
-    @Test
-    void aServiceFieldOverTheLengthLimitIsDropped() {
-        var requestId = "a".repeat(LONGEST_KEPT_FIELD + 1);
+    static Stream<Arguments> serviceFieldsThatAreKept() {
+        return Stream.of(
+                Arguments.argumentSet("a single character", "a"),
+                Arguments.argumentSet("exactly at the length limit", "a".repeat(LONGEST_KEPT_FIELD)));
+    }
+
+    @ParameterizedTest
+    @MethodSource("serviceFieldsThatAreDropped")
+    void aServiceFieldThatIsTooLongOrNotAPlainTokenIsDropped(String requestId) {
         var original = s3ExceptionWithRequestId(HttpStatusCode.INTERNAL_SERVER_ERROR, INTERNAL_ERROR, requestId);
 
         assertFalse(redactedSummary(original).contains("requestId"));
+        assertNowhereInChain(S3Failures.toObjectStoreException(S3Operation.PUT, ORDERS, original), requestId);
+    }
+
+    static Stream<Arguments> serviceFieldsThatAreDropped() {
+        return Stream.of(
+                Arguments.argumentSet("one over the length limit", "a".repeat(LONGEST_KEPT_FIELD + 1)),
+                Arguments.argumentSet("spaces and angle brackets", "id with spaces and <angle> brackets"));
     }
 
     @Test

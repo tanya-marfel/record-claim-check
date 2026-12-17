@@ -12,8 +12,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.reactivestreams.Subscriber;
 import org.reactivestreams.Subscription;
 
@@ -41,44 +45,29 @@ class BoundedDownloadTest {
     private static final Long NO_DECLARED_LENGTH = null;
     private static final int BYTE_PATTERN_PERIOD = 251;
 
-    @Test
-    void collectsEveryChunkOfAnObjectWithinTheLimit() {
-        var data = bytes(OBJECT_OF_PARTIAL_CHUNKS);
-        var body = new RecordingBody(data, CHUNK);
+    @ParameterizedTest
+    @MethodSource("objectsWithinTheLimit")
+    void collectsEveryByteOfAnObjectWithinTheLimit(byte[] data, int chunkSize, Long declaredLength, long limit) {
+        var body = new RecordingBody(data, chunkSize);
 
-        var result = collect(body, data.length, LIMIT);
+        var result = collect(body, declaredLength, limit);
 
         assertArrayEquals(data, result.join());
         assertFalse(body.cancelled, "a body that fits is read to completion, never cancelled");
     }
 
-    @Test
-    void acceptsAnObjectExactlyAtTheLimit() {
-        var data = bytes(CHUNK);
-        var body = new RecordingBody(data, UNALIGNED_CHUNK);
-
-        var result = collect(body, data.length, data.length);
-
-        assertArrayEquals(data, result.join());
-    }
-
-    @Test
-    void collectsAnEmptyObject() {
-        var body = new RecordingBody(new byte[0], CHUNK);
-
-        var result = collect(body, 0L, CHUNK);
-
-        assertArrayEquals(new byte[0], result.join());
-    }
-
-    @Test
-    void collectsWhenTheResponseDeclaresNoContentLength() {
-        var data = bytes(OBJECT_OF_PARTIAL_CHUNKS);
-        var body = new RecordingBody(data, CHUNK / 2);
-
-        var result = collect(body, NO_DECLARED_LENGTH, LIMIT);
-
-        assertArrayEquals(data, result.join());
+    static Stream<Arguments> objectsWithinTheLimit() {
+        var severalChunks = bytes(OBJECT_OF_PARTIAL_CHUNKS);
+        var oneChunk = bytes(CHUNK);
+        return Stream.of(
+                Arguments.argumentSet("several chunks, the last one partial",
+                        severalChunks, CHUNK, (long) severalChunks.length, (long) LIMIT),
+                Arguments.argumentSet("exactly at the limit, in chunks that do not divide it",
+                        oneChunk, UNALIGNED_CHUNK, (long) oneChunk.length, (long) oneChunk.length),
+                Arguments.argumentSet("an empty object",
+                        new byte[0], CHUNK, 0L, (long) CHUNK),
+                Arguments.argumentSet("a response that declares no content length",
+                        severalChunks, CHUNK / 2, NO_DECLARED_LENGTH, (long) LIMIT));
     }
 
     @Test
@@ -93,27 +82,26 @@ class BoundedDownloadTest {
         assertTrue(body.cancelled, "the body is cancelled rather than drained");
     }
 
-    @Test
-    void cancelsAnObjectThatGrowsPastTheLimitDespiteAnUnderstatedLength() {
-        var limit = 2 * CHUNK;
-        var body = new RecordingBody(bytes(64 * CHUNK), CHUNK);
+    @ParameterizedTest
+    @MethodSource("objectsThatGrowPastTheLimit")
+    void cancelsAnObjectThatGrowsPastTheLimit(byte[] data, int chunkSize, Long declaredLength, long limit) {
+        var body = new RecordingBody(data, chunkSize);
 
-        var result = collect(body, limit, limit);
+        var result = collect(body, declaredLength, limit);
 
         assertSame(TOO_LARGE, failureOf(result));
         assertTrue(body.cancelled);
-        assertTrue(body.deliveredBytes() <= limit + CHUNK,
+        assertTrue(body.deliveredBytes() <= limit + chunkSize,
                 "at most the limit plus the chunk that crossed it is ever held: " + body.deliveredBytes());
     }
 
-    @Test
-    void cancelsWhenNoLengthIsDeclaredAndTheBodyRunsPastTheLimit() {
-        var body = new RecordingBody(bytes(16 * CHUNK), CHUNK / 2);
-
-        var result = collect(body, NO_DECLARED_LENGTH, CHUNK);
-
-        assertSame(TOO_LARGE, failureOf(result));
-        assertTrue(body.cancelled);
+    static Stream<Arguments> objectsThatGrowPastTheLimit() {
+        var limit = 2L * CHUNK;
+        return Stream.of(
+                Arguments.argumentSet("a declared length that understates the object",
+                        bytes(64 * CHUNK), CHUNK, limit, limit),
+                Arguments.argumentSet("no declared length",
+                        bytes(16 * CHUNK), CHUNK / 2, NO_DECLARED_LENGTH, (long) CHUNK));
     }
 
     @Test

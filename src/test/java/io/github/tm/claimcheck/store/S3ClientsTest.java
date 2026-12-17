@@ -7,10 +7,13 @@
 
 package io.github.tm.claimcheck.store;
 
+import java.util.stream.IntStream;
+
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
@@ -132,24 +135,31 @@ class S3ClientsTest {
         assertEquals(SESSION_NAME_PREFIX + "orders-large-payloads-v1--", sessionName);
     }
 
-    @Test
-    void roleSessionNameIsTruncatedToTheStsLimit() {
-        var sessionName = S3Clients.roleSessionName("t".repeat(3 * STS_SESSION_NAME_LIMIT));
+    @ParameterizedTest
+    @MethodSource("topicLengthsThatFitTheStsLimit")
+    void roleSessionNameIsKeptWholeUpToTheStsLimit(int topicLength) {
+        var topic = "t".repeat(topicLength);
+
+        assertEquals(SESSION_NAME_PREFIX + topic, S3Clients.roleSessionName(topic));
+    }
+
+    static IntStream topicLengthsThatFitTheStsLimit() {
+        var longestTopic = STS_SESSION_NAME_LIMIT - SESSION_NAME_PREFIX.length();
+        return IntStream.of(1, longestTopic - 1, longestTopic);
+    }
+
+    @ParameterizedTest
+    @MethodSource("topicLengthsBeyondTheStsLimit")
+    void roleSessionNameIsTruncatedToTheStsLimit(int topicLength) {
+        var sessionName = S3Clients.roleSessionName("t".repeat(topicLength));
 
         assertEquals(STS_SESSION_NAME_LIMIT, sessionName.length());
         assertTrue(sessionName.startsWith(SESSION_NAME_PREFIX + "t"));
     }
 
-    @Test
-    void roleSessionNameJustWithinTheStsLimitIsKeptWhole() {
-        var topic = "t".repeat(STS_SESSION_NAME_LIMIT - SESSION_NAME_PREFIX.length());
-
-        assertEquals(SESSION_NAME_PREFIX + topic, S3Clients.roleSessionName(topic));
-    }
-
-    @Test
-    void roleSessionNameCarriesNothingButTheTopic() {
-        assertEquals(SESSION_NAME_PREFIX + ORDERS_TOPIC, S3Clients.roleSessionName(ORDERS_TOPIC));
+    static IntStream topicLengthsBeyondTheStsLimit() {
+        var longestTopic = STS_SESSION_NAME_LIMIT - SESSION_NAME_PREFIX.length();
+        return IntStream.of(longestTopic + 1, 3 * STS_SESSION_NAME_LIMIT);
     }
 
     @Test
