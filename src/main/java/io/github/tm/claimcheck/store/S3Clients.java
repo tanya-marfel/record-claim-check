@@ -58,11 +58,11 @@ import io.github.tm.claimcheck.spi.StorageTarget;
  * call {@code sts:AssumeRole}; it is never used against a team bucket.
  *
  * <p>Nothing is created on the thread that asks for it. Building an AWS client reads the shared
- * configuration profile from disk, to resolve defaults such as FIPS endpoints, and starts an HTTP
- * client, which is far too slow for a proxy event loop (ADR 0007). A request whose clients are
- * already cached is answered from two hash lookups with a completed stage; only a first use for a
- * region or topic is handed to the builder executor, and the wait for it is paid by a builder
- * thread rather than by the event loop or by a lookup for any other region or topic.
+ * configuration profile from disk, to resolve SDK defaults, and starts an HTTP client, which is
+ * far too slow for a proxy event loop (ADR 0007). A request whose clients are already cached is
+ * answered from two hash lookups with a completed stage; only a first use for a region or topic is
+ * handed to the builder executor, and the wait for it is paid by a builder thread rather than by
+ * the event loop or by a lookup for any other region or topic.
  */
 final class S3Clients implements S3ClientSupplier {
 
