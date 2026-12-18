@@ -113,6 +113,22 @@ final class S3Failures {
     }
 
     /**
+     * Reports a failed {@code sts:AssumeRole} for {@code roleSessionName} with the SDK failure
+     * replaced by a redacted summary, keeping the reason the failure classifies as.
+     *
+     * <p>Unlike a failure on the request path, this one is redacted where it is thrown. The SDK
+     * refreshes assumed-role credentials on a background task and logs whatever escapes that task
+     * directly, so a failure left intact would reach a log before this store could map it.
+     */
+    static ObjectStoreException assumeRoleFailed(String roleSessionName, Throwable throwable) {
+        var cause = unwrap(throwable);
+        var reason = classify(cause);
+        var message = "STS assume-role failed reason=%s%s%s"
+                .formatted(reason, statusDetail(cause), field("session", roleSessionName));
+        return new ObjectStoreException(reason, message, redacted(cause));
+    }
+
+    /**
      * Classifies {@code cause}, which must already be unwrapped.
      *
      * <p>A failure this store already classified keeps its reason even when it arrives nested,

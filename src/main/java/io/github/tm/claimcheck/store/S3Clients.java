@@ -317,7 +317,7 @@ final class S3Clients implements S3ClientSupplier {
                     .durationSeconds(Math.toIntExact(ASSUME_ROLE_DURATION.toSeconds()))
                     .build();
             var delegate = StsAssumeRoleCredentialsProvider.builder()
-                    .stsClient(sts)
+                    .stsClient(new RedactingStsClient(sts, key.roleSessionName()))
                     .refreshRequest(request)
                     .asyncCredentialUpdateEnabled(true)
                     .staleTime(CREDENTIALS_STALE_TIME)
@@ -329,7 +329,8 @@ final class S3Clients implements S3ClientSupplier {
 
         /**
          * Closes the providers before the STS client they refresh through. Closing a provider
-         * releases only its own credential cache, never the STS client.
+         * releases only its own credential cache, never the STS client, which the providers reach
+         * through a {@link RedactingStsClient} that does not close what it delegates to.
          */
         @Override
         public void close() {

@@ -177,7 +177,7 @@ Implement `ProduceRequestFilter` and `FetchResponseFilter`, not the generic requ
 
 Resolve storage from the mapping snapshot. Create stores and credentials providers on first use, keep them in size-bounded caches, and close them when evicted and from `FilterFactory.close`. Close an evicted resource away from the filter thread: tearing down a client's connection pool blocks. Group resources whose lifetimes depend on each other, so none is left using a closed one. Filter methods must not block, with one known exception: the first use of a region or topic builds its client or credentials provider on the calling thread, and only callers that need that same region or topic wait for it. Uploads and downloads return `CompletionStage`. Bound anything that can queue behind a slow dependency, and shed rather than accumulate. A cache holds at most its capacity at every moment, counting the keys still being built; when every slot is being built, refuse a new key retriably rather than letting the cache grow past its bound.
 
-Log topic, partition, value size, and a short digest prefix. Do not log payloads, full object keys, URLs, credentials, or authorization headers.
+Log topic, partition, value size, and a short digest prefix. Do not log payloads, full object keys, URLs, credentials, or authorization headers. Redact a failure a dependency may log itself before handing it back to that dependency: the AWS SDK logs whatever escapes its background credential refresh, so an assume-role failure is replaced where it is thrown rather than where the filter reports it.
 
 ## Filter order
 

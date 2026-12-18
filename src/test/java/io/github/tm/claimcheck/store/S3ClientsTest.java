@@ -7,6 +7,9 @@
 
 package io.github.tm.claimcheck.store;
 
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.util.concurrent.CompletionException;
 import java.util.stream.IntStream;
 
 import org.junit.jupiter.api.AfterEach;
@@ -18,8 +21,10 @@ import org.junit.jupiter.params.provider.MethodSource;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.identity.spi.ResolveIdentityRequest;
 import software.amazon.awssdk.utils.SdkAutoCloseable;
 
+import io.github.tm.claimcheck.spi.ObjectStoreException.Reason;
 import io.github.tm.claimcheck.spi.StorageTarget;
 
 import static io.github.tm.claimcheck.store.TestTargets.ORDERS_REGION;
@@ -45,6 +50,10 @@ class S3ClientsTest {
     private static final String OTHER_ROLE_PATH = "role/claim-check/other";
     private static final String OTHER_TOPIC = "orders.other";
     private static final String SMALL_ORDERS_TOPIC = "orders.small";
+
+    /** A port nothing listens on, so an assume-role fails the way an unreachable STS does. */
+    private static final String UNREACHABLE_HOST = "127.0.0.1";
+    private static final String UNREACHABLE_ENDPOINT = "http://" + UNREACHABLE_HOST + ":1";
 
     private static final String SESSION_NAME_PREFIX = "claim-check-";
     private static final int STS_SESSION_NAME_LIMIT = 64;
@@ -200,6 +209,40 @@ class S3ClientsTest {
         clients.clientFor(ordersIn(OTHER_REGION));
 
         assertNotSame(first, clients.clientFor(orders));
+    }
+
+    /**
+     * Drives a real assume-role against an endpoint nothing answers on, so that the failure is the
+     * SDK's own. A test of the redaction on its own would keep passing if this store stopped
+     * routing assume-role through it, so this one asserts that what the SDK could log has already
+     * been redacted by the time it leaves the call.
+     */
+    @Test
+    void aFailedAssumeRoleIsRedactedBeforeItLeavesTheStsCall() {
+        clients = new S3Clients(new S3ObjectStoreConfig(UNREACHABLE_ENDPOINT, true), PROXY_IDENTITY);
+        var identity = clients.credentialsFor(ordersIn(ORDERS_REGION));
+
+        var thrown = assertThrows(CompletionException.class,
+                () -> identity.resolveIdentity(ResolveIdentityRequest.builder().build()).join());
+
+        var rendered = rendered(thrown);
+        assertTrue(rendered.contains("STS assume-role failed"),
+                "a refresh logs whatever escapes it, so the failure must be redacted where it is thrown");
+        assertEquals(Reason.THROTTLED_OR_UNAVAILABLE, S3Failures.classify(thrown),
+                "an unreachable STS is an outage, so the request may be retried");
+        assertFalse(rendered.contains(TestTargets.ORDERS_ROLE_ARN), "the role being assumed must not reach a log");
+        assertFalse(rendered.contains(TestTargets.ORDERS_EXTERNAL_ID), "the external id must not reach a log");
+        assertFalse(rendered.contains(UNREACHABLE_HOST), "the configured endpoint must not reach a log");
+    }
+
+    /**
+     * Renders {@code failure} the way a log does when a throwable is attached to it, so that an
+     * assertion covers the messages of its causes and not only its own.
+     */
+    private static String rendered(Throwable failure) {
+        var text = new StringWriter();
+        failure.printStackTrace(new PrintWriter(text));
+        return text.toString();
     }
 
     private S3Clients newClients() {
