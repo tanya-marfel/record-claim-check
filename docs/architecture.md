@@ -60,40 +60,36 @@ Kroxylicious runs requests through configured filters in list order and response
 
 ## Component Interactions
 
-The system context above shows where the filter sits between Kafka and S3. The diagrams below open the filter up: which classes call which, what the S3 object store owns, and what one record goes through from produce to fetch. Solid arrows are calls; dotted arrows mean "implements".
+The system context above shows where the filter sits between Kafka and S3. The diagrams below open the filter up: which classes call which, what the S3 object store owns, and what one record goes through from produce to fetch.
 
 ### Components
 
 ```mermaid
 flowchart TB
-    Runtime["Kroxylicious runtime<br/>plugin discovery, FilterDispatchExecutor"]
-    Factory["ClaimCheck (FilterFactory)<br/>creates the resolver and both plugins,<br/>closes them on shutdown"]
-    Filter["ClaimCheckFilter<br/>ProduceOffloader on produce<br/>FetchRestorer on fetch"]
-    Resolver["StorageResolver (mapping)<br/>holds the immutable MappingSnapshot"]
-    ObjectStoreSpi["ObjectStoreFactory, ObjectStore<br/>(spi)"]
-    Helpers["EnvelopeCodec, RecordValueRewriter<br/>KRC1 envelope, record rewriting"]
-    MappingSourceSpi["MappingSourceFactory, MappingSource<br/>(spi)"]
-    S3Impl["S3ObjectStore, S3Store (store)<br/>built in, see S3 Object Store Internals"]
-    FileSource["FileMappingSource (mapping)<br/>built in"]
-    Aws[("Team S3 buckets<br/>and AWS STS")]
-    MappingFile[("Mapping YAML file<br/>or mounted ConfigMap")]
+    Factory["ClaimCheck<br/>FilterFactory"]
+    Filter["ClaimCheckFilter<br/>ProduceOffloader, FetchRestorer"]
+    Resolver["StorageResolver<br/>immutable MappingSnapshot"]
+    ObjectStoreSpi["ObjectStore<br/>(spi)"]
+    Helpers["EnvelopeCodec<br/>RecordValueRewriter"]
+    MappingSourceSpi["MappingSource<br/>(spi)"]
+    S3Impl["S3Store<br/>built-in S3ObjectStore plugin"]
+    FileSource["FileMappingSource<br/>built-in, polls a YAML file"]
+    Aws[("S3 buckets and STS")]
 
-    Runtime -->|"initialize, createFilter, close"| Factory
-    Factory -->|"createFilter, passing the shared resources"| Filter
-    Filter -->|"resolveForProduce, resolveForFetch<br/>(no I/O)"| Resolver
-    Filter -->|"put, get<br/>(CompletionStage)"| ObjectStoreSpi
-    Filter -->|"encode, decode, rewrite"| Helpers
-    Resolver -->|"load, watch<br/>(updates arrive on the watch thread)"| MappingSourceSpi
+    Factory -->|"createFilter"| Filter
+    Filter -->|"resolve topic<br/>(no I/O)"| Resolver
+    Filter -->|"put, get"| ObjectStoreSpi
+    Filter -->|"encode, decode,<br/>rewrite"| Helpers
+    Resolver -->|"load, watch"| MappingSourceSpi
     ObjectStoreSpi -.->|"implemented by"| S3Impl
     MappingSourceSpi -.->|"implemented by"| FileSource
     S3Impl -->|"AWS SDK v2"| Aws
-    FileSource -->|"reads, polls for changes"| MappingFile
 
     classDef spi stroke-dasharray: 4 2
     class MappingSourceSpi,ObjectStoreSpi spi
 ```
 
-The filter core depends only on the dashed `spi` interfaces. `FileMappingSource` and `S3ObjectStore` are the built-in implementations, so another mapping source or object store can be swapped in without touching the filter ([ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md)). `StorageResolver` is the only holder of mapping state, and the produce and fetch paths read it without I/O.
+Kroxylicious calls `initialize`, `createFilter`, and `close` on `ClaimCheck`. `initialize` looks up both plugins through their factories, wraps the mapping source in a `StorageResolver`, and keeps the resolver and the object store as shared resources; every filter that `createFilter` builds receives them, and `close` releases them. Dashed boxes are SPI interfaces and dotted arrows lead to their built-in implementations. The filter core depends only on the interfaces, so another mapping source or object store can be swapped in without touching the filter ([ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md)). `StorageResolver` is the only holder of mapping state, and the produce and fetch paths read it without I/O.
 
 ### S3 Object Store Internals
 
@@ -137,7 +133,7 @@ flowchart TB
     StsClient -->|"AssumeRole"| AwsSts
 ```
 
-The proxy's own identity is used only to call `sts:AssumeRole`; every bucket request is signed with the credentials of the role the mapping names, attached per request, so a mapping that names another role adds a credentials provider rather than a connection pool. Build, eviction, shutdown, and executor rules are in [Concurrency, Reloading, and Lifecycle](#concurrency-reloading-and-lifecycle).
+Dotted arrows are the cleanup path: evicted entries are closed on the cleanup executor. The proxy's own identity is used only to call `sts:AssumeRole`; every bucket request is signed with the credentials of the role the mapping names, attached per request, so a mapping that names another role adds a credentials provider rather than a connection pool. Build, eviction, shutdown, and executor rules are in [Concurrency, Reloading, and Lifecycle](#concurrency-reloading-and-lifecycle).
 
 ### One Record, Produce to Fetch
 
