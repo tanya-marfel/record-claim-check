@@ -258,6 +258,11 @@ Set the bucket lifecycle expiration to at least the longest retention of the map
 
 Clients that bypass the proxy see envelopes. Point every producer and consumer that should observe original values at the proxy bootstrap.
 
+Before the proxy takes production traffic, review two accepted risks against your own deployment. The test suites run against fakes and a loopback LocalStack container, so they cannot show what these cost in production. The reasoning is in [Accepted Risks Requiring Deployment Review](architecture.md#accepted-risks-requiring-deployment-review).
+
+- **Event-loop stalls:** the first request for a region, or for a role and topic within a region, builds its AWS clients on a Netty event loop, with no timeout. Measure that first use under the production CPU limit after a cold start, and decide whether the stall is acceptable or the clients must be built before traffic arrives.
+- **Client eviction and shutdown:** the caches hold at most 32 regions and 512 credentials providers per region, and these limits are fixed. Check that they cover your regions and topics, that the pod's termination grace period covers closing the clients, and that every producer and consumer tolerates the retriable failures that in-flight requests get during a restart.
+
 ## Decisions
 
 - [Offload record values only](adr/0001-offload-record-values-only.md)
