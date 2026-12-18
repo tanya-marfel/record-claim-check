@@ -67,64 +67,33 @@ The system context above shows where the filter sits between Kafka and S3. The d
 ```mermaid
 flowchart TB
     Runtime["Kroxylicious runtime<br/>plugin discovery, FilterDispatchExecutor"]
-    MappingFile[("Mapping YAML file<br/>or mounted ConfigMap")]
+    Factory["ClaimCheck (FilterFactory)<br/>creates the resolver and both plugins,<br/>closes them on shutdown"]
+    Filter["ClaimCheckFilter<br/>ProduceOffloader on produce<br/>FetchRestorer on fetch"]
+    Resolver["StorageResolver (mapping)<br/>holds the immutable MappingSnapshot"]
+    ObjectStoreSpi["ObjectStoreFactory, ObjectStore<br/>(spi)"]
+    Helpers["EnvelopeCodec, RecordValueRewriter<br/>KRC1 envelope, record rewriting"]
+    MappingSourceSpi["MappingSourceFactory, MappingSource<br/>(spi)"]
+    S3Impl["S3ObjectStore, S3Store (store)<br/>built in, see S3 Object Store Internals"]
+    FileSource["FileMappingSource (mapping)<br/>built in"]
     Aws[("Team S3 buckets<br/>and AWS STS")]
-
-    subgraph Core["io.github.tm.claimcheck"]
-        Factory["ClaimCheck<br/>FilterFactory, owns the shared resources"]
-        Filter["ClaimCheckFilter"]
-        Offloader["ProduceOffloader"]
-        Restorer["FetchRestorer"]
-        Rewriter["RecordValueRewriter"]
-        Codec["EnvelopeCodec<br/>KRC1 envelope"]
-    end
-
-    subgraph Mapping["io.github.tm.claimcheck.mapping"]
-        Resolver["StorageResolver"]
-        Snapshot["MappingSnapshot<br/>immutable, swapped atomically"]
-        FileSource["FileMappingSource"]
-    end
-
-    subgraph Spi["io.github.tm.claimcheck.spi"]
-        MappingSourceSpi["MappingSourceFactory<br/>MappingSource"]
-        ObjectStoreSpi["ObjectStoreFactory<br/>ObjectStore"]
-    end
-
-    subgraph StorePkg["io.github.tm.claimcheck.store"]
-        S3Factory["S3ObjectStore<br/>ObjectStoreFactory"]
-        S3StoreNode["S3Store<br/>see S3 Object Store Internals"]
-    end
+    MappingFile[("Mapping YAML file<br/>or mounted ConfigMap")]
 
     Runtime -->|"initialize, createFilter, close"| Factory
-    Factory -->|"createFilter"| Filter
-    Filter --> Offloader
-    Filter --> Restorer
-    Offloader --> Codec
-    Restorer --> Codec
-    Offloader --> Rewriter
-    Restorer --> Rewriter
+    Factory -->|"createFilter, passing the shared resources"| Filter
+    Filter -->|"resolveForProduce, resolveForFetch<br/>(no I/O)"| Resolver
+    Filter -->|"put, get<br/>(CompletionStage)"| ObjectStoreSpi
+    Filter -->|"encode, decode, rewrite"| Helpers
+    Resolver -->|"load, watch<br/>(updates arrive on the watch thread)"| MappingSourceSpi
+    ObjectStoreSpi -.->|"implemented by"| S3Impl
+    MappingSourceSpi -.->|"implemented by"| FileSource
+    S3Impl -->|"AWS SDK v2"| Aws
+    FileSource -->|"reads, polls for changes"| MappingFile
 
-    Factory -->|"creates and closes"| Resolver
-    Factory -->|"pluginInstance, create"| MappingSourceSpi
-    Factory -->|"pluginInstance, create"| ObjectStoreSpi
-
-    Offloader -->|"resolveForProduce"| Resolver
-    Restorer -->|"resolveForFetch"| Resolver
-    Resolver -->|"reads without I/O,<br/>builds and swaps on reload"| Snapshot
-    Resolver -->|"load, watch"| MappingSourceSpi
-    FileSource -.->|"implements"| MappingSourceSpi
-    FileSource -->|"onMappings, from the watch thread"| Resolver
-    MappingFile --> FileSource
-
-    Offloader -->|"put, returns CompletionStage"| ObjectStoreSpi
-    Restorer -->|"get, returns CompletionStage"| ObjectStoreSpi
-    S3Factory -.->|"implements"| ObjectStoreSpi
-    S3Factory -->|"creates"| S3StoreNode
-    S3StoreNode -.->|"implements"| ObjectStoreSpi
-    S3StoreNode -->|"AWS SDK v2"| Aws
+    classDef spi stroke-dasharray: 4 2
+    class MappingSourceSpi,ObjectStoreSpi spi
 ```
 
-The core depends only on the `spi` interfaces. `FileMappingSource` and `S3ObjectStore` are the built-in implementations, so another mapping source or object store can be swapped in without touching the filter ([ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md)). `StorageResolver` is the only holder of mapping state, and the produce and fetch paths read it without I/O.
+The filter core depends only on the dashed `spi` interfaces. `FileMappingSource` and `S3ObjectStore` are the built-in implementations, so another mapping source or object store can be swapped in without touching the filter ([ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md)). `StorageResolver` is the only holder of mapping state, and the produce and fetch paths read it without I/O.
 
 ### S3 Object Store Internals
 
@@ -176,51 +145,48 @@ The proxy's own identity is used only to call `sts:AssumeRole`; every bucket req
 sequenceDiagram
     autonumber
     participant Client as Kafka client
-    participant K as Kafka broker
+    participant K as Broker
     participant F as ClaimCheckFilter
     participant R as StorageResolver
     participant S as S3Store
-    participant Cl as S3Clients
-    participant A as AWS (STS and S3)
+    participant A as AWS (S3 and STS)
 
     Note over Client,A: Produce
     Client->>F: ProduceRequest
     F->>R: resolveForProduce(topic)
-    R-->>F: mapping (current snapshot, no I/O)
-    Note over F: Value over thresholdBytes: compute SHA-256 and the object key
-    F->>S: put(target, objectKey, bytes)
-    S->>Cl: clientFor(target), credentialsFor(target)
-    Cl-->>S: regional client and role credentials (cached, or built on first use)
-    S->>A: PutObject, credentials resolved off the event loop, expected bucket owner set
+    R-->>F: mapping (no I/O)
+    Note over F: Value over thresholdBytes?<br/>SHA-256, derive the object key
+    F->>S: put(target, key, bytes)
+    Note over S: S3Clients supplies the region's client<br/>and the role's credentials,<br/>cached, built on first use
+    S->>A: PutObject (assumed-role credentials)
     alt upload fails
         A-->>S: error
-        S-->>F: ObjectStoreException with a Reason
-        F-->>Client: ProduceResponse REQUEST_TIMED_OUT (connection closed when acks is 0)
-        Note over F,K: Neither the value nor an envelope reaches the broker
+        S-->>F: ObjectStoreException(reason)
+        F-->>Client: REQUEST_TIMED_OUT (connection closed if acks is 0)
+        Note over K,F: Nothing reaches the broker
     else upload succeeds
         A-->>S: 200
-        S-->>F: stage completes, resumed on FilterDispatchExecutor
-        F->>K: ProduceRequest with the KRC1 envelope in place of the value
+        S-->>F: done (on FilterDispatchExecutor)
+        F->>K: ProduceRequest with KRC1 envelope
         K-->>Client: ProduceResponse
     end
 
     Note over Client,A: Fetch, later
-    K-->>F: FetchResponse with the KRC1 envelope
-    Note over F: Decode the envelope, reject originalSize over maxValueBytes
+    K-->>F: FetchResponse with KRC1 envelope
+    Note over F: Decode the envelope, check<br/>originalSize against maxValueBytes
     F->>R: resolveForFetch(topic, storageId)
-    R-->>F: mapping that covers this topic
-    F->>S: get(target, objectKey, originalSize)
-    S->>Cl: clientFor(target), credentialsFor(target)
-    S->>A: GetObject, body cut off at originalSize
-    alt object missing, too large, or storage unavailable
-        A-->>S: error or oversized body
-        S-->>F: ObjectStoreException with a Reason
+    R-->>F: mapping covering the topic
+    F->>S: get(target, key, originalSize)
+    S->>A: GetObject (cut off at originalSize)
+    alt missing, oversized, or unavailable
+        A-->>S: error
+        S-->>F: ObjectStoreException(reason)
         F-->>Client: partition error, records cleared
-        Note over F,Client: CORRUPT_MESSAGE for a missing object, UNKNOWN_SERVER_ERROR otherwise
-    else object restored
+        Note over Client,F: CORRUPT_MESSAGE if missing,<br/>UNKNOWN_SERVER_ERROR otherwise
+    else restored
         A-->>S: bytes
         S-->>F: bytes
-        Note over F: Verify length and SHA-256, then rewrite the record value
+        Note over F: Verify length and SHA-256,<br/>rewrite the record value
         F-->>Client: FetchResponse with the original value
     end
 ```
