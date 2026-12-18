@@ -19,6 +19,9 @@ import java.util.function.Function;
 
 import org.junit.jupiter.api.Test;
 
+import io.github.tm.claimcheck.spi.ObjectStoreException;
+import io.github.tm.claimcheck.spi.ObjectStoreException.Reason;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
@@ -268,7 +271,8 @@ class BoundedResourceCacheTest {
     void aKeyStillBeingBuiltIsNotEvicted() {
         var buildStarted = new CountDownLatch(1);
         var releaseBuild = new CountDownLatch(1);
-        try (var cache = cacheOf(ONE_ENTRY)) {
+        try (var cache = cacheOf(TWO_ENTRIES)) {
+            var settled = cache.get("settled", Resource::new);
             var slow = new Caller(cache, "slow", key -> blockedBuild(key, buildStarted, releaseBuild));
             awaitLatch(buildStarted);
 
@@ -278,7 +282,48 @@ class BoundedResourceCacheTest {
 
             assertFalse(built.closed, "evicting a build in flight would hand its caller a closed resource");
             assertFalse(other.closed);
-            assertEquals(2, cache.size(), "over capacity by the build in flight, until the next insertion");
+            assertTrue(settled.closed, "the resource that was finished is the one evicted");
+            assertEquals(TWO_ENTRIES, cache.size());
+        }
+    }
+
+    @Test
+    void aCacheFullOfBuildsInFlightRefusesANewKeyRatherThanGrowing() {
+        var buildStarted = new CountDownLatch(1);
+        var releaseBuild = new CountDownLatch(1);
+        try (var cache = cacheOf(ONE_ENTRY)) {
+            var slow = new Caller(cache, "slow", key -> blockedBuild(key, buildStarted, releaseBuild));
+            awaitLatch(buildStarted);
+
+            var refused = assertThrows(ObjectStoreException.class, () -> cache.get("other", Resource::new));
+
+            assertEquals(Reason.THROTTLED_OR_UNAVAILABLE, refused.reason(),
+                    "a cache with no free slot is load, not a permanent failure");
+            assertEquals(ONE_ENTRY, cache.size(), "a refused key must not leave a reservation behind");
+
+            releaseBuild.countDown();
+            assertFalse(slow.finish().resource().closed, "the build that held the slot still completes");
+            assertEquals("other", cache.get("other", Resource::new).key, "a retry after the build succeeds");
+        }
+    }
+
+    @Test
+    void overlappingBuildsLeaveTheCacheAtCapacityOnceTheySettle() {
+        var buildStarted = new CountDownLatch(1);
+        var releaseBuild = new CountDownLatch(1);
+        try (var cache = cacheOf(ONE_ENTRY)) {
+            var slow = new Caller(cache, "slow", key -> blockedBuild(key, buildStarted, releaseBuild));
+            awaitLatch(buildStarted);
+            assertThrows(ObjectStoreException.class, () -> cache.get("other", Resource::new));
+
+            releaseBuild.countDown();
+            slow.finish();
+
+            assertEquals(ONE_ENTRY, cache.size(), "a build in flight must not leave the cache over capacity");
+            for (var key : List.of("other", "third", "fourth")) {
+                cache.get(key, Resource::new);
+                assertEquals(ONE_ENTRY, cache.size(), "every later insertion keeps the cache at its bound");
+            }
         }
     }
 

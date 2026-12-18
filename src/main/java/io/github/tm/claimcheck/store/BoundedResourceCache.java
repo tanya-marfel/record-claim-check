@@ -21,6 +21,9 @@ import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import io.github.tm.claimcheck.spi.ObjectStoreException;
+import io.github.tm.claimcheck.spi.ObjectStoreException.Reason;
+
 /**
  * Size-bounded, least-recently-used cache of {@link AutoCloseable} resources that closes entries
  * when they are evicted and when the cache itself is closed (ADR 0007, ADR 0009).
@@ -34,9 +37,16 @@ import org.slf4j.LoggerFactory;
  * <p>Eviction closes a resource that may still have operations in flight. Those operations fail,
  * and the filter maps the failure to a retriable error rather than to missing or incorrect data
  * (ADR 0004), so eviction degrades throughput but never correctness. Capacities are sized so that
- * eviction does not occur for a normal number of mappings and topics. A key whose value is still
- * being built is never the one evicted, so the cache can briefly hold more than its capacity, by
- * at most the number of builds in flight.
+ * eviction does not occur for a normal number of mappings and topics.
+ *
+ * <p>The cache holds at most {@code capacity} entries at every moment, counting the keys still
+ * being built, so the AWS clients and refreshing credentials providers it keeps alive stay within
+ * the bound at all times rather than only once builds settle. A key being built is never the one
+ * evicted, because its builder would otherwise hand its caller a resource this cache had already
+ * closed. A cache whose every slot is being built therefore has no room to give, and refuses a new
+ * key retriably rather than growing past the bound: it sheds instead of accumulating. That refusal
+ * needs more keys being built at once than the cache can hold, which the capacities configured for
+ * regions and sessions put far beyond the number of threads that build on this path.
  *
  * <p>Closing an AWS client tears down its connection pool and blocks while it does, so eviction
  * hands the close to {@code closer} rather than running it on the thread that happened to ask for
@@ -82,6 +92,8 @@ final class BoundedResourceCache<K, V extends AutoCloseable> implements AutoClos
      * wait for that build instead of repeating it.
      *
      * @throws IllegalStateException if the cache has been closed
+     * @throws ObjectStoreException retriably if the cache is full and every entry in it is still
+     *         being built, so that no slot can be freed for {@code key}
      * @throws RuntimeException whatever the factory threw, to the builder and to every caller that
      *         waited on it; the key is then not cached, so the next call builds again
      */
@@ -96,10 +108,10 @@ final class BoundedResourceCache<K, V extends AutoCloseable> implements AutoClos
             }
             slot = entries.get(key);
             if (slot == null) {
+                evicted = freeSlotForNewKey();
                 slot = new CompletableFuture<>();
                 entries.put(key, slot);
                 builds = true;
-                evicted = evictOverCapacity();
             }
         }
         if (evicted != null) {
@@ -146,12 +158,16 @@ final class BoundedResourceCache<K, V extends AutoCloseable> implements AutoClos
     }
 
     /**
-     * Removes and returns the least recently used built resource when the cache is over capacity,
-     * or returns {@code null} when it is not, or when every entry is still being built. Must be
+     * Makes room for one more key, returning the resource that left the cache so that the caller
+     * can close it outside the monitor, or {@code null} when the cache is not yet full. Must be
      * called with the monitor held.
+     *
+     * @throws ObjectStoreException retriably when the cache is full and every entry is still being
+     *         built, since evicting one of those would close a resource its builder is about to
+     *         hand to a caller, and admitting another would put the cache over its bound
      */
-    private V evictOverCapacity() {
-        if (entries.size() <= capacity) {
+    private V freeSlotForNewKey() {
+        if (entries.size() < capacity) {
             return null;
         }
         var candidates = entries.entrySet().iterator();
@@ -162,7 +178,10 @@ final class BoundedResourceCache<K, V extends AutoCloseable> implements AutoClos
                 return built;
             }
         }
-        return null;
+        throw new ObjectStoreException(
+                Reason.THROTTLED_OR_UNAVAILABLE,
+                resourceName + " cache is full at capacity=" + capacity
+                        + " with every entry still being built");
     }
 
     /**
