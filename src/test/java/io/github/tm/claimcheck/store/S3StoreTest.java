@@ -94,6 +94,20 @@ class S3StoreTest {
         assertEquals(List.of(ORDERS), supplier.credentialRequests());
     }
 
+    @ParameterizedTest
+    @EnumSource(S3Operation.class)
+    void theAttachedProviderRendersNothingThatIdentifiesTheCredentials(S3Operation operation) {
+        perform(operation);
+
+        var attached = requestSentFor(operation).overrideConfiguration().orElseThrow()
+                .credentialsIdentityProvider().orElseThrow();
+
+        assertEquals("ResolvedIdentity", attached.toString(),
+                "the attached provider is rendered into SDK logs and failures, so it must name nothing");
+        assertFalse(attached.toString().contains(identityOf(supplier.credentials()).accessKeyId()),
+                "the attached provider must not render the access key id");
+    }
+
     @Test
     void getReturnsTheStoredBytes() {
         var stored = "restored-record-value".getBytes(StandardCharsets.UTF_8);

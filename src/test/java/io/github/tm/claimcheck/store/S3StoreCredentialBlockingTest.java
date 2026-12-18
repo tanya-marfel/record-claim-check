@@ -14,11 +14,13 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
@@ -39,21 +41,27 @@ import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.S3Configuration;
 
+import io.github.tm.claimcheck.spi.ObjectStoreException;
+import io.github.tm.claimcheck.spi.ObjectStoreException.Reason;
 import io.github.tm.claimcheck.spi.StorageTarget;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.fail;
 
 /**
  * Checks that a call returns before its credentials do (ADR 0007).
  *
- * <p>The SDK reads the credential provider's name into the user agent on the thread that calls
- * the client, and joins the identity future to do it. Handing it a provider that has yet to
- * resolve therefore blocks that thread, which on this path is a proxy event loop, for as long as
- * the resolution takes: a queued resolution or an STS refresh, with a warm client and nothing else
- * wrong. Moving credential resolution to its own executor does not help by itself, because the
- * caller is made to wait for it anyway.
+ * <p>The SDK joins the identity future on the thread that calls the client, while it builds the
+ * request's execution context and before the request reaches its timed asynchronous pipeline.
+ * Deriving the signer's credentials attribute and reading the provider's name into the user agent
+ * both do it. Handing it a provider that has yet to resolve therefore blocks that thread, which on
+ * this path is a proxy event loop, for as long as the resolution takes: a queued resolution or an
+ * STS refresh, with a warm client and nothing else wrong. Moving credential resolution to its own
+ * executor does not help by itself, because the caller is made to wait for it anyway.
  *
  * <p>Credentials here are released only after the call has returned, so a call that waits for them
  * deadlocks and fails this test rather than merely running slowly. Nothing reaches AWS or the
@@ -69,6 +77,17 @@ class S3StoreCredentialBlockingTest {
 
     private static final Duration PATIENCE = Duration.ofSeconds(20);
 
+    /** Short enough to watch the deadline elapse without holding the suite for the real one. */
+    private static final Duration SHORT_DEADLINE = Duration.ofMillis(200);
+
+    /**
+     * Long enough for a request to have reached a loopback server and been counted, so that a
+     * count of zero afterwards means none was sent rather than none has arrived yet.
+     */
+    private static final Duration SETTLE = Duration.ofMillis(500);
+
+    private final AtomicInteger requests = new AtomicInteger();
+
     private HttpServer server;
     private ExecutorService serverThreads;
     private HeldCredentials credentials;
@@ -81,6 +100,7 @@ class S3StoreCredentialBlockingTest {
         server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
         server.setExecutor(serverThreads);
         server.createContext("/", exchange -> {
+            requests.incrementAndGet();
             exchange.getRequestBody().readAllBytes();
             if ("GET".equals(exchange.getRequestMethod())) {
                 exchange.sendResponseHeaders(HttpStatusCode.OK, VALUE.length);
@@ -112,6 +132,30 @@ class S3StoreCredentialBlockingTest {
     @Test
     void getReturnsBeforeItsCredentialsDo() {
         assertReturnsBeforeCredentials(store -> store.get(ORDERS, OBJECT_KEY, MAX_BYTES));
+    }
+
+    @Test
+    void putGivesUpOnCredentialsThatNeverArrive() {
+        assertEquals(Reason.TIMEOUT, reasonOfFailing(store -> store.put(ORDERS, OBJECT_KEY, VALUE)));
+    }
+
+    @Test
+    void getGivesUpOnCredentialsThatNeverArrive() {
+        assertEquals(Reason.TIMEOUT, reasonOfFailing(store -> store.get(ORDERS, OBJECT_KEY, MAX_BYTES)));
+    }
+
+    @Test
+    void credentialsArrivingAfterTheDeadlineStartNoRequest() throws Exception {
+        try (var store = new S3Store(new HeldClients(), SHORT_DEADLINE)) {
+            var reason = reasonOf(store.put(ORDERS, OBJECT_KEY, VALUE));
+            assertEquals(Reason.TIMEOUT, reason);
+
+            credentials.release();
+            Thread.sleep(SETTLE.toMillis());
+
+            assertEquals(0, requests.get(),
+                    "an operation that gave up on its credentials must not send a request when they arrive");
+        }
     }
 
     @Test
@@ -173,6 +217,24 @@ class S3StoreCredentialBlockingTest {
             credentials.release();
             stage.toCompletableFuture().join();
         }
+    }
+
+    private <T> Reason reasonOfFailing(Function<S3Store, CompletionStage<T>> operation) {
+        try (var store = new S3Store(new HeldClients(), SHORT_DEADLINE)) {
+            return reasonOf(operation.apply(store));
+        }
+    }
+
+    /**
+     * Waits on {@code stage} with a bound of its own, so that a store which never gives up on its
+     * credentials fails this test rather than hanging it.
+     */
+    private static Reason reasonOf(CompletionStage<?> stage) {
+        var error = assertThrows(ExecutionException.class,
+                () -> stage.toCompletableFuture().get(PATIENCE.toSeconds(), TimeUnit.SECONDS),
+                "the operation did not fail on its own credential deadline");
+        return assertInstanceOf(ObjectStoreException.class, error.getCause(),
+                "expected the operation to fail with an ObjectStoreException").reason();
     }
 
     private boolean await(CountDownLatch latch) {

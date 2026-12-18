@@ -67,13 +67,23 @@ final class S3Store implements ObjectStore {
      * only starts once the request is sent, so a slow credential path fails the operation rather
      * than spending the whole budget before S3 is reached.
      */
-    private static final Duration CREDENTIALS_TIMEOUT = Duration.ofSeconds(10);
+    static final Duration CREDENTIALS_TIMEOUT = Duration.ofSeconds(10);
 
     private final S3ClientSupplier clients;
+    private final Duration credentialsTimeout;
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
     S3Store(S3ClientSupplier clients) {
+        this(clients, CREDENTIALS_TIMEOUT);
+    }
+
+    /**
+     * Takes the credential deadline so that a test can watch it elapse without waiting
+     * {@link #CREDENTIALS_TIMEOUT}. Production uses the single-argument constructor.
+     */
+    S3Store(S3ClientSupplier clients, Duration credentialsTimeout) {
         this.clients = Objects.requireNonNull(clients, "clients");
+        this.credentialsTimeout = Objects.requireNonNull(credentialsTimeout, "credentialsTimeout");
     }
 
     @Override
@@ -143,12 +153,12 @@ final class S3Store implements ObjectStore {
      * on whichever thread the provider resolved on, so the request that follows is sent from there
      * rather than from a proxy event loop, and an already-resolved provider costs nothing.
      */
-    private static CompletableFuture<AwsCredentialsIdentity> resolvedIdentity(
+    private CompletableFuture<AwsCredentialsIdentity> resolvedIdentity(
             IdentityProvider<AwsCredentialsIdentity> credentials
     ) {
         return credentials.resolveIdentity(ResolveIdentityRequest.builder().build())
                 .thenApply(AwsCredentialsIdentity.class::cast)
-                .orTimeout(CREDENTIALS_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                .orTimeout(credentialsTimeout.toMillis(), TimeUnit.MILLISECONDS);
     }
 
     private static Consumer<AwsRequestOverrideConfiguration.Builder> signedWith(
@@ -173,8 +183,13 @@ final class S3Store implements ObjectStore {
     }
 
     /**
-     * Hands the SDK credentials it already has, so that reading the provider's name for the user
-     * agent joins a future that is complete and returns at once.
+     * Hands the SDK credentials it already has, so that every join of the identity future on the
+     * calling thread finds it complete and returns at once.
+     *
+     * <p>{@code toString()} is overridden because a record would otherwise render the identity,
+     * and {@code AwsSessionCredentials.toString()} carries the access key id and the account id.
+     * The attached provider reaches SDK logs and failure messages, so rendering it would put
+     * credential identifiers somewhere this repository keeps them out of.
      */
     private record ResolvedIdentity(AwsCredentialsIdentity identity)
             implements IdentityProvider<AwsCredentialsIdentity> {
@@ -187,6 +202,11 @@ final class S3Store implements ObjectStore {
         @Override
         public CompletableFuture<? extends AwsCredentialsIdentity> resolveIdentity(ResolveIdentityRequest request) {
             return CompletableFuture.completedFuture(identity);
+        }
+
+        @Override
+        public String toString() {
+            return "ResolvedIdentity";
         }
     }
 
