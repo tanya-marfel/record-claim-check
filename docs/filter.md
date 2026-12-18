@@ -1,31 +1,10 @@
 # Claim-check filter
 
-This document is the target behavior. Tests should be written against it. The current sources are a prototype and do not follow every rule below.
+This document defines the filter's behavior. Tests are written against it.
 
 The filter runs inside a Kroxylicious proxy. Producers and consumers keep their existing clients and serializers. A client that reads the broker directly sees envelopes, not the original values.
 
 Teams own topics. A team that expects large payloads on a topic registers a storage mapping for it: a bucket and the role the proxy assumes to reach it. Topics whose messages stay small do not need the proxy.
-
-## Current prototype
-
-The classes under `src/main/java` already intercept produce and fetch, upload values over `thresholdBytes`, and download values that look like `s3://` or `https://` URLs. That prototype is not the accepted design.
-
-| Area | Target | Current code |
-| --- | --- | --- |
-| Storage selection | Per-topic storage mapping with its own bucket and role | One global bucket, region, and role |
-| Envelope | Binary `KRC1` buffer with a storage ID | UTF-8 `s3://bucket/key` |
-| Object key | `{keyPrefix}{topic}/{sha256hex}`, derived by the proxy | `{topic}/{date}/{uuid}` |
-| Produce retry | Overwrites the same object | Creates a new object |
-| Fetch detection | Magic bytes `KRC1` | Prefix `s3://` or `https://` |
-| Failed upload | Short-circuit produce error | Exception escapes the filter |
-| Failed download | Partition error, no envelope | Catch and forward the envelope |
-| Headers and producer fields | Copied with the record | Dropped on rewrite |
-| Batches | Same batch membership and compression | Flattened; produce forced to `NONE` |
-| S3 client | Per mapping, created by the factory and closed by it | One per connection, never closed |
-| I/O | Non-blocking `CompletionStage` | Synchronous `S3Client` on the filter thread |
-| Tests | Unit and in-VM coverage | None |
-
-A value that happens to start with `https://` is treated as a reference. The fetch path also swallows errors and returns the reference as the record value, which contradicts fail-closed.
 
 ## Storage mappings
 
@@ -108,7 +87,7 @@ A failed upload fails the produce. The proxy does not send the original value or
 - When `acks` is not 0, return a short-circuit `ProduceResponse` with a per-partition error.
 - When `acks` is 0, close the connection. That produce has no response.
 
-A failed download fails the fetch. The proxy does not return the envelope as the record value.
+A failed download fails the fetch. The proxy does not return the envelope as the record value. A download is bounded by the size the envelope declares: an object larger than that is refused while it arrives, so the proxy never buffers it whole and never restores it. It is bounded in time as well: the client's call timeout covers the body, not only the response headers, so a body that stops arriving ends the fetch on that budget instead of holding it open.
 
 - Set the error on the affected partition and clear that partition's records.
 - Other partitions in the same fetch may succeed.
@@ -196,9 +175,9 @@ The proxy assumes each mapping's role using its own identity from the default AW
 
 Implement `ProduceRequestFilter` and `FetchResponseFilter`, not the generic request and response interfaces. Rewrite records with `RecordStream` from `kroxylicious-kafka-message-tools` so batches, headers, control records, and producer fields stay intact.
 
-Resolve storage from the mapping snapshot. Create stores and credentials providers on first use, keep them in size-bounded caches, and close them when evicted and from `FilterFactory.close`. Filter methods must not block. Uploads and downloads return `CompletionStage`.
+Resolve storage from the mapping snapshot. Create stores and credentials providers on first use, keep them in size-bounded caches, and close them when evicted and from `FilterFactory.close`. Close an evicted resource away from the filter thread: tearing down a client's connection pool blocks. Group resources whose lifetimes depend on each other, so none is left using a closed one. Filter methods must not block, with one known exception: the first use of a region or topic builds its client or credentials provider on the calling thread, and only callers that need that same region or topic wait for it. Uploads and downloads return `CompletionStage`. Bound anything that can queue behind a slow dependency, and shed rather than accumulate. A cache holds at most its capacity at every moment, counting the keys still being built; when every slot is being built, refuse a new key retriably rather than letting the cache grow past its bound. Handing an async client work that still has to resolve is not the same as not blocking: check what the client does on the calling thread before it reaches its own timed pipeline, resolve such values first, and bound that wait yourself where the client's timeout does not reach it.
 
-Log topic, partition, value size, and a short digest prefix. Do not log payloads, full object keys, URLs, credentials, or authorization headers.
+Log topic, partition, value size, and a short digest prefix. Do not log payloads, full object keys, URLs, credentials, or authorization headers. Redact a failure a dependency may log itself before handing it back to that dependency: the AWS SDK logs whatever escapes its background credential refresh, so an assume-role failure is replaced where it is thrown rather than where the filter reports it.
 
 ## Filter order
 
@@ -278,6 +257,11 @@ All account ids, role names, bucket names, and external IDs above are placeholde
 Set the bucket lifecycle expiration to at least the longest retention of the mapping's topics. A shorter expiration makes fetch fail for records that are still in the log.
 
 Clients that bypass the proxy see envelopes. Point every producer and consumer that should observe original values at the proxy bootstrap.
+
+Before the proxy takes production traffic, review two accepted risks against your own deployment. The test suites run against fakes and a loopback LocalStack container, so they cannot show what these cost in production. The reasoning is in [Accepted Risks Requiring Deployment Review](architecture.md#accepted-risks-requiring-deployment-review).
+
+- **Event-loop stalls:** the first request for a region, or for a role and topic within a region, builds its AWS clients on a Netty event loop, with no timeout. Measure that first use under the production CPU limit after a cold start, and decide whether the stall is acceptable or the clients must be built before traffic arrives.
+- **Client eviction and shutdown:** the caches hold at most 32 regions and 512 credentials providers per region, and these limits are fixed. Check that they cover your regions and topics, that the pod's termination grace period covers closing the clients, and that every producer and consumer tolerates the retriable failures that in-flight requests get during a restart.
 
 ## Decisions
 

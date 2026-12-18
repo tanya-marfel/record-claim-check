@@ -28,7 +28,7 @@ Conventions:
 
 ### Dependency Scoping for Proxy Libraries
 
-Kroxylicious loads filter plugins into a proxy runtime that already supplies `kroxylicious-api`, `kafka-clients`, Jackson/YAML (`2.22.3`), and SLF4J, so those remain `compileOnly`. `kroxylicious-kafka-message-tools` is not included transitively by `kroxylicious-runtime:0.25.0`, so it is declared `implementation`. Packaging and plugin distribution layout (for `classpath-plugins/` and AWS SDK bundling) will be finalized in the plugin-packaging step.
+Kroxylicious loads filter plugins into a proxy runtime that already supplies `kroxylicious-api`, `kafka-clients`, Jackson/YAML (`2.22.3`), and SLF4J, so those remain `compileOnly`. `kroxylicious-kafka-message-tools` is not included transitively by `kroxylicious-runtime:0.25.0`, so it is declared `implementation`. The AWS SDK modules, including both HTTP clients, are `implementation` because the proxy runtime does not supply them. Packaging and plugin distribution layout (for `classpath-plugins/` and AWS SDK bundling) will be finalized in the plugin-packaging step.
 
 ## Cloud Storage and IAM Dependencies
 
@@ -37,7 +37,9 @@ Kroxylicious loads filter plugins into a proxy runtime that already supplies `kr
 | `software.amazon.awssdk:bom` | `2.33.0` | `implementation(platform(...))` | Aligns AWS SDK v2 modules |
 | `software.amazon.awssdk:s3` | `2.33.0` (BOM) | `implementation` | S3 object uploads/downloads and AWS `Region` metadata for mapping validation |
 | `software.amazon.awssdk:sts` | `2.33.0` (BOM) | `implementation` | Per-mapping `sts:AssumeRole` credentials providers ([ADR 0009](adr/0009-assume-one-role-per-storage-mapping.md)) |
-| `software.amazon.awssdk:url-connection-client` | `2.33.0` (BOM) | `implementation` | Currently declared in `build.gradle.kts` (remaining from the removed prototype); target `S3ObjectStore` prefers non-blocking `S3AsyncClient` ([ADR 0007](adr/0007-shared-nonblocking-object-store.md)) |
+| `software.amazon.awssdk:netty-nio-client` | `2.33.0` (BOM) | `implementation` | Async HTTP client backing `S3AsyncClient`; `software.amazon.awssdk:s3` does not bring it transitively, and without it the async client fails to build ([ADR 0007](adr/0007-shared-nonblocking-object-store.md)) |
+| `org.reactivestreams:reactive-streams` | `1.0.4` | `implementation` | Subscriber and Subscription types for the SDK's streaming response API; the store subscribes to `GetObject` response bodies itself so a download can be bounded and cancelled while it arrives ([ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md)) |
+| `software.amazon.awssdk:url-connection-client` | `2.33.0` (BOM) | `implementation` | Sync HTTP client for the `StsClient` that `StsAssumeRoleCredentialsProvider` refreshes credentials with; that refresh runs on the store's own executor, never on a filter thread ([ADR 0009](adr/0009-assume-one-role-per-storage-mapping.md)) |
 
 ### No Kubernetes Dependency in Core
 
@@ -53,8 +55,9 @@ Per [ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md), the core 
 | `io.kroxylicious:kroxylicious-integration-test-support` | `0.25.0` (BOM) | `testImplementation` | In-VM Kroxylicious proxy and real Kafka producer/consumer integration tests (also brings in Netty, AssertJ, Awaitility, and Testcontainers) |
 | `io.kroxylicious:kroxylicious-runtime` | `0.25.0` (BOM) | `testRuntimeOnly` (and transitive test compile via integration test support) | Runs real Kroxylicious plugin discovery (`ServiceBasedPluginFactoryRegistry`, `NettyFilterContext`, `ConfigParser`) and YAML parsing during tests |
 | `org.apache.kafka:kafka_2.13` | `4.3.1` | `testRuntimeOnly` | Provides the in-VM KRaft Kafka broker for `InVMKafkaCluster` integration tests (`ClaimCheckFilterIntegrationTest`) without Docker |
+| `org.testcontainers:testcontainers` | `2.0.5` (transitive via integration test support) | `testImplementation` | Runs the disposable LocalStack container (`localstack/localstack:4.9`) behind `S3StoreIntegrationTest`; the core module is used directly, with no LocalStack module dependency |
 
-Tests must remain deterministic and must never require production AWS credentials or a personal AWS account. Future S3 store integration tests will target disposable local MinIO or LocalStack containers.
+Tests must remain deterministic and must never require production AWS credentials or a personal AWS account. `S3StoreIntegrationTest` targets a disposable LocalStack container with static test credentials and is skipped when no Docker daemon is reachable, so `./gradlew check` passes with or without Docker.
 
 ## Target Local and Deployment Stack (Planned)
 

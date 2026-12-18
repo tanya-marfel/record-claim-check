@@ -27,8 +27,16 @@ public interface ObjectStore extends AutoCloseable {
     /**
      * Downloads the bytes stored under {@code objectKey} in {@code target} without blocking the caller.
      * Fails the returned stage with {@link ObjectStoreException.Reason#NOT_FOUND} when the object is missing.
+     *
+     * <p>{@code maxBytes} is the largest payload the caller will accept, taken from the claim-check
+     * envelope the record carries. Implementations must enforce it while the object is being
+     * received and must never buffer more than that, so an object that is larger than the record
+     * claims cannot exhaust proxy memory. Exceeding it fails the stage with
+     * {@link ObjectStoreException.Reason#OTHER} rather than returning a truncated payload.
+     *
+     * @param maxBytes maximum number of bytes to accept, never negative
      */
-    CompletionStage<byte[]> get(StorageTarget target, String objectKey);
+    CompletionStage<byte[]> get(StorageTarget target, String objectKey, long maxBytes);
 
     /**
      * Releases any clients, executors, and credentials providers owned by this store.

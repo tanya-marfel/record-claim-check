@@ -42,6 +42,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class InMemoryObjectStoreTest {
 
+    /** Generous bound for cases that are not about the size limit itself. */
+    private static final long MAX_BYTES = 64 * 1024;
+
     private static final StorageTarget ORDERS_TARGET = new StorageTarget(
             "orders-large-payloads",
             "example-claim-checks-orders",
@@ -117,16 +120,16 @@ class InMemoryObjectStoreTest {
             store.put(PAYMENTS_TARGET, sharedKey, paymentsPayload).toCompletableFuture().join();
 
             assertEquals(2, store.objectCount());
-            assertArrayEquals(ordersPayload, store.get(ORDERS_TARGET, sharedKey).toCompletableFuture().join());
-            assertArrayEquals(paymentsPayload, store.get(PAYMENTS_TARGET, sharedKey).toCompletableFuture().join());
+            assertArrayEquals(ordersPayload, store.get(ORDERS_TARGET, sharedKey, MAX_BYTES).toCompletableFuture().join());
+            assertArrayEquals(paymentsPayload, store.get(PAYMENTS_TARGET, sharedKey, MAX_BYTES).toCompletableFuture().join());
 
             // Overwriting the same bucket + key does not create a second object.
             byte[] updated = "orders-payload-v2".getBytes(StandardCharsets.UTF_8);
             store.put(ORDERS_TARGET, sharedKey, updated).toCompletableFuture().join();
 
             assertEquals(2, store.objectCount());
-            assertArrayEquals(updated, store.get(ORDERS_TARGET, sharedKey).toCompletableFuture().join());
-            assertArrayEquals(paymentsPayload, store.get(PAYMENTS_TARGET, sharedKey).toCompletableFuture().join());
+            assertArrayEquals(updated, store.get(ORDERS_TARGET, sharedKey, MAX_BYTES).toCompletableFuture().join());
+            assertArrayEquals(paymentsPayload, store.get(PAYMENTS_TARGET, sharedKey, MAX_BYTES).toCompletableFuture().join());
         }
     }
 
@@ -139,19 +142,19 @@ class InMemoryObjectStoreTest {
             store.put(ORDERS_TARGET, key, original).toCompletableFuture().join();
             original[0] = 99;
 
-            byte[] downloaded = store.get(ORDERS_TARGET, key).toCompletableFuture().join();
+            byte[] downloaded = store.get(ORDERS_TARGET, key, MAX_BYTES).toCompletableFuture().join();
             assertArrayEquals(new byte[] { 1, 2, 3, 4 }, downloaded);
 
             downloaded[1] = 88;
             assertArrayEquals(new byte[] { 1, 2, 3, 4 },
-                    store.get(ORDERS_TARGET, key).toCompletableFuture().join());
+                    store.get(ORDERS_TARGET, key, MAX_BYTES).toCompletableFuture().join());
         }
     }
 
     @Test
     void missingObjectFailsWithNotFound() {
         try (var store = InMemoryObjectStore.newStandalone()) {
-            ObjectStoreException ex = unwrapFailure(store.get(ORDERS_TARGET, "claim-checks/orders.large/missing"));
+            ObjectStoreException ex = unwrapFailure(store.get(ORDERS_TARGET, "claim-checks/orders.large/missing", MAX_BYTES));
             assertEquals(ObjectStoreException.Reason.NOT_FOUND, ex.reason());
         }
     }
@@ -175,8 +178,8 @@ class InMemoryObjectStoreTest {
             store.put(ORDERS_TARGET, key, payload).toCompletableFuture().join();
 
             store.failGetForBucket(ORDERS_TARGET.bucketName(), reason);
-            assertEquals(reason, unwrapFailure(store.get(ORDERS_TARGET, key)).reason());
-            assertArrayEquals(payload, store.get(PAYMENTS_TARGET, key).toCompletableFuture().join());
+            assertEquals(reason, unwrapFailure(store.get(ORDERS_TARGET, key, MAX_BYTES)).reason());
+            assertArrayEquals(payload, store.get(PAYMENTS_TARGET, key, MAX_BYTES).toCompletableFuture().join());
         }
     }
 
@@ -195,21 +198,21 @@ class InMemoryObjectStoreTest {
 
             store.failNextGet(ObjectStoreException.Reason.ACCESS_DENIED);
             assertEquals(ObjectStoreException.Reason.ACCESS_DENIED,
-                    unwrapFailure(store.get(ORDERS_TARGET, key)).reason());
+                    unwrapFailure(store.get(ORDERS_TARGET, key, MAX_BYTES)).reason());
             // Next get succeeds.
-            assertArrayEquals(payload, store.get(ORDERS_TARGET, key).toCompletableFuture().join());
+            assertArrayEquals(payload, store.get(ORDERS_TARGET, key, MAX_BYTES).toCompletableFuture().join());
 
             // Corrupt returned bytes without altering stored object existence.
             store.corrupt(ORDERS_TARGET.bucketName(), key, corrupted);
-            assertArrayEquals(corrupted, store.get(ORDERS_TARGET, key).toCompletableFuture().join());
+            assertArrayEquals(corrupted, store.get(ORDERS_TARGET, key, MAX_BYTES).toCompletableFuture().join());
 
             store.clearFaults();
-            assertArrayEquals(payload, store.get(ORDERS_TARGET, key).toCompletableFuture().join());
+            assertArrayEquals(payload, store.get(ORDERS_TARGET, key, MAX_BYTES).toCompletableFuture().join());
 
             // Simulate expired/missing object.
             store.removeObject(ORDERS_TARGET.bucketName(), key);
             assertEquals(ObjectStoreException.Reason.NOT_FOUND,
-                    unwrapFailure(store.get(ORDERS_TARGET, key)).reason());
+                    unwrapFailure(store.get(ORDERS_TARGET, key, MAX_BYTES)).reason());
         }
     }
 
@@ -230,7 +233,7 @@ class InMemoryObjectStoreTest {
             assertTrue(putStage.toCompletableFuture().isDone());
             putStage.toCompletableFuture().join();
 
-            CompletionStage<byte[]> getStage = store.get(ORDERS_TARGET, key);
+            CompletionStage<byte[]> getStage = store.get(ORDERS_TARGET, key, MAX_BYTES);
             assertFalse(getStage.toCompletableFuture().isDone());
             assertEquals(1, store.pendingGetCount());
 
@@ -238,7 +241,7 @@ class InMemoryObjectStoreTest {
             assertArrayEquals(payload, getStage.toCompletableFuture().join());
 
             // Closing the store fails any still-pending operations and rejects new ones.
-            CompletionStage<byte[]> pendingOnClose = store.get(ORDERS_TARGET, key);
+            CompletionStage<byte[]> pendingOnClose = store.get(ORDERS_TARGET, key, MAX_BYTES);
             assertFalse(pendingOnClose.toCompletableFuture().isDone());
 
             store.close();
@@ -249,7 +252,7 @@ class InMemoryObjectStoreTest {
             assertEquals(ObjectStoreException.Reason.OTHER,
                     unwrapFailure(store.put(ORDERS_TARGET, key, payload)).reason());
             assertEquals(ObjectStoreException.Reason.OTHER,
-                    unwrapFailure(store.get(ORDERS_TARGET, key)).reason());
+                    unwrapFailure(store.get(ORDERS_TARGET, key, MAX_BYTES)).reason());
         }
     }
 
@@ -261,7 +264,7 @@ class InMemoryObjectStoreTest {
             assertThrows(IllegalArgumentException.class,
                     () -> store.put(ORDERS_TARGET, badKey, new byte[] { 1 }));
             assertThrows(IllegalArgumentException.class,
-                    () -> store.get(ORDERS_TARGET, badKey));
+                    () -> store.get(ORDERS_TARGET, badKey, MAX_BYTES));
         }
     }
 
@@ -320,7 +323,7 @@ class InMemoryObjectStoreTest {
                 byte[] bytes = "via-plugin".getBytes(StandardCharsets.UTF_8);
                 store.put(ORDERS_TARGET, "claim-checks/orders.large/p", bytes).toCompletableFuture().join();
                 assertArrayEquals(bytes,
-                        store.get(ORDERS_TARGET, "claim-checks/orders.large/p").toCompletableFuture().join());
+                        store.get(ORDERS_TARGET, "claim-checks/orders.large/p", MAX_BYTES).toCompletableFuture().join());
             }
         } finally {
             channel.finishAndReleaseAll();

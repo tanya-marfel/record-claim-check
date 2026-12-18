@@ -336,7 +336,7 @@ class ClaimCheckFilterTest {
             }
 
             @Override
-            public CompletionStage<byte[]> get(StorageTarget target, String objectKey) {
+            public CompletionStage<byte[]> get(StorageTarget target, String objectKey, long maxBytes) {
                 return null;
             }
 
@@ -426,6 +426,18 @@ class ClaimCheckFilterTest {
 
         store.corrupt(ORDERS_BUCKET, key, Arrays.copyOf(payload, 50));
         assertFetchError(ORDERS_TOPIC, validEnv, Errors.CORRUPT_MESSAGE);
+    }
+
+    @Test
+    void fetchRejectsAnObjectLargerThanTheEnvelopeClaimsWithoutReturningIt() {
+        var payload = bytesOf('L', 200);
+        var validEnv = offloadAndGetEnvelope(ORDERS_TOPIC, payload);
+        var key = objectKey(ORDERS_TOPIC, ClaimCheckSupport.sha256(payload));
+        var staleOrTamperedObject = bytesOf('L', 64 * 1024);
+
+        store.corrupt(ORDERS_BUCKET, key, staleOrTamperedObject);
+
+        assertFetchError(ORDERS_TOPIC, validEnv, Errors.UNKNOWN_SERVER_ERROR);
     }
 
     @Test

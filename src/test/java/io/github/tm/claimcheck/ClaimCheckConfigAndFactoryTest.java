@@ -319,7 +319,7 @@ class ClaimCheckConfigAndFactoryTest {
             }
 
             @Override
-            public CompletionStage<byte[]> get(StorageTarget target, String objectKey) {
+            public CompletionStage<byte[]> get(StorageTarget target, String objectKey, long maxBytes) {
                 return CompletableFuture.completedStage(new byte[0]);
             }
 
