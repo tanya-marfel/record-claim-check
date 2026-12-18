@@ -27,6 +27,9 @@ import software.amazon.awssdk.awscore.AwsRequest;
 import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
 import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.http.HttpStatusCode;
+import software.amazon.awssdk.identity.spi.AwsCredentialsIdentity;
+import software.amazon.awssdk.identity.spi.IdentityProvider;
+import software.amazon.awssdk.identity.spi.ResolveIdentityRequest;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 
@@ -45,7 +48,6 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -84,7 +86,11 @@ class S3StoreTest {
         perform(operation);
 
         var override = requestSentFor(operation).overrideConfiguration().orElseThrow();
-        assertSame(supplier.credentials(), override.credentialsIdentityProvider().orElseThrow());
+        var attached = override.credentialsIdentityProvider().orElseThrow()
+                .resolveIdentity(ResolveIdentityRequest.builder().build());
+        assertTrue(attached.isDone(),
+                "signing must never wait on the attached provider, so it has to hold its identity already");
+        assertEquals(identityOf(supplier.credentials()), attached.join());
         assertEquals(List.of(ORDERS), supplier.credentialRequests());
     }
 
@@ -241,6 +247,10 @@ class S3StoreTest {
 
         assertFalse(hasDelete,
                 "object lifetime belongs to the bucket lifecycle rule, never to the filter (ADR 0005)");
+    }
+
+    private static AwsCredentialsIdentity identityOf(IdentityProvider<AwsCredentialsIdentity> provider) {
+        return provider.resolveIdentity(ResolveIdentityRequest.builder().build()).join();
     }
 
     private CompletionStage<?> perform(S3Operation operation) {

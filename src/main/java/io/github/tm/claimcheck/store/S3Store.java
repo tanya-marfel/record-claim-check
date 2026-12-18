@@ -7,9 +7,11 @@
 
 package io.github.tm.claimcheck.store;
 
+import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
@@ -17,6 +19,7 @@ import software.amazon.awssdk.awscore.AwsRequestOverrideConfiguration;
 import software.amazon.awssdk.core.async.AsyncRequestBody;
 import software.amazon.awssdk.identity.spi.AwsCredentialsIdentity;
 import software.amazon.awssdk.identity.spi.IdentityProvider;
+import software.amazon.awssdk.identity.spi.ResolveIdentityRequest;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
@@ -44,8 +47,27 @@ import io.github.tm.claimcheck.spi.StorageTarget;
  * {@code maxValueBytes}, which bounds {@code maxBytes} itself. Collection runs inside a
  * {@link BoundedBytesTransformer} so that the client's call timeout covers the transfer rather
  * than stopping at the response headers.
+ *
+ * <p>Credentials are resolved before the client is called, and the client is handed an identity
+ * that is already there. The SDK joins the identity future on the calling thread while it builds
+ * the execution context, before the request reaches its timed asynchronous pipeline, so handing it
+ * a provider that still has to resolve would block that thread until the credentials arrived: a
+ * cached client would still stall a proxy event loop on a queued or refreshing resolution, which is
+ * what the resolution was moved to its own executor to avoid (ADR 0007). It joins in more than one
+ * place -- deriving the signer's credentials attribute and reading the provider's name into the
+ * user agent both do it -- so this does not depend on which one runs first. Resolving first keeps
+ * the wait on that executor, and bounds it: a resolution that does not arrive within
+ * {@link #CREDENTIALS_TIMEOUT} fails the operation retriably rather than holding the call open,
+ * since the SDK's own call timeout starts after this point and so never covered it.
  */
 final class S3Store implements ObjectStore {
+
+    /**
+     * Bounds the wait for credentials. It is shorter than the client's own call timeout, which
+     * only starts once the request is sent, so a slow credential path fails the operation rather
+     * than spending the whole budget before S3 is reached.
+     */
+    private static final Duration CREDENTIALS_TIMEOUT = Duration.ofSeconds(10);
 
     private final S3ClientSupplier clients;
     private final AtomicBoolean closed = new AtomicBoolean(false);
@@ -106,12 +128,27 @@ final class S3Store implements ObjectStore {
             return closedStage();
         }
         try {
+            var client = clients.clientFor(target);
             var credentials = clients.credentialsFor(target);
-            return request.send(clients.clientFor(target), credentials)
+            return resolvedIdentity(credentials)
+                    .thenCompose(identity -> request.send(client, new ResolvedIdentity(identity)))
                     .exceptionallyCompose(error -> failed(operation, target, error));
         } catch (RuntimeException e) {
             return failed(operation, target, e);
         }
+    }
+
+    /**
+     * Resolves {@code credentials} off the calling thread and bounds the wait. The stage completes
+     * on whichever thread the provider resolved on, so the request that follows is sent from there
+     * rather than from a proxy event loop, and an already-resolved provider costs nothing.
+     */
+    private static CompletableFuture<AwsCredentialsIdentity> resolvedIdentity(
+            IdentityProvider<AwsCredentialsIdentity> credentials
+    ) {
+        return credentials.resolveIdentity(ResolveIdentityRequest.builder().build())
+                .thenApply(AwsCredentialsIdentity.class::cast)
+                .orTimeout(CREDENTIALS_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
     }
 
     private static Consumer<AwsRequestOverrideConfiguration.Builder> signedWith(
@@ -132,6 +169,24 @@ final class S3Store implements ObjectStore {
     private static void requireObjectKey(String objectKey) {
         if (objectKey == null || objectKey.isBlank()) {
             throw new IllegalArgumentException("objectKey must not be blank");
+        }
+    }
+
+    /**
+     * Hands the SDK credentials it already has, so that reading the provider's name for the user
+     * agent joins a future that is complete and returns at once.
+     */
+    private record ResolvedIdentity(AwsCredentialsIdentity identity)
+            implements IdentityProvider<AwsCredentialsIdentity> {
+
+        @Override
+        public Class<AwsCredentialsIdentity> identityType() {
+            return AwsCredentialsIdentity.class;
+        }
+
+        @Override
+        public CompletableFuture<? extends AwsCredentialsIdentity> resolveIdentity(ResolveIdentityRequest request) {
+            return CompletableFuture.completedFuture(identity);
         }
     }
 
