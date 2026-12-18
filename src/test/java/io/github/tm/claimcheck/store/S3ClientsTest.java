@@ -9,7 +9,13 @@ package io.github.tm.claimcheck.store;
 
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.util.ArrayList;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 
 import org.junit.jupiter.api.AfterEach;
@@ -60,6 +66,10 @@ class S3ClientsTest {
 
     private static final int ONE_REGION = 1;
     private static final int PROVIDERS_PER_REGION = 8;
+
+    private static final int CONCURRENT_CALLERS = 4;
+    private static final int REGIONS_IN_PLAY = 4;
+    private static final long PATIENCE_SECONDS = 30;
 
     private S3Clients clients;
 
@@ -243,6 +253,125 @@ class S3ClientsTest {
         var text = new StringWriter();
         failure.printStackTrace(new PrintWriter(text));
         return text.toString();
+    }
+
+    /**
+     * Shuts down while other threads are still asking for clients, which is what a proxy restart
+     * under load does. Every other shutdown test here closes first and then uses, so none covers
+     * the window where the two overlap.
+     *
+     * <p>A caller racing the close may be served or may be told the cache has closed. Anything
+     * else, a hang or a failure of another kind, would mean shutdown is not safe to run while the
+     * filter is still working.
+     *
+     * <p>The callers build on their first pass and read the cache after that, so which of the two
+     * a close lands on is left to the scheduler. The case where a close lands in the middle of one
+     * build is covered deterministically, with latches, by
+     * {@code BoundedResourceCacheTest.aResourceBuiltAfterTheCacheClosesIsClosedByItsBuilder}.
+     */
+    @Test
+    void closingWhileOtherThreadsAreStillUsingItServesOrRefusesAndNothingElse() throws Exception {
+        clients = newClients();
+        var served = new AtomicInteger();
+        var refused = new AtomicInteger();
+        var unexpected = new ConcurrentLinkedQueue<Throwable>();
+        var firstServed = new CountDownLatch(1);
+        var stop = new AtomicBoolean();
+        var callers = new ArrayList<Thread>();
+
+        for (var caller = 0; caller < CONCURRENT_CALLERS; caller++) {
+            var thread = new Thread(() -> {
+                while (!stop.get()) {
+                    for (var region = 0; region < REGIONS_IN_PLAY; region++) {
+                        try {
+                            var target = ordersIn("eu-west-" + region);
+                            clients.clientFor(target);
+                            clients.credentialsFor(target);
+                            served.incrementAndGet();
+                            firstServed.countDown();
+                        }
+                        catch (IllegalStateException e) {
+                            refused.incrementAndGet();
+                        }
+                        catch (RuntimeException | Error e) {
+                            unexpected.add(e);
+                            return;
+                        }
+                    }
+                }
+            });
+            thread.setDaemon(true);
+            callers.add(thread);
+            thread.start();
+        }
+
+        assertTrue(firstServed.await(PATIENCE_SECONDS, TimeUnit.SECONDS), "no caller was served before the close");
+        var closeReturned = closeOnAnotherThread();
+
+        assertTrue(closeReturned.await(PATIENCE_SECONDS, TimeUnit.SECONDS),
+                "close did not return while callers were still asking, so shutdown can be held up by load");
+        stop.set(true);
+        for (var caller : callers) {
+            caller.join(TimeUnit.SECONDS.toMillis(PATIENCE_SECONDS));
+            assertFalse(caller.isAlive(), "a caller did not return after the close");
+        }
+
+        assertTrue(unexpected.isEmpty(),
+                () -> "a caller failed with something other than a closed cache: " + unexpected.peek());
+        assertTrue(served.get() > 0);
+        assertTrue(refused.get() > 0, "callers kept running past the close, so some must have been refused");
+    }
+
+    /**
+     * Two threads closing at once. {@code S3Clients.close} has no guard of its own; it relies on
+     * each thing it closes being safe to close twice.
+     */
+    @Test
+    void closingFromTwoThreadsAtOnceIsSafe() throws Exception {
+        clients = newClients();
+        clients.clientFor(ordersIn(ORDERS_REGION));
+        var failures = new ConcurrentLinkedQueue<Throwable>();
+        var bothReturned = new CountDownLatch(2);
+        var startTogether = new CountDownLatch(1);
+
+        for (var closer = 0; closer < 2; closer++) {
+            var thread = new Thread(() -> {
+                try {
+                    startTogether.await(PATIENCE_SECONDS, TimeUnit.SECONDS);
+                    clients.close();
+                }
+                catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                catch (RuntimeException | Error e) {
+                    failures.add(e);
+                }
+                finally {
+                    bothReturned.countDown();
+                }
+            });
+            thread.setDaemon(true);
+            thread.start();
+        }
+        startTogether.countDown();
+
+        assertTrue(bothReturned.await(PATIENCE_SECONDS, TimeUnit.SECONDS), "a concurrent close did not return");
+        assertTrue(failures.isEmpty(), () -> "closing twice at once failed: " + failures.peek());
+    }
+
+    /**
+     * Closes on a thread of its own, so a close that never returns fails the test rather than
+     * hanging it.
+     */
+    private CountDownLatch closeOnAnotherThread() {
+        var returned = new CountDownLatch(1);
+        var closer = new Thread(() -> {
+            clients.close();
+            returned.countDown();
+        });
+        closer.setDaemon(true);
+        closer.start();
+        return returned;
     }
 
     private S3Clients newClients() {
