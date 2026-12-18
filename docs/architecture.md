@@ -58,6 +58,175 @@ Kroxylicious runs requests through configured filters in list order and response
 5. Verify downloaded byte length and SHA-256 against the envelope before rewriting the partition via `RecordStream`; mismatches or missing objects (`NOT_FOUND`) fail the affected partition with `CORRUPT_MESSAGE`, while transient/auth store errors and an object larger than the envelope declares fail it with `UNKNOWN_SERVER_ERROR`.
 6. Clear records (`MemoryRecords.EMPTY`) only on failed partitions; unrelated partitions in the same fetch response may still succeed.
 
+## Component Interactions
+
+The system context above shows where the filter sits between Kafka and S3. The diagrams below open the filter up: which classes call which, what the S3 object store owns, and what one record goes through from produce to fetch. Solid arrows are calls; dotted arrows mean "implements".
+
+### Components
+
+```mermaid
+flowchart TB
+    Runtime["Kroxylicious runtime<br/>plugin discovery, FilterDispatchExecutor"]
+    MappingFile[("Mapping YAML file<br/>or mounted ConfigMap")]
+    Aws[("Team S3 buckets<br/>and AWS STS")]
+
+    subgraph Core["io.github.tm.claimcheck"]
+        Factory["ClaimCheck<br/>FilterFactory, owns the shared resources"]
+        Filter["ClaimCheckFilter"]
+        Offloader["ProduceOffloader"]
+        Restorer["FetchRestorer"]
+        Rewriter["RecordValueRewriter"]
+        Codec["EnvelopeCodec<br/>KRC1 envelope"]
+    end
+
+    subgraph Mapping["io.github.tm.claimcheck.mapping"]
+        Resolver["StorageResolver"]
+        Snapshot["MappingSnapshot<br/>immutable, swapped atomically"]
+        FileSource["FileMappingSource"]
+    end
+
+    subgraph Spi["io.github.tm.claimcheck.spi"]
+        MappingSourceSpi["MappingSourceFactory<br/>MappingSource"]
+        ObjectStoreSpi["ObjectStoreFactory<br/>ObjectStore"]
+    end
+
+    subgraph StorePkg["io.github.tm.claimcheck.store"]
+        S3Factory["S3ObjectStore<br/>ObjectStoreFactory"]
+        S3StoreNode["S3Store<br/>see S3 Object Store Internals"]
+    end
+
+    Runtime -->|"initialize, createFilter, close"| Factory
+    Factory -->|"createFilter"| Filter
+    Filter --> Offloader
+    Filter --> Restorer
+    Offloader --> Codec
+    Restorer --> Codec
+    Offloader --> Rewriter
+    Restorer --> Rewriter
+
+    Factory -->|"creates and closes"| Resolver
+    Factory -->|"pluginInstance, create"| MappingSourceSpi
+    Factory -->|"pluginInstance, create"| ObjectStoreSpi
+
+    Offloader -->|"resolveForProduce"| Resolver
+    Restorer -->|"resolveForFetch"| Resolver
+    Resolver -->|"reads without I/O,<br/>builds and swaps on reload"| Snapshot
+    Resolver -->|"load, watch"| MappingSourceSpi
+    FileSource -.->|"implements"| MappingSourceSpi
+    FileSource -->|"onMappings, from the watch thread"| Resolver
+    MappingFile --> FileSource
+
+    Offloader -->|"put, returns CompletionStage"| ObjectStoreSpi
+    Restorer -->|"get, returns CompletionStage"| ObjectStoreSpi
+    S3Factory -.->|"implements"| ObjectStoreSpi
+    S3Factory -->|"creates"| S3StoreNode
+    S3StoreNode -.->|"implements"| ObjectStoreSpi
+    S3StoreNode -->|"AWS SDK v2"| Aws
+```
+
+The core depends only on the `spi` interfaces. `FileMappingSource` and `S3ObjectStore` are the built-in implementations, so another mapping source or object store can be swapped in without touching the filter ([ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md)). `StorageResolver` is the only holder of mapping state, and the produce and fetch paths read it without I/O.
+
+### S3 Object Store Internals
+
+```mermaid
+flowchart TB
+    Callers["ProduceOffloader<br/>FetchRestorer"] -->|"put, get"| Store["S3Store"]
+
+    Store -->|"clientFor, credentialsFor"| Clients["S3Clients"]
+    Store -->|"GetObject body"| Download["BoundedBytesTransformer<br/>BoundedDownload"]
+    Store -->|"any failure"| Failures["S3Failures<br/>maps to ObjectStoreException.Reason,<br/>replaces the SDK cause"]
+
+    Clients -->|"gets or builds by region"| Regions["Region cache<br/>BoundedResourceCache"]
+    Regions -->|"holds"| Region
+
+    subgraph Region["RegionResources: one per region, closed together"]
+        S3Client["S3AsyncClient"]
+        StsClient["StsClient"]
+        ProviderCache["Provider cache<br/>BoundedResourceCache<br/>key: role, external id, topic session"]
+        Provider["AsyncCredentialsProvider"]
+        SdkProvider["StsAssumeRoleCredentialsProvider"]
+    end
+
+    Clients -->|"gets or builds by session"| ProviderCache
+    ProviderCache -->|"holds"| Provider
+    Provider -->|"delegates to"| SdkProvider
+    SdkProvider -->|"AssumeRole through"| StsClient
+    S3Client -->|"asks for credentials per request"| Provider
+
+    CredentialsExecutor["Credentials executor<br/>small, bounded queue"]
+    CleanupExecutor["Cleanup executor<br/>single thread, bounded queue"]
+    ProxyIdentity["Proxy identity<br/>default credential chain,<br/>wrapped so no client can close it"]
+
+    Provider -->|"resolves credentials on"| CredentialsExecutor
+    Regions -.->|"closes evicted entries on"| CleanupExecutor
+    ProviderCache -.->|"closes evicted entries on"| CleanupExecutor
+    StsClient -->|"signs AssumeRole with"| ProxyIdentity
+
+    Bucket[("Team S3 bucket")]
+    AwsSts[("AWS STS")]
+    S3Client -->|"PutObject, GetObject<br/>signed with the assumed role"| Bucket
+    StsClient -->|"AssumeRole"| AwsSts
+```
+
+The proxy's own identity is used only to call `sts:AssumeRole`; every bucket request is signed with the credentials of the role the mapping names, attached per request, so a mapping that names another role adds a credentials provider rather than a connection pool. Build, eviction, shutdown, and executor rules are in [Concurrency, Reloading, and Lifecycle](#concurrency-reloading-and-lifecycle).
+
+### One Record, Produce to Fetch
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client as Kafka client
+    participant K as Kafka broker
+    participant F as ClaimCheckFilter
+    participant R as StorageResolver
+    participant S as S3Store
+    participant Cl as S3Clients
+    participant A as AWS (STS and S3)
+
+    Note over Client,A: Produce
+    Client->>F: ProduceRequest
+    F->>R: resolveForProduce(topic)
+    R-->>F: mapping (current snapshot, no I/O)
+    Note over F: Value over thresholdBytes: compute SHA-256 and the object key
+    F->>S: put(target, objectKey, bytes)
+    S->>Cl: clientFor(target), credentialsFor(target)
+    Cl-->>S: regional client and role credentials (cached, or built on first use)
+    S->>A: PutObject, credentials resolved off the event loop, expected bucket owner set
+    alt upload fails
+        A-->>S: error
+        S-->>F: ObjectStoreException with a Reason
+        F-->>Client: ProduceResponse REQUEST_TIMED_OUT (connection closed when acks is 0)
+        Note over F,K: Neither the value nor an envelope reaches the broker
+    else upload succeeds
+        A-->>S: 200
+        S-->>F: stage completes, resumed on FilterDispatchExecutor
+        F->>K: ProduceRequest with the KRC1 envelope in place of the value
+        K-->>Client: ProduceResponse
+    end
+
+    Note over Client,A: Fetch, later
+    K-->>F: FetchResponse with the KRC1 envelope
+    Note over F: Decode the envelope, reject originalSize over maxValueBytes
+    F->>R: resolveForFetch(topic, storageId)
+    R-->>F: mapping that covers this topic
+    F->>S: get(target, objectKey, originalSize)
+    S->>Cl: clientFor(target), credentialsFor(target)
+    S->>A: GetObject, body cut off at originalSize
+    alt object missing, too large, or storage unavailable
+        A-->>S: error or oversized body
+        S-->>F: ObjectStoreException with a Reason
+        F-->>Client: partition error, records cleared
+        Note over F,Client: CORRUPT_MESSAGE for a missing object, UNKNOWN_SERVER_ERROR otherwise
+    else object restored
+        A-->>S: bytes
+        S-->>F: bytes
+        Note over F: Verify length and SHA-256, then rewrite the record value
+        F-->>Client: FetchResponse with the original value
+    end
+```
+
+Objects within one request are moved one at a time. On produce, the first failed upload stops the remaining ones and fails the request. On fetch, a failed download fails only its own partition and skips that partition's remaining objects; the other partitions in the response are still restored.
+
 ## Package Structure and Implementation Status
 
 | Package | Responsibility | Key Types | Status |
