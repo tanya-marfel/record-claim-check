@@ -50,9 +50,10 @@ The proxy loads a third-party plugin from `classpath-plugins/<plugin-name>/` ont
 | `assemblePluginDirectory` | `build/plugin/claim-check/` | The plugin JAR plus the libraries on `runtimeClasspath` that the proxy does not supply |
 | `pluginZip` | `build/distributions/record-claim-check-plugin.zip` | The same directory under one top-level `claim-check/` directory, ready to unzip into `classpath-plugins/`; also part of `assemble` |
 
-- **Proxy-supplied libraries are excluded.** The build-only `proxySupplied` configuration holds `kroxylicious-runtime`, and a library whose group and module appear in its dependency graph, at any version, is left out of the distribution. `kroxylicious-kafka-message-tools` is bundled because that graph does not contain it.
+- **Proxy-supplied libraries are excluded.** The build-only `proxySupplied` configuration holds `kroxylicious-runtime`, and a library whose group and module appear in its dependency graph, at any version, is left out of the distribution. `kroxylicious-kafka-message-tools` is bundled because that graph does not contain it, although the 0.25.0 image's `libs/` also carries it at the same version. `modulesOnlyTheProxyImageSupplies` in `build.gradle.kts` names the libraries that the image carries beyond that graph, currently `commons-codec`.
 - **Netty is pinned.** Every `io.netty` module on `runtimeClasspath` and `testRuntimeClasspath` is forced to the `netty-common` version in the proxy's graph (4.2.18.Final with Kroxylicious 0.25.0). Modules the proxy does not supply but the AWS async HTTP client needs, such as `netty-codec-http2`, are bundled at that version.
 - **Verification:** `PluginDistributionTest` runs in `./gradlew check` against the directory and zip that these tasks build.
+- **Image:** `deploy/docker/Dockerfile` copies the directory into the pinned `quay.io/kroxylicious/proxy:0.25.0`, and `deploy/docker/check-classpath-overlap.sh` reports every class that the directory repeats from a different JAR in that image.
 
 ### No Kubernetes Dependency in Core
 
@@ -74,7 +75,16 @@ Tests must remain deterministic and must never require production AWS credential
 
 ## Target Local and Deployment Stack (Planned)
 
-- **Local end-to-end cluster:** `kind` (Kubernetes in Docker) with Strimzi (single KRaft Kafka broker), MinIO (multiple buckets with lifecycle expiration rules), and Kroxylicious running with this filter JAR and a ConfigMap-mounted mappings file.
+- **Local end-to-end cluster (manifests written, not yet run):** `kind` (Kubernetes in Docker) with one combined KRaft node, LocalStack for S3 and STS with a lifecycle expiration rule, and the proxy image from `deploy/docker` with ConfigMap-mounted proxy configuration and mappings file. See [deploy/README.md](../deploy/README.md).
+
+| Image | Version | Role |
+| --- | --- | --- |
+| `quay.io/kroxylicious/proxy` | `0.25.0`, pinned by digest | Base of the proxy image; keep in step with `kroxylicious` in `gradle/libs.versions.toml` |
+| `apache/kafka` | `4.3.1` | The single KRaft node behind the proxy |
+| `localstack/localstack` | `4.9` | S3 and STS emulation, the same image as `S3StoreIntegrationTest` |
+| `kindest/node` | the default of the installed `kind` | The kind node |
+
+LocalStack stands in for the planned MinIO because the store calls `sts:AssumeRole` per mapping and the LocalStack suite already exercises that path; MinIO was not tried. A plain Kafka image stands in for the planned Strimzi because the filter does not depend on the operator, which would add an operator, its CRDs, and more images to a memory-limited local Docker VM.
 - **Cloud verification:** Amazon EKS with IAM Roles for Service Accounts (IRSA) for the proxy role (`sts:AssumeRole` only) and team-owned IAM roles and encrypted S3 buckets.
 
 ## Upgrade Verification Checklist
@@ -85,3 +95,4 @@ When upgrading `kroxylicious` or `kafka-clients` in `gradle/libs.versions.toml`:
 2. Keep `jackson-dataformat-yaml` aligned with the Jackson version provided by `kroxylicious-runtime`.
 3. Re-run `./gradlew check` and verify plugin discovery (`FileMappingSourceTest`) and `RecordStream` compatibility.
 4. Confirm that `PluginDistributionTest` passes and that the Netty version the proxy supplies still works with the AWS async HTTP client in the LocalStack suite ([ADR 0011](adr/0011-plugin-distribution-layout.md)).
+5. Update the proxy image tag and digest in `deploy/docker/Dockerfile`, then run `deploy/docker/check-classpath-overlap.sh` against the new image and add any library it reports to `modulesOnlyTheProxyImageSupplies`.

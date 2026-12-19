@@ -22,6 +22,8 @@ The distribution is one directory, `claim-check/`, holding the plugin JAR and th
 
 - **A library the proxy supplies is not bundled.** The set comes from the dependency graph of `kroxylicious-runtime`, held in a build-only `proxySupplied` configuration, and is matched by group and module, never by version. The proxy's copy is the one that runs, so a hand-kept list cannot drift when Kroxylicious is upgraded.
 - **Netty is aligned, not relocated.** Every `io.netty` module the plugin resolves is forced to the version of `netty-common` in the proxy's graph. A module the proxy does not supply but the AWS client needs, such as `netty-codec-http2`, is bundled at that same version. The test classpath is forced the same way, so the LocalStack and in-VM Kafka suites run against one Netty version.
+- **The proxy image's `libs/` is the authority for what the proxy supplies.** `modulesOnlyTheProxyImageSupplies` in `build.gradle.kts` lists what `libs/` holds beyond the graph: `commons-codec`, which the image ships at 1.19.0 and the AWS SDK's Apache HTTP client would otherwise bring at 1.17.1. `deploy/docker/check-classpath-overlap.sh` reports every class that the plugin directory repeats from a different JAR in the image.
+- **The image layers the distribution onto the proxy image.** `deploy/docker/Dockerfile` copies the plugin directory into `/opt/kroxylicious/classpath-plugins/claim-check/` of the pinned `quay.io/kroxylicious/proxy:0.25.0`.
 - **The layout is verified in `./gradlew check`.** `PluginDistributionTest` checks that the zip holds only the plugin directory's JARs under one directory, that each of the three `META-INF/services` registrations exists and names a class in the plugin JAR, that no JAR bundles a package the proxy supplies, that every bundled Netty module matches the Netty version in the test runtime, and that what the proxy does not supply is present.
 
 Rejected:
@@ -35,11 +37,18 @@ The plugin's Netty version follows the proxy's when `kroxylicious-bom` is upgrad
 
 Libraries the AWS SDK modules bring by default and this plugin does not use, such as the Apache HTTP client, are bundled. Trimming them is separate work.
 
-Not verified by this decision:
+Checked against `quay.io/kroxylicious/proxy:0.25.0` (arm64) on 2026-12-19:
 
-- **Loading in a real proxy.** The tests run on a classpath built by Gradle, not in a Kroxylicious process. Where `classpath-plugins/` sits inside the proxy container image is not documented for 0.25.0, so the image build must confirm it.
-- **That the proxy distribution carries everything in `kroxylicious-runtime`'s graph.** The exclusion rule assumes it does.
-- **The AWS client under the proxy's Netty transports.** The suites run in a test JVM over loopback, and the proxy brings the epoll, kqueue, and io_uring transports. A run in a real proxy on Linux must show the client works there.
+- The installation directory is `/opt/kroxylicious`. `kroxylicious-start.sh` puts `libs/*` on the classpath first, then `classpath-plugins/<directory>/*` for each subdirectory, so the proxy's copy of a class wins over a plugin's. It logs the Alpha warning when it finds a plugin directory.
+- `libs/` holds Netty 4.2.18.Final. It holds none of `netty-codec`, `netty-codec-http2`, `netty-codec-marshalling`, or `netty-codec-protobuf`, so the distribution has to bundle them.
+- Every module in `kroxylicious-runtime`'s resolved graph appears in `libs/`, apart from `error_prone_annotations`, a compile-time annotation library.
+- `libs/` also holds `commons-codec` 1.19.0, which that graph does not list, and `kroxylicious-kafka-message-tools` 0.25.0, the same JAR the distribution bundles. The check script found no other duplicated class.
+- An image built from the distribution starts, loads the plugin, initializes the `ClaimCheck` filter, serves the virtual cluster, and answers `/livez` with 200 in about four seconds. With the mapping file missing, startup fails and the plugin's own `MappingSourceException` is the cause. The same proxy image without the plugin logs the same Micrometer duplicate-gauge warning, so that warning is not the plugin's.
+
+Not verified:
+
+- **A produce and fetch through the proxy.** The run above had no Kafka broker and no object store behind it, so the AWS client was never built under the proxy's Netty transports, epoll on Linux, and no record was offloaded. The kind environment must show that.
+- **amd64.** Only the arm64 image was run.
 - **The Alpha status of `classpath-plugins/`.** If the feature changes, the fallback is to put the same JARs on the proxy's classpath directly.
 
 The 0.25.0 Proxy Guide describes registering Micrometer metrics on the global registry ([Using Micrometer with filters](https://kroxylicious.io/documentation/0.25.0/html/kroxylicious-proxy/)). This decision does not use it, and that text has not been verified against the API.

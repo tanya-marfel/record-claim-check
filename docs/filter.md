@@ -200,6 +200,8 @@ Broker-side checks see the envelope too. A topic with broker-side schema validat
 
 ## Operator notes
 
+Install the plugin by unzipping `record-claim-check-plugin.zip`, built by `./gradlew pluginZip`, into the proxy's `classpath-plugins/` directory. That adds `classpath-plugins/claim-check/`. Alternatively build an image with `deploy/docker/build-image.sh`. Kroxylicious 0.25.0 marks loading plugins from that directory as an Alpha feature that may change or be removed without warning ([ADR 0011](adr/0011-plugin-distribution-layout.md)).
+
 The proxy's own role needs `sts:AssumeRole` and nothing on team buckets. Limit it to roles under a dedicated path:
 
 ```json

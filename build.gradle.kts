@@ -56,12 +56,18 @@ dependencies {
  * the Netty 4.1 that the AWS async HTTP client requests next to the proxy's Netty 4.2, is resolved
  * by classpath order. The set is taken from the dependency graph of kroxylicious-runtime and matched
  * by group and module, never by version. See docs/adr/0011-plugin-distribution-layout.md.
+ *
+ * The proxy image's libs/ directory holds more than that graph: modules listed in
+ * modulesOnlyTheProxyImageSupplies are found by deploy/docker/check-classpath-overlap.sh, which
+ * reports every class that the plugin directory repeats from a different JAR.
  */
+val modulesOnlyTheProxyImageSupplies = setOf("commons-codec:commons-codec")
+
 val proxySuppliedModules: Provider<Set<String>> = providers.provider {
     proxySupplied.incoming.resolutionResult.allComponents
         .mapNotNull { it.moduleVersion }
         .map { "${it.group}:${it.name}" }
-        .toSet()
+        .toSet() + modulesOnlyTheProxyImageSupplies
 }
 
 val proxyNettyVersion: Provider<String> = providers.provider {
