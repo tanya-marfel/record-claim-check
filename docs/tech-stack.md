@@ -75,7 +75,7 @@ Tests must remain deterministic and must never require production AWS credential
 
 ## Target Local and Deployment Stack (Planned)
 
-- **Local end-to-end cluster (manifests written, not yet run):** `kind` (Kubernetes in Docker) with one combined KRaft node, LocalStack for S3 and STS with a lifecycle expiration rule, and the proxy image from `deploy/docker` with ConfigMap-mounted proxy configuration and mappings file. See [deploy/README.md](../deploy/README.md).
+- **Local end-to-end cluster (smoke-tested on arm64):** `kind` (Kubernetes in Docker) with one combined KRaft node, LocalStack for S3 and STS with a lifecycle expiration rule, and the proxy image from `deploy/docker` with ConfigMap-mounted proxy configuration and mappings file. See [deploy/README.md](../deploy/README.md).
 
 | Image | Version | Role |
 | --- | --- | --- |

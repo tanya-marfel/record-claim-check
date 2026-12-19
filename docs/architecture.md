@@ -213,7 +213,7 @@ External implementations plug into Kroxylicious via `java.util.ServiceLoader`, `
 
 ### Distribution
 
-The plugin reaches the proxy as one directory, `classpath-plugins/claim-check/`, holding the plugin JAR and the libraries the proxy does not supply. Every plugin shares the proxy's classpath, so a library the proxy already brings is left out, and the Netty modules the AWS client needs beyond what the proxy supplies are bundled at the proxy's Netty version ([ADR 0011](adr/0011-plugin-distribution-layout.md)). `./gradlew pluginZip` builds it and `PluginDistributionTest` checks it. `deploy/docker` layers it onto the Kroxylicious 0.25.0 proxy image. Run locally on its own, that image loads the plugin and starts the filter. A produce and fetch through a real proxy has not yet been run; the kind environment in `deploy/kind` is for that ([deploy/README.md](../deploy/README.md)).
+The plugin reaches the proxy as one directory, `classpath-plugins/claim-check/`, holding the plugin JAR and the libraries the proxy does not supply. Every plugin shares the proxy's classpath, so a library the proxy already brings is left out, and the Netty modules the AWS client needs beyond what the proxy supplies are bundled at the proxy's Netty version ([ADR 0011](adr/0011-plugin-distribution-layout.md)). `./gradlew pluginZip` builds it and `PluginDistributionTest` checks it. `deploy/docker` layers it onto the Kroxylicious 0.25.0 proxy image. In the kind environment in `deploy/kind`, a produce and fetch through that real proxy offloads and restores values ([deploy/README.md](../deploy/README.md)). Failure behavior has not yet been exercised there.
 
 ## Concurrency, Reloading, and Lifecycle
 

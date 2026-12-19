@@ -44,10 +44,11 @@ Checked against `quay.io/kroxylicious/proxy:0.25.0` (arm64) on 2026-12-19:
 - Every module in `kroxylicious-runtime`'s resolved graph appears in `libs/`, apart from `error_prone_annotations`, a compile-time annotation library.
 - `libs/` also holds `commons-codec` 1.19.0, which that graph does not list, and `kroxylicious-kafka-message-tools` 0.25.0, the same JAR the distribution bundles. The check script found no other duplicated class.
 - An image built from the distribution starts, loads the plugin, initializes the `ClaimCheck` filter, serves the virtual cluster, and answers `/livez` with 200 in about four seconds. With the mapping file missing, startup fails and the plugin's own `MappingSourceException` is the cause. The same proxy image without the plugin logs the same Micrometer duplicate-gauge warning, so that warning is not the plugin's.
+- In a kind cluster built from `deploy/kind`, the proxy image ran beside a single-node Kafka and LocalStack. Through the proxy, three values of 1,024, 1,025, and 5,000 bytes with a 1,024-byte threshold were produced and read back unchanged. The broker held two `KRC1` envelopes and the 1,024-byte value inline, and the bucket held exactly the two offloaded values under their SHA-256 keys. The AWS client was built and used inside the real proxy on arm64 Linux, and `deploy/kind/smoke.sh` repeats the check.
 
 Not verified:
 
-- **A produce and fetch through the proxy.** The run above had no Kafka broker and no object store behind it, so the AWS client was never built under the proxy's Netty transports, epoll on Linux, and no record was offloaded. The kind environment must show that.
+- **Failure behavior and first-use cost in the real proxy.** Store failures, a missing object, and the time to build the first client under a CPU limit were not exercised there, and which Netty transport the AWS client used is not known.
 - **amd64.** Only the arm64 image was run.
 - **The Alpha status of `classpath-plugins/`.** If the feature changes, the fallback is to put the same JARs on the proxy's classpath directly.
 

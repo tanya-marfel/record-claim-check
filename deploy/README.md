@@ -5,7 +5,7 @@ This directory builds a Kroxylicious proxy image that carries the claim-check pl
 ## Status
 
 - The image builds from the plugin distribution ([ADR 0011](../docs/adr/0011-plugin-distribution-layout.md)). Run locally against a proxy configuration, it starts, loads the plugin, initializes the `ClaimCheck` filter, and answers `/livez`.
-- The kind manifests render, but they have **not** been applied to a cluster. The Kafka, LocalStack, and proxy deployments, and a produce and fetch through the proxy, are not yet verified. The end-to-end run is the next step.
+- The kind environment comes up on Docker Desktop (arm64): the three deployments become ready without restarts and `smoke.sh` passes. It produces three values through the proxy, reads them back through the proxy and straight from the broker, and checks the bucket. Store failures, a missing object, mapping reload, and start-up measurements under the CPU limit are not yet exercised, and only arm64 has been run.
 
 ## Prerequisites
 
@@ -33,6 +33,14 @@ deploy/kind/down.sh
 ```
 
 `up.sh` creates the `claim-check` cluster if it is missing, builds the image, loads it and the two dependency images into the node, applies `deploy/kind`, and waits for the three deployments. `down.sh` deletes the cluster.
+
+Check the environment with a produce and fetch through the proxy:
+
+```sh
+deploy/kind/smoke.sh
+```
+
+It writes three values to a new `orders.smoke.<time>` topic through the proxy: 1,024 bytes, which is the threshold and stays in the record, then 1,025 and 5,000 bytes. It passes only if the proxy returns all three unchanged, the broker holds two `KRC1` envelopes and the 1,024-byte value, and the bucket holds exactly the two offloaded values under `claim-checks/<topic>/<sha256>`.
 
 The scripts write their own kubeconfig to `build/kind/kubeconfig` and always pass it and the `kind-claim-check` context to `kubectl`. They never read or change your default kubeconfig. To inspect the cluster yourself:
 
