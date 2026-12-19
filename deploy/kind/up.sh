@@ -3,12 +3,21 @@ set -eu
 
 repository_root=$(cd "$(dirname "$0")/../.." && pwd)
 cluster=${CLUSTER_NAME:-claim-check}
-image=${IMAGE:-claim-check-proxy:dev}
 namespace=claim-check
 
 KUBECONFIG=${KUBECONFIG_FILE:-$repository_root/build/kind/kubeconfig}
 export KUBECONFIG
 mkdir -p "$(dirname "$KUBECONFIG")"
+
+rendered_images() {
+    kubectl kustomize "$repository_root/deploy/kind" | awk '$1 == "image:" { print $2 }'
+}
+
+proxy_image=$(rendered_images | grep -E '^claim-check-proxy:') ||
+    {
+        echo "deploy/kind does not reference a claim-check-proxy image" >&2
+        exit 1
+    }
 
 cluster_exists() {
     kind get clusters | grep -qx "$cluster"
@@ -24,7 +33,7 @@ cluster_kubectl() {
 }
 
 dependency_images() {
-    kubectl kustomize "$repository_root/deploy/kind" | awk '$1 == "image:" { print $2 }' | grep -vx "$image"
+    rendered_images | grep -vx "$proxy_image"
 }
 
 load_dependency_images() {
@@ -34,8 +43,8 @@ load_dependency_images() {
     done
 }
 
-"$repository_root/deploy/docker/build-image.sh" "$image"
-kind load docker-image "$image" --name "$cluster"
+"$repository_root/deploy/docker/build-image.sh" "$proxy_image"
+kind load docker-image "$proxy_image" --name "$cluster"
 load_dependency_images
 
 cluster_kubectl apply --kustomize "$repository_root/deploy/kind"

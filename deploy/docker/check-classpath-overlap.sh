@@ -16,14 +16,27 @@ trap cleanup EXIT
 
 list_classes() {
     for jar in "$1"/*.jar; do
-        unzip -Z1 "$jar" | awk -v jar="$(basename "$jar")" \
+        [ -f "$jar" ] || {
+            echo "No JAR found at $jar" >&2
+            return 1
+        }
+        entries=$(unzip -Z1 "$jar") || {
+            echo "Cannot list the entries of $jar" >&2
+            return 1
+        }
+        printf '%s\n' "$entries" | awk -v jar="$(basename "$jar")" \
             '/\.class$/ && !/^META-INF\// && $0 != "module-info.class" { print $0 "\t" jar }'
     done
 }
 
+sorted_class_list() {
+    list_classes "$1" >"$2.unsorted"
+    sort "$2.unsorted" >"$2"
+}
+
 docker cp "$container:$proxy_libraries/." "$work_directory/libs" >/dev/null
-list_classes "$plugin_directory" | sort >"$work_directory/plugin-classes.tsv"
-list_classes "$work_directory/libs" | sort >"$work_directory/proxy-classes.tsv"
+sorted_class_list "$plugin_directory" "$work_directory/plugin-classes.tsv"
+sorted_class_list "$work_directory/libs" "$work_directory/proxy-classes.tsv"
 
 join -t "$(printf '\t')" -j 1 "$work_directory/plugin-classes.tsv" "$work_directory/proxy-classes.tsv" |
     awk -F '\t' '$2 != $3 { duplicates[$2 " shadows or is shadowed by " $3]++ }

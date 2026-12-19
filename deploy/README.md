@@ -25,6 +25,8 @@ Check that the plugin directory repeats no class that the proxy image already su
 deploy/docker/check-classpath-overlap.sh quay.io/kroxylicious/proxy:0.25.0
 ```
 
+The check exits non-zero, and does not print its success line, if any JAR in the plugin directory or in the image cannot be listed, or if the plugin directory holds no JAR.
+
 ## Run in kind
 
 ```sh
@@ -32,7 +34,7 @@ deploy/kind/up.sh
 deploy/kind/down.sh
 ```
 
-`up.sh` creates the `claim-check` cluster if it is missing, builds the image, loads it and the two dependency images into the node, applies `deploy/kind`, and waits for the three deployments. `down.sh` deletes the cluster.
+`up.sh` creates the `claim-check` cluster if it is missing, builds the image, loads it and the two dependency images into the node, applies `deploy/kind`, and waits for the three deployments. It takes the proxy image from the rendered manifests, so changing the image means changing `claim-check-proxy.yaml`, and it stops before creating a cluster if the manifests name no `claim-check-proxy` image. `down.sh` deletes the cluster.
 
 Check the environment with a produce and fetch through the proxy:
 

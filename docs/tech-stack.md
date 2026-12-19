@@ -71,7 +71,7 @@ Per [ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md), the core 
 | `org.apache.kafka:kafka_2.13` | `4.3.1` | `testRuntimeOnly` | Provides the in-VM KRaft Kafka broker for `InVMKafkaCluster` integration tests (`ClaimCheckFilterIntegrationTest`) without Docker |
 | `org.testcontainers:testcontainers` | `2.0.5` (transitive via integration test support) | `testImplementation` | Runs the disposable LocalStack container (`localstack/localstack:4.9`) behind `S3StoreIntegrationTest`; the core module is used directly, with no LocalStack module dependency |
 
-Tests must remain deterministic and must never require production AWS credentials or a personal AWS account. `S3StoreIntegrationTest` targets a disposable LocalStack container with static test credentials and is skipped when no Docker daemon is reachable, so `./gradlew check` passes with or without Docker.
+Tests must remain deterministic and must never require production AWS credentials or a personal AWS account. `S3StoreIntegrationTest` targets a disposable LocalStack container with static test credentials and is skipped when no Docker daemon is reachable, so `./gradlew check` passes with or without Docker. `DeployScriptsTest` runs the scripts under `deploy/` against stand-in `docker`, `kind`, and `kubectl` commands, so it needs neither Docker nor a cluster, only `sh`, `unzip`, `join`, and `awk`, and is skipped on Windows, where those POSIX shell scripts do not run.
 
 ## Target Local and Deployment Stack (Planned)
 

@@ -126,4 +126,6 @@ tasks.named<Test>("test") {
     systemProperty("claimcheck.pluginDirectory", pluginDirectory.get().asFile.path)
     systemProperty("claimcheck.pluginZip", pluginZip.get().archiveFile.get().asFile.path)
     systemProperty("claimcheck.pluginName", pluginName)
+    systemProperty("claimcheck.deployDirectory", layout.projectDirectory.dir("deploy").asFile.path)
+    inputs.dir("deploy").withPropertyName("deployDirectory").withPathSensitivity(PathSensitivity.RELATIVE)
 }
