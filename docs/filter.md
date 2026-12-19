@@ -275,3 +275,4 @@ Before the proxy takes production traffic, review two accepted risks against you
 - [Team-owned storage mappings](adr/0008-team-owned-storage-mappings.md)
 - [Assume one role per storage mapping](adr/0009-assume-one-role-per-storage-mapping.md)
 - [Pluggable mapping source and object store](adr/0010-pluggable-mapping-source-and-object-store.md)
+- [Plugin distribution layout](adr/0011-plugin-distribution-layout.md)

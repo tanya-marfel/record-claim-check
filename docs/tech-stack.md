@@ -28,7 +28,7 @@ Conventions:
 
 ### Dependency Scoping for Proxy Libraries
 
-Kroxylicious loads filter plugins into a proxy runtime that already supplies `kroxylicious-api`, `kafka-clients`, Jackson/YAML (`2.22.3`), and SLF4J, so those remain `compileOnly`. `kroxylicious-kafka-message-tools` is not included transitively by `kroxylicious-runtime:0.25.0`, so it is declared `implementation`. The AWS SDK modules, including both HTTP clients, are `implementation` because the proxy runtime does not supply them. Packaging and plugin distribution layout (for `classpath-plugins/` and AWS SDK bundling) will be finalized in the plugin-packaging step.
+Kroxylicious loads filter plugins into a proxy runtime that already supplies `kroxylicious-api`, `kafka-clients`, Jackson/YAML (`2.22.3`), and SLF4J, so those remain `compileOnly`. `kroxylicious-kafka-message-tools` is not included transitively by `kroxylicious-runtime:0.25.0`, so it is declared `implementation`. The AWS SDK modules, including both HTTP clients, are `implementation` because the proxy runtime does not supply them. How these scopes become a plugin distribution is described under [Plugin Distribution](#plugin-distribution).
 
 ## Cloud Storage and IAM Dependencies
 
@@ -40,6 +40,19 @@ Kroxylicious loads filter plugins into a proxy runtime that already supplies `kr
 | `software.amazon.awssdk:netty-nio-client` | `2.33.0` (BOM) | `implementation` | Async HTTP client backing `S3AsyncClient`; `software.amazon.awssdk:s3` does not bring it transitively, and without it the async client fails to build ([ADR 0007](adr/0007-shared-nonblocking-object-store.md)) |
 | `org.reactivestreams:reactive-streams` | `1.0.4` | `implementation` | Subscriber and Subscription types for the SDK's streaming response API; the store subscribes to `GetObject` response bodies itself so a download can be bounded and cancelled while it arrives ([ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md)) |
 | `software.amazon.awssdk:url-connection-client` | `2.33.0` (BOM) | `implementation` | Sync HTTP client for the `StsClient` that `StsAssumeRoleCredentialsProvider` refreshes credentials with; that refresh runs on the store's own executor, never on a filter thread ([ADR 0009](adr/0009-assume-one-role-per-storage-mapping.md)) |
+
+## Plugin Distribution
+
+The proxy loads a third-party plugin from `classpath-plugins/<plugin-name>/` onto a classpath it shares with every other plugin, without classloader isolation ([ADR 0011](adr/0011-plugin-distribution-layout.md)). Two Gradle tasks build what goes there:
+
+| Task | Output | Purpose |
+| --- | --- | --- |
+| `assemblePluginDirectory` | `build/plugin/claim-check/` | The plugin JAR plus the libraries on `runtimeClasspath` that the proxy does not supply |
+| `pluginZip` | `build/distributions/record-claim-check-plugin.zip` | The same directory under one top-level `claim-check/` directory, ready to unzip into `classpath-plugins/`; also part of `assemble` |
+
+- **Proxy-supplied libraries are excluded.** The build-only `proxySupplied` configuration holds `kroxylicious-runtime`, and a library whose group and module appear in its dependency graph, at any version, is left out of the distribution. `kroxylicious-kafka-message-tools` is bundled because that graph does not contain it.
+- **Netty is pinned.** Every `io.netty` module on `runtimeClasspath` and `testRuntimeClasspath` is forced to the `netty-common` version in the proxy's graph (4.2.18.Final with Kroxylicious 0.25.0). Modules the proxy does not supply but the AWS async HTTP client needs, such as `netty-codec-http2`, are bundled at that version.
+- **Verification:** `PluginDistributionTest` runs in `./gradlew check` against the directory and zip that these tasks build.
 
 ### No Kubernetes Dependency in Core
 
@@ -71,3 +84,4 @@ When upgrading `kroxylicious` or `kafka-clients` in `gradle/libs.versions.toml`:
 1. Re-verify Kafka Java producer/consumer handling of `REQUEST_TIMED_OUT`, `MESSAGE_TOO_LARGE`, `UNKNOWN_SERVER_ERROR`, and `CORRUPT_MESSAGE` ([ADR 0004](adr/0004-fail-closed-on-storage-errors.md)).
 2. Keep `jackson-dataformat-yaml` aligned with the Jackson version provided by `kroxylicious-runtime`.
 3. Re-run `./gradlew check` and verify plugin discovery (`FileMappingSourceTest`) and `RecordStream` compatibility.
+4. Confirm that `PluginDistributionTest` passes and that the Netty version the proxy supplies still works with the AWS async HTTP client in the LocalStack suite ([ADR 0011](adr/0011-plugin-distribution-layout.md)).

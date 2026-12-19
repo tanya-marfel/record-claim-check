@@ -1,3 +1,5 @@
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+
 plugins {
     `java-library`
 }
@@ -36,6 +38,86 @@ java {
     }
 }
 
+val pluginName = "claim-check"
+
+val proxySupplied = configurations.create("proxySupplied") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+}
+
+dependencies {
+    proxySupplied(platform(libs.kroxylicious.bom))
+    proxySupplied(libs.kroxylicious.runtime)
+}
+
+/**
+ * The proxy loads every plugin onto its own classpath without classloader isolation, so a library
+ * that the proxy already supplies must not be bundled: a second copy at another version, such as
+ * the Netty 4.1 that the AWS async HTTP client requests next to the proxy's Netty 4.2, is resolved
+ * by classpath order. The set is taken from the dependency graph of kroxylicious-runtime and matched
+ * by group and module, never by version. See docs/adr/0011-plugin-distribution-layout.md.
+ */
+val proxySuppliedModules: Provider<Set<String>> = providers.provider {
+    proxySupplied.incoming.resolutionResult.allComponents
+        .mapNotNull { it.moduleVersion }
+        .map { "${it.group}:${it.name}" }
+        .toSet()
+}
+
+val proxyNettyVersion: Provider<String> = providers.provider {
+    proxySupplied.incoming.resolutionResult.allComponents
+        .mapNotNull { it.moduleVersion }
+        .first { it.group == "io.netty" && it.name == "netty-common" }
+        .version
+}
+
+listOf(configurations.runtimeClasspath, configurations.testRuntimeClasspath).forEach { classpath ->
+    classpath.configure {
+        resolutionStrategy.eachDependency {
+            if (requested.group == "io.netty") {
+                useVersion(proxyNettyVersion.get())
+                because("the proxy supplies Netty and the plugin shares its classpath")
+            }
+        }
+    }
+}
+
+val pluginLibraries = configurations.runtimeClasspath.map { classpath ->
+    classpath.incoming.artifactView {
+        componentFilter { component ->
+            component !is ModuleComponentIdentifier ||
+                "${component.group}:${component.module}" !in proxySuppliedModules.get()
+        }
+    }.files
+}
+
+val pluginDirectory = layout.buildDirectory.dir("plugin/$pluginName")
+
+val assemblePluginDirectory = tasks.register<Sync>("assemblePluginDirectory") {
+    group = "distribution"
+    description = "Assembles the plugin JAR and the libraries the proxy does not supply into one directory."
+    from(tasks.jar)
+    from(pluginLibraries)
+    into(pluginDirectory)
+}
+
+val pluginZip = tasks.register<Zip>("pluginZip") {
+    group = "distribution"
+    description = "Packages the plugin directory so that unzipping it into classpath-plugins/ installs the plugin."
+    archiveClassifier = "plugin"
+    from(assemblePluginDirectory) {
+        into(pluginName)
+    }
+}
+
+tasks.assemble {
+    dependsOn(pluginZip)
+}
+
 tasks.named<Test>("test") {
     useJUnitPlatform()
+    dependsOn(assemblePluginDirectory, pluginZip)
+    systemProperty("claimcheck.pluginDirectory", pluginDirectory.get().asFile.path)
+    systemProperty("claimcheck.pluginZip", pluginZip.get().archiveFile.get().asFile.path)
+    systemProperty("claimcheck.pluginName", pluginName)
 }
