@@ -71,11 +71,11 @@ Per [ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md), the core 
 | `org.apache.kafka:kafka_2.13` | `4.3.1` | `testRuntimeOnly` | Provides the in-VM KRaft Kafka broker for `InVMKafkaCluster` integration tests (`ClaimCheckFilterIntegrationTest`) without Docker |
 | `org.testcontainers:testcontainers` | `2.0.5` (transitive via integration test support) | `testImplementation` | Runs the disposable LocalStack container (`localstack/localstack:4.9`) behind `S3StoreIntegrationTest`; the core module is used directly, with no LocalStack module dependency |
 
-Tests must remain deterministic and must never require production AWS credentials or a personal AWS account. `S3StoreIntegrationTest` targets a disposable LocalStack container with static test credentials and is skipped when no Docker daemon is reachable, so `./gradlew check` passes with or without Docker. `DeployScriptsTest` runs the scripts under `deploy/` against stand-in `docker`, `kind`, and `kubectl` commands, so it needs neither Docker nor a cluster, only `sh`, `unzip`, `join`, and `awk`, and is skipped on Windows, where those POSIX shell scripts do not run.
+Tests must remain deterministic and must never require production AWS credentials or a personal AWS account. `S3StoreIntegrationTest` targets a disposable LocalStack container with static test credentials and is skipped when no Docker daemon is reachable, so `./gradlew check` passes with or without Docker. `DeployScriptsTest` runs the scripts under `deploy/` against stand-in `docker`, `kind`, and `kubectl` commands, so it needs neither Docker nor a cluster, only `sh`, `unzip`, `join`, and `awk`, and is skipped on Windows, where those POSIX shell scripts do not run. The classes tagged `kind-e2e` (`io.github.tm.claimcheck.e2e`) need the kind cluster from `deploy/kind/up.sh`: `check` leaves them out, and `./gradlew e2eKind` runs only them with the same Kafka clients, through `kubectl port-forward` and the private kubeconfig.
 
 ## Target Local and Deployment Stack (Planned)
 
-- **Local end-to-end cluster (smoke-tested on arm64):** `kind` (Kubernetes in Docker) with one combined KRaft node, LocalStack for S3 and STS with a lifecycle expiration rule, and the proxy image from `deploy/docker` with ConfigMap-mounted proxy configuration and mappings file. See [deploy/README.md](../deploy/README.md).
+- **Local end-to-end cluster (smoke test and `e2eKind` scenarios pass on arm64):** `kind` (Kubernetes in Docker) with one combined KRaft node, LocalStack for S3 and STS with a lifecycle expiration rule, and the proxy image from `deploy/docker` with ConfigMap-mounted proxy configuration and mappings file. See [deploy/README.md](../deploy/README.md).
 
 | Image | Version | Role |
 | --- | --- | --- |

@@ -5,7 +5,8 @@ This directory builds a Kroxylicious proxy image that carries the claim-check pl
 ## Status
 
 - The image builds from the plugin distribution ([ADR 0011](../docs/adr/0011-plugin-distribution-layout.md)). Run locally against a proxy configuration, it starts, loads the plugin, initializes the `ClaimCheck` filter, and answers `/livez`.
-- The kind environment comes up on Docker Desktop (arm64): the three deployments become ready without restarts and `smoke.sh` passes. It produces three values through the proxy, reads them back through the proxy and straight from the broker, and checks the bucket. Store failures, a missing object, mapping reload, and start-up measurements under the CPU limit are not yet exercised, and only arm64 has been run.
+- The kind environment comes up on Docker Desktop (arm64): the three deployments become ready without restarts and `smoke.sh` passes. It produces three values through the proxy, reads them back through the proxy and straight from the broker, and checks the bucket.
+- `./gradlew e2eKind` runs the end-to-end scenarios against it with real Kafka clients: round trips, boundaries, an unavailable store, a missing, altered, or truncated object, untrusted references, and a mapping reload. They pass on arm64, which is the only architecture run. Start-up and shutdown costs under the CPU limit are not measured or asserted.
 
 ## Prerequisites
 
@@ -43,6 +44,28 @@ deploy/kind/smoke.sh
 ```
 
 It writes three values to a new `orders.smoke.<time>` topic through the proxy: 1,024 bytes, which is the threshold and stays in the record, then 1,025 and 5,000 bytes. It passes only if the proxy returns all three unchanged, the broker holds two `KRC1` envelopes and the 1,024-byte value, and the bucket holds exactly the two offloaded values under `claim-checks/<topic>/<sha256>`.
+
+## End-to-end scenarios
+
+With the cluster from `up.sh` running:
+
+```sh
+./gradlew e2eKind
+```
+
+The task runs the test classes tagged `kind-e2e`. `./gradlew check` leaves them out, and `e2eKind` is not part of it. Add `--tests '*StoreFailureKindE2eTest'` to run one class. The scenarios use the Kafka Java clients, so a clean run needs `kubectl` on the `PATH` and the local ports 9092 and 9192 to 9195 free.
+
+Inside the cluster the proxy advertises `claim-check-proxy:<port>` and the broker `kafka:9092`. The task starts `kubectl port-forward` for both, through the private kubeconfig, and starts the test JVM with `-Djdk.net.hosts.file=deploy/kind/e2e.hosts`, which resolves those two names to `127.0.0.1`. The tests refuse any context that does not start with `kind-`. `CLUSTER_NAME` and `KUBECONFIG_FILE` change the cluster and kubeconfig, as for the scripts.
+
+| Class | Scenarios |
+| --- | --- |
+| `ClaimCheckKindE2eTest` | A 5 MiB value restored through the proxy while the broker holds only an envelope and the bucket holds the object. A value of exactly the threshold, an empty value, and a tombstone stay in the record. Key, headers, and timestamp survive. Identical values share one object. One hundred records of mixed sizes come back intact and in order. |
+| `StoreFailureKindE2eTest` | A missing, altered, or truncated object fails the consumer with a corrupt-message error, and an envelope that is malformed or names an unknown storage ID is never returned. With LocalStack stopped, a produce times out and leaves nothing on the broker, and a consumer retries without an application error and receives the value after the store returns. After each failure the proxy log holds no payload and no digest. |
+| `MappingReloadKindE2eTest` | A changed ConfigMap takes effect without a restart, an invalid one is reported and the last good mappings stay in force, and restoring the original takes effect again. |
+
+The failure scenarios scale the `localstack` deployment to zero and back, and the reload scenario edits the `claim-check-mappings` ConfigMap and puts it back. LocalStack keeps nothing across a restart, so objects stored before such a scenario are gone afterwards, and the scenarios put back the objects they need. A run that is killed part-way can leave LocalStack scaled to zero or the mapping edited. Applying the manifests again restores both: `deploy/kind/up.sh` does it, or `kubectl --kubeconfig build/kind/kubeconfig --context kind-claim-check apply --kustomize deploy/kind` does it alone. Kubernetes projects a changed ConfigMap into a pod after a delay of up to about a minute, so the reload scenario takes a few minutes.
+
+The scenarios exercise a successful offload, restore, and failure handling in the real proxy, image, and cluster. They do not stand in for a deployment review: the `kind` cluster has one CPU-limited proxy, a plaintext emulator, and no real network.
 
 The scripts write their own kubeconfig to `build/kind/kubeconfig` and always pass it and the `kind-claim-check` context to `kubectl`. They never read or change your default kubeconfig. To inspect the cluster yourself:
 
