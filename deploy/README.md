@@ -6,7 +6,7 @@ This directory builds a Kroxylicious proxy image that carries the claim-check pl
 
 - The image builds from the plugin distribution ([ADR 0011](../docs/adr/0011-plugin-distribution-layout.md)). Run locally against a proxy configuration, it starts, loads the plugin, initializes the `ClaimCheck` filter, and answers `/livez`.
 - The kind environment comes up on Docker Desktop (arm64): the three deployments become ready without restarts and `smoke.sh` passes. It produces three values through the proxy, reads them back through the proxy and straight from the broker, and checks the bucket.
-- `./gradlew e2eKind` runs the end-to-end scenarios against it with real Kafka clients: round trips, boundaries, an unavailable store, a missing, altered, or truncated object, untrusted references, and a mapping reload. They pass on arm64, which is the only architecture run. Start-up and shutdown costs under the CPU limit are not measured or asserted.
+- `./gradlew e2eKind` runs the end-to-end scenarios against it with real Kafka clients: round trips, boundaries, an unavailable store, a missing, altered, or truncated object, untrusted references, and a mapping reload. They pass on arm64, which is the only architecture run. Start-up and shutdown costs under the CPU limit are not asserted: [the measurement runbook](../docs/guides/measuring-accepted-risks.md) describes how to capture them.
 
 ## Prerequisites
 
@@ -65,7 +65,7 @@ Inside the cluster the proxy advertises `claim-check-proxy:<port>` and the broke
 
 The failure scenarios scale the `localstack` deployment to zero and back, and the reload scenario edits the `claim-check-mappings` ConfigMap and puts it back. LocalStack keeps nothing across a restart, so objects stored before such a scenario are gone afterwards, and the scenarios put back the objects they need. A run that is killed part-way can leave LocalStack scaled to zero or the mapping edited. Applying the manifests again restores both: `deploy/kind/up.sh` does it, or `kubectl --kubeconfig build/kind/kubeconfig --context kind-claim-check apply --kustomize deploy/kind` does it alone. Kubernetes projects a changed ConfigMap into a pod after a delay of up to about a minute, so the reload scenario takes a few minutes.
 
-The scenarios exercise a successful offload, restore, and failure handling in the real proxy, image, and cluster. They do not stand in for a deployment review: the `kind` cluster has one CPU-limited proxy, a plaintext emulator, and no real network.
+The scenarios exercise a successful offload, restore, and failure handling in the real proxy, image, and cluster. To measure what the first use of a region and a shutdown cost under the proxy's CPU limit, run `deploy/kind/measure-first-use.sh`, which restarts the proxy several times and prints the latency of the first large produce, the wait of other connections meanwhile, and the log lines of the client build. [The runbook](../docs/guides/measuring-accepted-risks.md) explains the columns and how to point the script at another deployment. They do not stand in for a deployment review: the `kind` cluster has one CPU-limited proxy, a plaintext emulator, and no real network.
 
 The scripts write their own kubeconfig to `build/kind/kubeconfig` and always pass it and the `kind-claim-check` context to `kubectl`. They never read or change your default kubeconfig. To inspect the cluster yourself:
 

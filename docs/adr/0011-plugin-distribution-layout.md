@@ -48,7 +48,7 @@ Checked against `quay.io/kroxylicious/proxy:0.25.0` (arm64) on 2026-12-19:
 
 Not verified:
 
-- **First-use and shutdown cost in the real proxy.** The time to build the first client under a CPU limit, and the time to stop, were not measured there, and which Netty transport the AWS client used is not known.
+- **First-use and shutdown cost in a deployment.** [The measurement runbook](../guides/measuring-accepted-risks.md) was rehearsed once in the kind environment, which showed the first client being built on a Netty event loop and other connections waiting for it, but one laptop sample under a one-CPU limit says nothing about a deployment. Which Netty transport the AWS client used is not known.
 - **amd64.** Only the arm64 image was run.
 - **The Alpha status of `classpath-plugins/`.** If the feature changes, the fallback is to put the same JARs on the proxy's classpath directly.
 
