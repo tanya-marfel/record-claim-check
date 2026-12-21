@@ -211,6 +211,10 @@ External implementations plug into Kroxylicious via `java.util.ServiceLoader`, `
 - **Caller-supplied download bound:** `ObjectStore.get(target, objectKey, maxBytes)` carries the envelope's declared `originalSize`. An implementation must apply it while the object is being received and must never buffer more, so an object larger than the record describes cannot exhaust proxy memory before the filter's length and digest check sees it. Exceeding the bound is `Reason.OTHER`, not `NOT_FOUND`: it is a problem with storage, not a record the consumer should be told is corrupt.
 - **Built-in and test plugins:** `FileMappingSource` is registered in `src/main/resources/META-INF/services/io.github.tm.claimcheck.spi.MappingSourceFactory`, parses YAML lists, multi-document streams, or Kubernetes `items:` lists, and watches for changes via bounded content polling (handling Kubernetes ConfigMap symlink swaps). `InMemoryObjectStore` lives exclusively in `src/test` (registered in `src/test/resources/META-INF/services/io.github.tm.claimcheck.spi.ObjectStoreFactory`) so test fault-injection hooks never ship in the production plugin JAR.
 
+### Distribution
+
+The plugin reaches the proxy as one directory, `classpath-plugins/claim-check/`, holding the plugin JAR and the libraries the proxy does not supply. Every plugin shares the proxy's classpath, so a library the proxy already brings is left out, and the Netty modules the AWS client needs beyond what the proxy supplies are bundled at the proxy's Netty version ([ADR 0011](adr/0011-plugin-distribution-layout.md)). `./gradlew pluginZip` builds it and `PluginDistributionTest` checks it. It has not yet been loaded by a real proxy; the container image and Kubernetes end-to-end steps do that.
+
 ## Concurrency, Reloading, and Lifecycle
 
 - **Startup:** `FilterFactory.initialize` creates shared components (`StorageResolver`, `ObjectStore`, caches). `StorageResolver` runs `MappingSource.load()` synchronously so missing or unparseable mapping sources fail proxy startup fast; if initialization fails at any stage, the source is closed immediately. `S3ObjectStore` validates its endpoint configuration at this point, so a malformed endpoint fails startup rather than the first produce.
@@ -248,5 +252,5 @@ Two risks in the S3 store are accepted rather than closed, and the test suites c
 
 - [Target behavior and operator notes](filter.md)
 - [Technology stack and dependencies](tech-stack.md)
-- [Architecture Decision Records (0001-0010)](adr)
+- [Architecture Decision Records (0001-0011)](adr)
 - [Binary arithmetic guide for the envelope codec](guides/binary-arithmetic.md)

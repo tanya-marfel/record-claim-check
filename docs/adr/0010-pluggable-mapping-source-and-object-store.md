@@ -69,4 +69,4 @@ Configuration becomes more verbose, and the plugin names must resolve at proxy s
 
 An implementation's config is read from the proxy configuration file, so it may contain secrets. The filter does not print it, but the proxy's own configuration handling is outside this project.
 
-How a plugin JAR and its dependencies reach the proxy is still open. Loading third-party JARs from a `classpath-plugins` directory was Alpha in the 0.21.0 developer guide, and this must be checked for the Kroxylicious version in use.
+How a plugin JAR and its dependencies reach the proxy was still open when this was accepted. Loading third-party JARs from a `classpath-plugins` directory was Alpha in the 0.21.0 developer guide, and this had to be checked for the Kroxylicious version in use. [ADR 0011](0011-plugin-distribution-layout.md) settles it for 0.25.0.
