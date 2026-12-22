@@ -25,6 +25,8 @@ import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.errors.TimeoutException;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import io.github.tm.claimcheck.envelope.ClaimCheckEnvelope;
 import io.github.tm.claimcheck.envelope.EnvelopeCodec;
@@ -63,49 +65,20 @@ class StoreFailureKindE2eTest {
         cluster = KindEnvironment.shared();
     }
 
-    @Test
-    void aMissingObjectFailsTheConsumerInsteadOfReturningTheEnvelope() throws Exception {
-        String topic = E2eKafka.newTopic("missing-object");
+    @ParameterizedTest(name = "{0}")
+    @EnumSource(ObjectDamage.class)
+    void aDamagedObjectFailsTheConsumerInsteadOfReturningTheValue(ObjectDamage damage) throws Exception {
+        String topic = E2eKafka.newTopic(damage.topicPurpose);
         byte[] value = E2eKafka.payload(3000);
         E2eKafka.send(topic, "k".getBytes(UTF_8), value);
-        String key = objectKey(topic, value);
-        cluster.deleteObject(key);
+        damage.applyTo(cluster, objectKey(topic, value), value);
 
         try (KafkaConsumer<byte[], byte[]> consumer = E2eKafka.consumer(PROXY_BOOTSTRAP, topic)) {
             KafkaException failure = assertThrows(KafkaException.class, () -> E2eKafka.pollUntil(consumer, 1, READ_TIMEOUT),
-                    "a record whose object is missing must not be returned");
+                    damage.reasonItMustNotBeReturned);
             assertReportsACorruptRecordWithoutNamingTheObject(failure, topic, value);
         }
         cluster.assertProxyLogsDoNotExpose(value);
-    }
-
-    @Test
-    void anObjectWithDifferentContentOfTheSameSizeFailsTheConsumer() throws Exception {
-        String topic = E2eKafka.newTopic("wrong-content");
-        byte[] value = E2eKafka.payload(3000);
-        E2eKafka.send(topic, "k".getBytes(UTF_8), value);
-        cluster.putObject(objectKey(topic, value), E2eKafka.filled(value.length, 'x'));
-
-        try (KafkaConsumer<byte[], byte[]> consumer = E2eKafka.consumer(PROXY_BOOTSTRAP, topic)) {
-            KafkaException failure = assertThrows(KafkaException.class, () -> E2eKafka.pollUntil(consumer, 1, READ_TIMEOUT),
-                    "an object that fails the digest check must not be returned");
-            assertReportsACorruptRecordWithoutNamingTheObject(failure, topic, value);
-        }
-        cluster.assertProxyLogsDoNotExpose(value);
-    }
-
-    @Test
-    void aTruncatedObjectFailsTheConsumer() throws Exception {
-        String topic = E2eKafka.newTopic("truncated");
-        byte[] value = E2eKafka.payload(3000);
-        E2eKafka.send(topic, "k".getBytes(UTF_8), value);
-        cluster.putObject(objectKey(topic, value), Arrays.copyOf(value, value.length - 1));
-
-        try (KafkaConsumer<byte[], byte[]> consumer = E2eKafka.consumer(PROXY_BOOTSTRAP, topic)) {
-            KafkaException failure = assertThrows(KafkaException.class, () -> E2eKafka.pollUntil(consumer, 1, READ_TIMEOUT),
-                    "an object smaller than its envelope declares must not be returned");
-            assertReportsACorruptRecordWithoutNamingTheObject(failure, topic, value);
-        }
     }
 
     @Test
@@ -199,5 +172,44 @@ class StoreFailureKindE2eTest {
         assertFalse(message.contains(KindEnvironment.KEY_PREFIX), "the error must not carry the object key");
         assertFalse(message.contains(KindEnvironment.BUCKET), "the error must not name the bucket");
         assertFalse(message.contains(topic + "/"), "the error must not carry the object key");
+    }
+
+    private enum ObjectDamage {
+        MISSING("a missing object", "missing-object", "a record whose object is missing must not be returned") {
+            @Override
+            void applyTo(KindEnvironment cluster, String key, byte[] value) throws Exception {
+                cluster.deleteObject(key);
+            }
+        },
+        DIFFERENT_CONTENT_OF_THE_SAME_SIZE("an object with different content of the same size", "wrong-content",
+                "an object that fails the digest check must not be returned") {
+            @Override
+            void applyTo(KindEnvironment cluster, String key, byte[] value) throws Exception {
+                cluster.putObject(key, E2eKafka.filled(value.length, 'x'));
+            }
+        },
+        TRUNCATED("a truncated object", "truncated", "an object smaller than its envelope declares must not be returned") {
+            @Override
+            void applyTo(KindEnvironment cluster, String key, byte[] value) throws Exception {
+                cluster.putObject(key, Arrays.copyOf(value, value.length - 1));
+            }
+        };
+
+        private final String description;
+        private final String topicPurpose;
+        private final String reasonItMustNotBeReturned;
+
+        ObjectDamage(String description, String topicPurpose, String reasonItMustNotBeReturned) {
+            this.description = description;
+            this.topicPurpose = topicPurpose;
+            this.reasonItMustNotBeReturned = reasonItMustNotBeReturned;
+        }
+
+        abstract void applyTo(KindEnvironment cluster, String key, byte[] value) throws Exception;
+
+        @Override
+        public String toString() {
+            return description;
+        }
     }
 }
