@@ -18,19 +18,19 @@ Every number below depends on the CPU limit, the node, the network path to the o
 - Use the proxy's production CPU and memory limits, the production image, and a copy of the production mappings. Without the limits, the stall is hidden.
 - Use a pod that has the Kafka command-line tools at `/opt/kafka/bin`, plus `sh`, `awk`, and `date`, and a network path to the proxy and to the brokers. The `kafka` pod in `deploy/kind` is one; so is any pod running the `apache/kafka` image.
 - Choose a topic pattern that a mapping covers, and two value sizes: one below the mapping's `thresholdBytes` and one above it.
+- Pass an explicit kubeconfig, context, and namespace to every command, so that none of them reaches whatever cluster your shell currently points at. Every example below uses a `k` function for that. Set the three variables to yours first; the function refuses to run while one of them is unset or empty.
+
+  ```sh
+  k() { kubectl --kubeconfig "${KUBECONFIG_FILE:?set KUBECONFIG_FILE}" --context "${CONTEXT:?set CONTEXT}" --namespace "${NAMESPACE:?set NAMESPACE}" "$@"; }
+  ```
 - The proxy writes the client-build lines at INFO. Its default logging is WARN for `io.github.tm`, so set `KROXYLICIOUS_ROOT_LOG_LEVEL=INFO` on the deployment while you measure, and remove it afterwards:
 
   ```sh
-  kubectl set env deployment/claim-check-proxy KROXYLICIOUS_ROOT_LOG_LEVEL=INFO
-  kubectl set env deployment/claim-check-proxy KROXYLICIOUS_ROOT_LOG_LEVEL-
+  k set env deployment/claim-check-proxy KROXYLICIOUS_ROOT_LOG_LEVEL=INFO
+  k set env deployment/claim-check-proxy KROXYLICIOUS_ROOT_LOG_LEVEL-
   ```
 
   INFO adds a few log calls to the path, which is small next to what is measured here.
-- Pass an explicit kubeconfig and context to every command. The examples define a `k` function for that; replace the two values with yours.
-
-  ```sh
-  k() { kubectl --kubeconfig "$KUBECONFIG_FILE" --context "$CONTEXT" --namespace "$NAMESPACE" "$@"; }
-  ```
 
 ## First use after a cold start
 
@@ -77,10 +77,20 @@ for pod in $(k get pods -l app.kubernetes.io/name=claim-check-proxy -o name); do
 done
 ```
 
-`regions` is the number of regions first used on that pod, and `providers` the number of role and topic pairs. Each replica builds its own. Compare them with the caps of 32 regions and 512 providers per region. The distinct regions and roles in the mappings are the upper bound for a deployment that uses all of them:
+`regions` is the number of regions first used on that pod, and `providers` the number of credentials providers it built. The filter keeps one provider for each role, external ID, and topic, because the session name that identifies a provider is derived from the topic. Each replica builds its own. Compare the counts with the caps of 32 regions and 512 providers per region.
+
+The mappings bound the regions, because a region is only used if a mapping names it:
 
 ```sh
 k get configmap claim-check-mappings -o jsonpath='{.data.mappings\.yaml}' | grep -E '^ +(region|roleArn):' | sort -u
+```
+
+They do not bound the providers. A region's working set is the number of distinct topics in use that its mappings cover, for each role and external ID, so a single role can pass 512 on its own. Count the distinct sessions a pod built instead. The line does not name the region, so a total below 512 means no region can be over its cap, and a total above it needs the topics split by region:
+
+```sh
+for pod in $(k get pods -l app.kubernetes.io/name=claim-check-proxy -o name); do
+  echo "$pod distinct_sessions=$(k logs "$pod" --since=10m | grep 'Created assume-role credentials provider' | sed 's/.*session=//' | sort -u | wc -l)"
+done
 ```
 
 Then check for rebuilds. Take the same counts over a window long after the restart, while traffic is steady. A count above zero for a region or topic seen before means a cache evicted it and a later request paid the build again, so the working set exceeds the cap. Event-loop stalls recur in that case, and not only after a restart.
