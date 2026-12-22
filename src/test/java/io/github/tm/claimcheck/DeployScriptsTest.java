@@ -47,6 +47,7 @@ import static org.junit.jupiter.api.Assumptions.assumeFalse;
 class DeployScriptsTest {
 
     private static final String SUCCESS_LINE = "No class in";
+    private static final String CLUSTER = "claim-check";
     private static final String PLUGIN = "plugin";
     private static final String PROXY = "proxy";
     private static final Pattern PROXY_IMAGE_IN_MANIFEST = Pattern.compile("image:\\s*(claim-check-proxy:\\S+)");
@@ -134,7 +135,7 @@ class DeployScriptsTest {
         List<String> calls = Files.readAllLines(callsLog);
         assertEquals(0, result.exitCode(), result.output());
         assertTrue(calls.contains("build-image " + proxyImage), calls.toString());
-        assertTrue(calls.contains("kind load docker-image " + proxyImage + " --name claim-check"), calls.toString());
+        assertTrue(calls.contains("kind load docker-image " + proxyImage + " --name " + CLUSTER), calls.toString());
         assertFalse(calls.stream().anyMatch(call -> call.contains("stale-override")), calls.toString());
     }
 
@@ -185,6 +186,7 @@ class DeployScriptsTest {
         List<String> command = new ArrayList<>(List.of("sh", script));
         command.addAll(List.of(arguments));
         ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(outputFile.toFile());
+        builder.environment().put("CLUSTER_NAME", CLUSTER);
         builder.environment().putAll(environment);
         builder.environment().put("PATH", stubBin + File.pathSeparator + System.getenv("PATH"));
         builder.environment().put("CALLS_LOG", callsLog.toString());
