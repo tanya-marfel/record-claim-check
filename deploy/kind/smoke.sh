@@ -10,6 +10,11 @@ topic="orders.smoke.$(date +%s)"
 KUBECONFIG=${KUBECONFIG_FILE:-$repository_root/build/kind/kubeconfig}
 export KUBECONFIG
 
+fail() {
+    echo "FAIL: $*" >&2
+    exit 1
+}
+
 in_cluster() {
     kubectl --kubeconfig "$KUBECONFIG" --context "kind-$cluster" --namespace "$namespace" "$@"
 }
@@ -64,17 +69,20 @@ POD_SCRIPT
 }
 
 expected_objects() {
-    in_cluster exec deploy/localstack -- env TOPIC="$topic" sh -c '
+    listing=$(in_cluster exec deploy/localstack -- env TOPIC="$topic" sh -c '
         for spec in "1025 c" "5000 a"; do
             set -- $spec
             digest=$(head -c "$1" /dev/zero | tr "\0" "$2" | sha256sum | cut -d" " -f1)
             echo "$1 claim-checks/$TOPIC/$digest"
-        done' | sort
+        done') || fail "could not compute the expected object keys in the LocalStack pod"
+    printf '%s\n' "$listing" | sort
 }
 
 stored_objects() {
-    in_cluster exec deploy/localstack -- \
-        awslocal s3 ls "s3://$bucket/claim-checks/$topic/" --recursive | awk '{ print $3, $4 }' | sort
+    listing=$(in_cluster exec deploy/localstack -- \
+        awslocal s3 ls "s3://$bucket/claim-checks/$topic/" --recursive) ||
+        fail "listing the bucket failed or found no object under claim-checks/$topic/"
+    printf '%s\n' "$listing" | awk '{ print $3, $4 }' | sort
 }
 
 produce_and_read_back

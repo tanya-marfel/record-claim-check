@@ -43,7 +43,7 @@ Check the environment with a produce and fetch through the proxy:
 deploy/kind/smoke.sh
 ```
 
-It writes three values to a new `orders.smoke.<time>` topic through the proxy: 1,024 bytes, which is the threshold and stays in the record, then 1,025 and 5,000 bytes. It passes only if the proxy returns all three unchanged, the broker holds two `KRC1` envelopes and the 1,024-byte value, and the bucket holds exactly the two offloaded values under `claim-checks/<topic>/<sha256>`.
+It writes three values to a new `orders.smoke.<time>` topic through the proxy: 1,024 bytes, which is the threshold and stays in the record, then 1,025 and 5,000 bytes. It passes only if the proxy returns all three unchanged, the broker holds two `KRC1` envelopes and the 1,024-byte value, and the bucket holds exactly the two offloaded values under `claim-checks/<topic>/<sha256>`. It fails, instead of passing, when it cannot list the bucket or compute the expected keys, for example because LocalStack is down.
 
 ## End-to-end scenarios
 

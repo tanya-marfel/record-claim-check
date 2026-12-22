@@ -47,6 +47,7 @@ import static org.junit.jupiter.api.Assumptions.assumeFalse;
 class DeployScriptsTest {
 
     private static final String SUCCESS_LINE = "No class in";
+    private static final String CLUSTER = "claim-check";
     private static final String PLUGIN = "plugin";
     private static final String PROXY = "proxy";
     private static final Pattern PROXY_IMAGE_IN_MANIFEST = Pattern.compile("image:\\s*(claim-check-proxy:\\S+)");
@@ -134,7 +135,7 @@ class DeployScriptsTest {
         List<String> calls = Files.readAllLines(callsLog);
         assertEquals(0, result.exitCode(), result.output());
         assertTrue(calls.contains("build-image " + proxyImage), calls.toString());
-        assertTrue(calls.contains("kind load docker-image " + proxyImage + " --name claim-check"), calls.toString());
+        assertTrue(calls.contains("kind load docker-image " + proxyImage + " --name " + CLUSTER), calls.toString());
         assertFalse(calls.stream().anyMatch(call -> call.contains("stale-override")), calls.toString());
     }
 
@@ -164,6 +165,37 @@ class DeployScriptsTest {
         assertFalse(Files.exists(callsLog) && Files.readString(callsLog).contains("kind create"), "no cluster may be created");
     }
 
+    @Test
+    void smokeTestPassesWhenTheBucketHoldsTheExpectedObjects() throws Exception {
+        installKubectlForSmokeTest(null);
+
+        Result result = runSmokeTest();
+
+        assertEquals(0, result.exitCode(), result.output());
+        assertTrue(result.output().contains("PASS"), result.output());
+        List<String> kubectlCalls = Files.readAllLines(callsLog).stream().filter(line -> line.startsWith("kubectl ")).toList();
+        assertEquals(3, kubectlCalls.size(), kubectlCalls.toString());
+        assertTrue(kubectlCalls.stream().allMatch(call -> call.contains("--kubeconfig " + kubeconfig() + " --context kind-" + CLUSTER)),
+                "every kubectl call must name the private kubeconfig and the kind context: " + kubectlCalls);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @CsvSource(delimiter = '|', textBlock = """
+            every exec into LocalStack fails      | deploy/localstack | could not compute the expected object keys
+            the computation of the expected keys  | sha256sum         | could not compute the expected object keys
+            the listing of the bucket             | awslocal          | listing the bucket failed or found no object
+            """)
+    void smokeTestFailsInsteadOfPassingWhenTheBucketCannotBeInspected(String scenario, String failingArgument, String expectedMessage)
+            throws Exception {
+        installKubectlForSmokeTest(failingArgument);
+
+        Result result = runSmokeTest();
+
+        assertNotEquals(0, result.exitCode(), result.output());
+        assertTrue(result.output().contains(expectedMessage), result.output());
+        assertFalse(result.output().contains("PASS"), result.output());
+    }
+
     private static void assertFailedWith(Result result, String message) {
         assertNotEquals(0, result.exitCode(), result.output());
         assertTrue(result.output().contains(message), result.output());
@@ -176,8 +208,16 @@ class DeployScriptsTest {
 
     private Result runUp(Path repository, Map<String, String> environment) throws IOException, InterruptedException {
         Map<String, String> withStubbedKubeconfig = new HashMap<>(environment);
-        withStubbedKubeconfig.put("KUBECONFIG_FILE", workDirectory.resolve("kubeconfig/config").toString());
+        withStubbedKubeconfig.put("KUBECONFIG_FILE", kubeconfig().toString());
         return run(withStubbedKubeconfig, repository.resolve("deploy/kind/up.sh").toString());
+    }
+
+    private Result runSmokeTest() throws IOException, InterruptedException {
+        return run(Map.of("KUBECONFIG_FILE", kubeconfig().toString()), deployDirectory.resolve("kind/smoke.sh").toString());
+    }
+
+    private Path kubeconfig() {
+        return workDirectory.resolve("kubeconfig/config");
     }
 
     private Result run(Map<String, String> environment, String script, String... arguments) throws IOException, InterruptedException {
@@ -185,6 +225,7 @@ class DeployScriptsTest {
         List<String> command = new ArrayList<>(List.of("sh", script));
         command.addAll(List.of(arguments));
         ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(outputFile.toFile());
+        builder.environment().put("CLUSTER_NAME", CLUSTER);
         builder.environment().putAll(environment);
         builder.environment().put("PATH", stubBin + File.pathSeparator + System.getenv("PATH"));
         builder.environment().put("CALLS_LOG", callsLog.toString());
@@ -251,6 +292,28 @@ class DeployScriptsTest {
                 echo "docker $*" >> "$CALLS_LOG"
                 if [ "$1 $2" = "image inspect" ]; then exit 1; fi
                 """);
+    }
+
+    private void installKubectlForSmokeTest(String failingArgument) throws IOException {
+        String failure = failingArgument == null ? "" : "*" + failingArgument + "*) echo \"stub: kubectl exec failed\" >&2; exit 1 ;;";
+        installStub("kubectl", """
+                echo "kubectl $*" >> "$CALLS_LOG"
+                all="$*"
+                case "$all" in
+                  FAILURE
+                  *"exec -i deploy/kafka"*) cat >/dev/null ;;
+                  *awslocal*)
+                    rest=${all#*claim-checks/}
+                    topic=${rest%%/*}
+                    echo "2026-12-22 10:00:00       1025 claim-checks/$topic/aaa"
+                    echo "2026-12-22 10:00:00       5000 claim-checks/$topic/bbb" ;;
+                  *"env TOPIC="*)
+                    topic=${all#*TOPIC=}
+                    topic=${topic%% *}
+                    echo "1025 claim-checks/$topic/aaa"
+                    echo "5000 claim-checks/$topic/bbb" ;;
+                esac
+                """.replace("FAILURE", failure));
     }
 
     private void installStub(String name, String body) throws IOException {
