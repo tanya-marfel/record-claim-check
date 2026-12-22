@@ -42,6 +42,8 @@ Every number below depends on the CPU limit, the node, the network path to the o
 4. Produces the same large record again: the warm produce, which uses the clients the cold one built.
 5. Reports the two latencies, their difference, the median of the load's per-window maximum latencies, and the largest maximum latency in the window around the cold produce.
 
+The script stops with a `FAIL:` message and a non-zero status instead of printing a row when a producer exits with an error or reports no record sent, when the load reports no latency, or when a `kubectl` call fails. A zero in a row is therefore a measurement, not a failed step.
+
 Run it against the kind environment with its defaults, or point it at another deployment:
 
 ```sh

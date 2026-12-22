@@ -17,6 +17,11 @@ runs=${RUNS:-5}
 KUBECONFIG=${KUBECONFIG_FILE:-$repository_root/build/kind/kubeconfig}
 export KUBECONFIG
 
+fail() {
+    echo "FAIL: $*" >&2
+    exit 1
+}
+
 in_cluster() {
     kubectl --kubeconfig "$KUBECONFIG" --context "$context" --namespace "$namespace" "$@"
 }
@@ -31,6 +36,11 @@ set -eu
 bin=/opt/kafka/bin
 load_file=/tmp/first-use-load.txt
 
+fail() {
+    echo "FAIL: $*" >&2
+    exit 1
+}
+
 now_ms() {
     date +%s%N | cut -b1-13
 }
@@ -40,8 +50,12 @@ produce() {
         --record-size "$3" --throughput "$4" --reporting-interval 100 --command-property acks=all 2>&1
 }
 
-latency_ms() {
-    tail -1 | awk -F, '{ gsub(/[^0-9.]/, "", $3); print $3 }'
+one_record_latency_ms() {
+    output=$(produce "$1" 1 "$LARGE" -1) || fail "the producer exited with an error; its last line was: $(printf '%s\n' "$output" | tail -1)"
+    printf '%s\n' "$output" | tail -1 | awk -F, '
+        $1 == "1 records sent" && $3 ~ /^ *[0-9.]+ ms avg latency$/ { gsub(/[^0-9.]/, "", $3); print $3; found = 1 }
+        END { exit !found }' ||
+        fail "the producer did not report one record sent; its last line was: $(printf '%s\n' "$output" | tail -1)"
 }
 
 "$bin/kafka-topics.sh" --bootstrap-server "$BROKER" --create --topic "$TOPIC" --partitions 1 --replication-factor 1 >/dev/null
@@ -52,15 +66,16 @@ load_pid=$!
 sleep 10
 
 cold_start=$(now_ms)
-cold=$(produce "$TOPIC" 1 "$LARGE" -1 | latency_ms)
+cold=$(one_record_latency_ms "$TOPIC")
 cold_end=$(now_ms)
-warm=$(produce "$TOPIC" 1 "$LARGE" -1 | latency_ms)
+warm=$(one_record_latency_ms "$TOPIC")
 wait "$load_pid"
 
 awk -v start="$cold_start" -v end="$cold_end" -v cold="$cold" -v warm="$warm" '
     / ms max latency/ {
         match($0, /[0-9.]+ ms max latency/)
         max = substr($0, RSTART, RLENGTH) + 0
+        reported++
         if ($1 >= start - 500 && $1 <= end + 500) {
             if (max > during) during = max
         }
@@ -69,6 +84,10 @@ awk -v start="$cold_start" -v end="$cold_end" -v cold="$cold" -v warm="$warm" '
         }
     }
     END {
+        if (reported == 0) {
+            print "FAIL: the background load reported no latency, so a stall could not be seen" > "/dev/stderr"
+            exit 1
+        }
         for (i = 1; i <= n; i++) {
             for (j = i + 1; j <= n; j++) {
                 if (outside[j] < outside[i]) { t = outside[i]; outside[i] = outside[j]; outside[j] = t }
@@ -91,12 +110,17 @@ run=1
 while [ "$run" -le "$runs" ]; do
     in_cluster rollout restart "deployment/$proxy_deployment" >/dev/null
     in_cluster rollout status "deployment/$proxy_deployment" --timeout=300s >/dev/null
-    printf '%s %s\n' "$run" "$(measure_in_tools_pod "orders.measure.$(date +%s).$run")"
+    measurement=$(measure_in_tools_pod "orders.measure.$(date +%s).$run")
+    printf '%s %s\n' "$run" "$measurement"
     run=$((run + 1))
 done
 
-newest_proxy_pod=$(in_cluster get pods --selector "$proxy_selector" --sort-by=.metadata.creationTimestamp --output name | tail -1)
-first_use_lines=$(in_cluster logs "$newest_proxy_pod" --timestamps | grep -E 'Created AWS clients|Created assume-role credentials provider' | cut -c1-160 || true)
+proxy_pods=$(in_cluster get pods --selector "$proxy_selector" --sort-by=.metadata.creationTimestamp --output name) ||
+    fail "could not list the proxy pods"
+newest_proxy_pod=$(printf '%s\n' "$proxy_pods" | tail -1)
+[ -n "$newest_proxy_pod" ] || fail "no proxy pod matches $proxy_selector"
+proxy_log=$(in_cluster logs "$newest_proxy_pod" --timestamps) || fail "could not read the log of $newest_proxy_pod"
+first_use_lines=$(printf '%s\n' "$proxy_log" | grep -E 'Created AWS clients|Created assume-role credentials provider' | cut -c1-160 || true)
 if [ -n "$first_use_lines" ]; then
     echo "proxy log lines for the first use of the last run:"
     echo "$first_use_lines"

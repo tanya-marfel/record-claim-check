@@ -48,6 +48,7 @@ class DeployScriptsTest {
 
     private static final String SUCCESS_LINE = "No class in";
     private static final String CLUSTER = "claim-check";
+    private static final Pattern MEASUREMENT_ROW = Pattern.compile("(?m)^1 \\d+ \\d+ \\d+ \\d+ \\d+$");
     private static final String PLUGIN = "plugin";
     private static final String PROXY = "proxy";
     private static final Pattern PROXY_IMAGE_IN_MANIFEST = Pattern.compile("image:\\s*(claim-check-proxy:\\S+)");
@@ -196,6 +197,52 @@ class DeployScriptsTest {
         assertFalse(result.output().contains("PASS"), result.output());
     }
 
+    @Test
+    void measurementPrintsOneRowPerRunWhenEveryStepSucceeds() throws Exception {
+        installKubectlForMeasurement(null);
+
+        Result result = runMeasurement("reports-a-latency");
+
+        assertEquals(0, result.exitCode(), result.output());
+        assertTrue(result.output().contains("1 133 133 0 "), result.output());
+        assertTrue(MEASUREMENT_ROW.matcher(result.output()).find(), result.output());
+        assertTrue(result.output().contains("Created AWS clients for region=eu-west-1"), result.output());
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @CsvSource(delimiter = '|', textBlock = """
+            the producer exits with an error                  | exits-with-an-error | the producer exited with an error
+            the producer exits without reporting a record     | reports-no-record   | the producer did not report one record sent
+            the background load reports no latency            | load-reports-nothing | the background load reported no latency
+            """)
+    void measurementFailsInsteadOfReportingAZeroWhenAProducerFails(String scenario, String behaviour, String expectedMessage) throws Exception {
+        installKubectlForMeasurement(null);
+
+        Result result = runMeasurement(behaviour);
+
+        assertNotEquals(0, result.exitCode(), result.output());
+        assertTrue(result.output().contains(expectedMessage), result.output());
+        assertFalse(MEASUREMENT_ROW.matcher(result.output()).find(), "a failed run must not print a measurement row: " + result.output());
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @CsvSource(delimiter = '|', textBlock = """
+            the tools pod fails          | exec -i deploy/kafka | stub: kubectl failed
+            the proxy pods cannot be listed | get pods          | could not list the proxy pods
+            the proxy log cannot be read    | logs              | could not read the log of
+            """)
+    void measurementFailsWhenKubectlFails(String scenario, String failingArgument, String expectedMessage) throws Exception {
+        installKubectlForMeasurement(failingArgument);
+
+        Result result = runMeasurement("reports-a-latency");
+
+        assertNotEquals(0, result.exitCode(), result.output());
+        assertTrue(result.output().contains(expectedMessage), result.output());
+        if (failingArgument.startsWith("exec")) {
+            assertFalse(MEASUREMENT_ROW.matcher(result.output()).find(), "a failed run must not print a measurement row: " + result.output());
+        }
+    }
+
     private static void assertFailedWith(Result result, String message) {
         assertNotEquals(0, result.exitCode(), result.output());
         assertTrue(result.output().contains(message), result.output());
@@ -214,6 +261,33 @@ class DeployScriptsTest {
 
     private Result runSmokeTest() throws IOException, InterruptedException {
         return run(Map.of("KUBECONFIG_FILE", kubeconfig().toString()), deployDirectory.resolve("kind/smoke.sh").toString());
+    }
+
+    private Result runMeasurement(String producerBehaviour) throws IOException, InterruptedException {
+        Path kafkaBin = Files.createDirectories(workDirectory.resolve("kafka-bin"));
+        writeExecutable(kafkaBin.resolve("kafka-topics.sh"), "exit 0\n");
+        writeExecutable(kafkaBin.resolve("kafka-producer-perf-test.sh"), """
+                case " $* " in
+                  *" --num-records 1500 "*)
+                    if [ "$PRODUCER_BEHAVIOUR" != load-reports-nothing ]; then
+                      echo "51 records sent, 50.0 records/sec (0.00 MB/sec), 3.10 ms avg latency, 7.00 ms max latency."
+                      echo "100 records sent, 50.0 records/sec (0.00 MB/sec), 3.20 ms avg latency, 9.00 ms max latency."
+                    fi ;;
+                  *)
+                    case "$PRODUCER_BEHAVIOUR" in
+                      exits-with-an-error) echo "ERROR: could not send the record" >&2; exit 1 ;;
+                      reports-no-record) echo "Exception in the send callback" ;;
+                      *) echo "1 records sent, 7.5 records/sec (0.04 MB/sec), 133.00 ms avg latency, 133.00 ms max latency, 133 ms 50th." ;;
+                    esac ;;
+                esac
+                """);
+        installStub("sleep", "exit 0\n");
+        return run(Map.of(
+                "KUBECONFIG_FILE", kubeconfig().toString(),
+                "RUNS", "1",
+                "KAFKA_BIN", kafkaBin.toString(),
+                "PRODUCER_BEHAVIOUR", producerBehaviour),
+                deployDirectory.resolve("kind/measure-first-use.sh").toString());
     }
 
     private Path kubeconfig() {
@@ -312,6 +386,24 @@ class DeployScriptsTest {
                     topic=${topic%% *}
                     echo "1025 claim-checks/$topic/aaa"
                     echo "5000 claim-checks/$topic/bbb" ;;
+                esac
+                """.replace("FAILURE", failure));
+    }
+
+    private void installKubectlForMeasurement(String failingArgument) throws IOException {
+        String failure = failingArgument == null ? "" : "*\"" + failingArgument + "\"*) echo \"stub: kubectl failed\" >&2; exit 1 ;;";
+        installStub("kubectl", """
+                echo "kubectl $*" >> "$CALLS_LOG"
+                all="$*"
+                case "$all" in
+                  FAILURE
+                  *"exec -i deploy/kafka"*)
+                    while [ "$1" != "--" ]; do shift; done
+                    shift
+                    sed "s#/opt/kafka/bin#$KAFKA_BIN#" | "$@" ;;
+                  *"get deployment"*) echo 1 ;;
+                  *"get pods"*) echo pod/claim-check-proxy-abc ;;
+                  *" logs "*) echo "2026-12-22T10:00:00Z Created AWS clients for region=eu-west-1" ;;
                 esac
                 """.replace("FAILURE", failure));
     }
