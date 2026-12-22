@@ -18,6 +18,8 @@ import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -25,13 +27,13 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 /**
  * Runs {@link KindEnvironment} against a stand-in {@code kubectl}, because a leaked port-forward or a
  * skipped wait is found only by someone who runs the end-to-end tests against a cluster, and
  * {@code ./gradlew check} must not need one.
  */
+@DisabledOnOs(value = OS.WINDOWS, disabledReason = "the stand-in kubectl is a POSIX shell script")
 class KindEnvironmentTest {
 
     private static final List<String> PROPERTIES = List.of("claimcheck.e2e.kubeconfig", "claimcheck.e2e.context", "claimcheck.e2e.kubectl");
@@ -43,7 +45,6 @@ class KindEnvironmentTest {
 
     @BeforeEach
     void pointTheEnvironmentAtAStandInKubectl() throws IOException {
-        assumeFalse(System.getProperty("os.name").toLowerCase().contains("win"), "the stand-in kubectl is a POSIX shell script");
         forwardPids = workDirectory.resolve("forward-pids.txt");
         Files.writeString(forwardPids, "");
         Path kubeconfig = Files.writeString(workDirectory.resolve("kubeconfig"), "");
