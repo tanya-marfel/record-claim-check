@@ -27,6 +27,9 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -44,6 +47,8 @@ import static org.junit.jupiter.api.Assumptions.assumeFalse;
 class DeployScriptsTest {
 
     private static final String SUCCESS_LINE = "No class in";
+    private static final String PLUGIN = "plugin";
+    private static final String PROXY = "proxy";
     private static final Pattern PROXY_IMAGE_IN_MANIFEST = Pattern.compile("image:\\s*(claim-check-proxy:\\S+)");
 
     private static Path deployDirectory;
@@ -68,10 +73,16 @@ class DeployScriptsTest {
         callsLog = workDirectory.resolve("calls.log");
     }
 
-    @Test
-    void overlapCheckPassesWhenNoClassIsSuppliedByTwoJars() throws Exception {
-        Path plugin = jarDirectory("plugin", "claim-check.jar", "io/github/tm/ClaimCheck.class");
-        installDockerThatSuppliesProxyLibraries(jarDirectory("proxy", "kroxylicious-runtime.jar", "io/kroxylicious/Proxy.class"));
+    @ParameterizedTest(name = "{0}")
+    @CsvSource(delimiter = '|', textBlock = """
+            no class is in both places                  | claim-check.jar                             | io/github/tm/ClaimCheck.class | kroxylicious-runtime.jar                    | io/kroxylicious/Proxy.class
+            a JAR with the same name in both places    | kroxylicious-kafka-message-tools-0.25.0.jar | io/kroxylicious/Tools.class   | kroxylicious-kafka-message-tools-0.25.0.jar | io/kroxylicious/Tools.class
+            """)
+    void overlapCheckPassesWhenNoClassIsSuppliedByTwoDifferentJars(String scenario, String pluginJar, String pluginClass, String proxyJar,
+                                                                   String proxyClass)
+            throws Exception {
+        Path plugin = jarDirectory(PLUGIN, pluginJar, pluginClass);
+        installDockerThatSuppliesProxyLibraries(jarDirectory(PROXY, proxyJar, proxyClass));
 
         Result result = runOverlapCheck(plugin);
 
@@ -81,72 +92,35 @@ class DeployScriptsTest {
 
     @Test
     void overlapCheckFailsWhenTheSameClassIsInDifferentJars() throws Exception {
-        Path plugin = jarDirectory("plugin", "commons-codec-1.17.1.jar", "org/apache/commons/codec/Hex.class");
-        installDockerThatSuppliesProxyLibraries(jarDirectory("proxy", "commons-codec-1.19.0.jar", "org/apache/commons/codec/Hex.class"));
+        Path plugin = jarDirectory(PLUGIN, "commons-codec-1.17.1.jar", "org/apache/commons/codec/Hex.class");
+        installDockerThatSuppliesProxyLibraries(jarDirectory(PROXY, "commons-codec-1.19.0.jar", "org/apache/commons/codec/Hex.class"));
 
-        Result result = runOverlapCheck(plugin);
-
-        assertNotEquals(0, result.exitCode(), result.output());
-        assertTrue(result.output().contains("shadows or is shadowed by"), result.output());
-        assertFalse(result.output().contains(SUCCESS_LINE), result.output());
+        assertFailedWith(runOverlapCheck(plugin), "shadows or is shadowed by");
     }
 
-    @Test
-    void overlapCheckIgnoresAJarThatHasTheSameNameInBothPlaces() throws Exception {
-        Path plugin = jarDirectory("plugin", "kroxylicious-kafka-message-tools-0.25.0.jar", "io/kroxylicious/Tools.class");
-        installDockerThatSuppliesProxyLibraries(jarDirectory("proxy", "kroxylicious-kafka-message-tools-0.25.0.jar", "io/kroxylicious/Tools.class"));
+    @ParameterizedTest(name = "in the {0} directory")
+    @ValueSource(strings = { PLUGIN, PROXY })
+    void overlapCheckFailsWhenAJarCannotBeListed(String directoryHoldingTheCorruptJar) throws Exception {
+        Path plugin = jarDirectory(PLUGIN, "claim-check.jar", "io/github/tm/ClaimCheck.class");
+        installDockerThatSuppliesProxyLibraries(jarDirectory(PROXY, "kroxylicious-runtime.jar", "io/kroxylicious/Proxy.class"));
+        Files.writeString(workDirectory.resolve(directoryHoldingTheCorruptJar).resolve("corrupt.jar"), "this is not a zip archive");
 
-        Result result = runOverlapCheck(plugin);
-
-        assertEquals(0, result.exitCode(), result.output());
+        assertFailedWith(runOverlapCheck(plugin), "Cannot list the entries of");
     }
 
-    @Test
-    void overlapCheckFailsWhenAPluginJarCannotBeListed() throws Exception {
-        Path plugin = jarDirectory("plugin", "claim-check.jar", "io/github/tm/ClaimCheck.class");
-        Files.writeString(plugin.resolve("corrupt.jar"), "this is not a zip archive");
-        installDockerThatSuppliesProxyLibraries(jarDirectory("proxy", "kroxylicious-runtime.jar", "io/kroxylicious/Proxy.class"));
+    @ParameterizedTest(name = "{0}")
+    @CsvSource(delimiter = '|', textBlock = """
+            the plugin directory does not exist | false
+            the plugin directory holds no JAR   | true
+            """)
+    void overlapCheckFailsWhenThePluginDirectoryHoldsNoJar(String scenario, boolean directoryExists) throws Exception {
+        installDockerThatSuppliesProxyLibraries(jarDirectory(PROXY, "kroxylicious-runtime.jar", "io/kroxylicious/Proxy.class"));
+        Path pluginDirectory = workDirectory.resolve("plugin-without-a-jar");
+        if (directoryExists) {
+            Files.createDirectories(pluginDirectory);
+        }
 
-        Result result = runOverlapCheck(plugin);
-
-        assertNotEquals(0, result.exitCode(), result.output());
-        assertTrue(result.output().contains("Cannot list the entries of"), result.output());
-        assertFalse(result.output().contains(SUCCESS_LINE), result.output());
-    }
-
-    @Test
-    void overlapCheckFailsWhenAProxyJarCannotBeListed() throws Exception {
-        Path plugin = jarDirectory("plugin", "claim-check.jar", "io/github/tm/ClaimCheck.class");
-        Path proxy = jarDirectory("proxy", "kroxylicious-runtime.jar", "io/kroxylicious/Proxy.class");
-        Files.writeString(proxy.resolve("corrupt.jar"), "this is not a zip archive");
-        installDockerThatSuppliesProxyLibraries(proxy);
-
-        Result result = runOverlapCheck(plugin);
-
-        assertNotEquals(0, result.exitCode(), result.output());
-        assertTrue(result.output().contains("Cannot list the entries of"), result.output());
-        assertFalse(result.output().contains(SUCCESS_LINE), result.output());
-    }
-
-    @Test
-    void overlapCheckFailsWhenThePluginDirectoryDoesNotExist() throws Exception {
-        installDockerThatSuppliesProxyLibraries(jarDirectory("proxy", "kroxylicious-runtime.jar", "io/kroxylicious/Proxy.class"));
-
-        Result result = runOverlapCheck(workDirectory.resolve("missing-plugin"));
-
-        assertNotEquals(0, result.exitCode(), result.output());
-        assertTrue(result.output().contains("No JAR found"), result.output());
-        assertFalse(result.output().contains(SUCCESS_LINE), result.output());
-    }
-
-    @Test
-    void overlapCheckFailsWhenThePluginDirectoryHoldsNoJar() throws Exception {
-        installDockerThatSuppliesProxyLibraries(jarDirectory("proxy", "kroxylicious-runtime.jar", "io/kroxylicious/Proxy.class"));
-
-        Result result = runOverlapCheck(Files.createDirectories(workDirectory.resolve("empty-plugin")));
-
-        assertNotEquals(0, result.exitCode(), result.output());
-        assertFalse(result.output().contains(SUCCESS_LINE), result.output());
+        assertFailedWith(runOverlapCheck(pluginDirectory), "No JAR found");
     }
 
     @Test
@@ -188,6 +162,12 @@ class DeployScriptsTest {
         assertNotEquals(0, result.exitCode(), result.output());
         assertTrue(result.output().contains("does not reference a claim-check-proxy image"), result.output());
         assertFalse(Files.exists(callsLog) && Files.readString(callsLog).contains("kind create"), "no cluster may be created");
+    }
+
+    private static void assertFailedWith(Result result, String message) {
+        assertNotEquals(0, result.exitCode(), result.output());
+        assertTrue(result.output().contains(message), result.output());
+        assertFalse(result.output().contains(SUCCESS_LINE), result.output());
     }
 
     private Result runOverlapCheck(Path pluginDirectory) throws IOException, InterruptedException {
