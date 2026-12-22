@@ -68,14 +68,24 @@ final class KindEnvironment {
 
     static synchronized KindEnvironment shared() throws IOException, InterruptedException {
         if (shared == null) {
-            KindEnvironment environment = fromSystemProperties();
+            shared = connect();
+        }
+        return shared;
+    }
+
+    static KindEnvironment connect() throws IOException, InterruptedException {
+        KindEnvironment environment = fromSystemProperties();
+        Runtime.getRuntime().addShutdownHook(new Thread(environment::stopForwarding));
+        try {
             environment.requireRunningCluster();
             environment.forward("claim-check-proxy", 9192, 9193, 9194, 9195);
             environment.forward("kafka", 9092);
-            Runtime.getRuntime().addShutdownHook(new Thread(environment::stopForwarding));
-            shared = environment;
         }
-        return shared;
+        catch (Throwable failure) {
+            environment.stopForwarding();
+            throw failure;
+        }
+        return environment;
     }
 
     private static KindEnvironment fromSystemProperties() throws IOException {
@@ -196,7 +206,7 @@ final class KindEnvironment {
     void scaleLocalstack(int replicas) throws IOException, InterruptedException {
         kubectl("scale", "deployment/localstack", "--replicas=" + replicas).requireSuccess();
         if (replicas == 0) {
-            kubectl("wait", "--for=delete", "pod", "--selector=app.kubernetes.io/name=localstack", "--timeout=120s");
+            kubectl("wait", "--for=delete", "pod", "--selector=app.kubernetes.io/name=localstack", "--timeout=120s").requireSuccess();
         }
         else {
             kubectl("rollout", "status", "deployment/localstack", "--timeout=300s").requireSuccess();
@@ -264,7 +274,7 @@ final class KindEnvironment {
         }
     }
 
-    private void stopForwarding() {
+    void stopForwarding() {
         portForwards.forEach(Process::destroy);
     }
 
