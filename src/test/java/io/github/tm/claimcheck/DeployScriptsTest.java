@@ -1,0 +1,341 @@
+/*
+ * Copyright 2026 Tanya Marfel
+ *
+ * Licensed under the Apache Software License version 2.0, available at
+ * http://www.apache.org/licenses/LICENSE-2.0
+ */
+
+package io.github.tm.claimcheck;
+
+import java.io.File;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
+
+/**
+ * Runs the scripts under {@code deploy/} against stand-ins for {@code docker}, {@code kind}, and
+ * {@code kubectl}, because a script that reports success after a failed step, or that deploys an
+ * image other than the one the manifests name, is found only by someone who runs it against a
+ * cluster, and {@code ./gradlew check} must not need one.
+ */
+class DeployScriptsTest {
+
+    private static final String SUCCESS_LINE = "No class in";
+    private static final String CLUSTER = "claim-check";
+    private static final String PLUGIN = "plugin";
+    private static final String PROXY = "proxy";
+    private static final Pattern PROXY_IMAGE_IN_MANIFEST = Pattern.compile("image:\\s*(claim-check-proxy:\\S+)");
+
+    private static Path deployDirectory;
+
+    @TempDir
+    Path workDirectory;
+
+    private Path stubBin;
+    private Path callsLog;
+
+    @BeforeAll
+    static void locateTheDeployDirectory() {
+        assumeFalse(System.getProperty("os.name").toLowerCase().contains("win"), "the deploy scripts are POSIX shell scripts");
+        String property = System.getProperty("claimcheck.deployDirectory");
+        assertTrue(property != null && !property.isBlank(), "system property claimcheck.deployDirectory must name the deploy directory");
+        deployDirectory = Path.of(property);
+    }
+
+    @BeforeEach
+    void createStubBin() throws IOException {
+        stubBin = Files.createDirectories(workDirectory.resolve("stub-bin"));
+        callsLog = workDirectory.resolve("calls.log");
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @CsvSource(delimiter = '|', textBlock = """
+            no class is in both places                  | claim-check.jar                             | io/github/tm/ClaimCheck.class | kroxylicious-runtime.jar                    | io/kroxylicious/Proxy.class
+            a JAR with the same name in both places    | kroxylicious-kafka-message-tools-0.25.0.jar | io/kroxylicious/Tools.class   | kroxylicious-kafka-message-tools-0.25.0.jar | io/kroxylicious/Tools.class
+            """)
+    void overlapCheckPassesWhenNoClassIsSuppliedByTwoDifferentJars(String scenario, String pluginJar, String pluginClass, String proxyJar,
+                                                                   String proxyClass)
+            throws Exception {
+        Path plugin = jarDirectory(PLUGIN, pluginJar, pluginClass);
+        installDockerThatSuppliesProxyLibraries(jarDirectory(PROXY, proxyJar, proxyClass));
+
+        Result result = runOverlapCheck(plugin);
+
+        assertEquals(0, result.exitCode(), result.output());
+        assertTrue(result.output().contains(SUCCESS_LINE), result.output());
+    }
+
+    @Test
+    void overlapCheckFailsWhenTheSameClassIsInDifferentJars() throws Exception {
+        Path plugin = jarDirectory(PLUGIN, "commons-codec-1.17.1.jar", "org/apache/commons/codec/Hex.class");
+        installDockerThatSuppliesProxyLibraries(jarDirectory(PROXY, "commons-codec-1.19.0.jar", "org/apache/commons/codec/Hex.class"));
+
+        assertFailedWith(runOverlapCheck(plugin), "shadows or is shadowed by");
+    }
+
+    @ParameterizedTest(name = "in the {0} directory")
+    @ValueSource(strings = { PLUGIN, PROXY })
+    void overlapCheckFailsWhenAJarCannotBeListed(String directoryHoldingTheCorruptJar) throws Exception {
+        Path plugin = jarDirectory(PLUGIN, "claim-check.jar", "io/github/tm/ClaimCheck.class");
+        installDockerThatSuppliesProxyLibraries(jarDirectory(PROXY, "kroxylicious-runtime.jar", "io/kroxylicious/Proxy.class"));
+        Files.writeString(workDirectory.resolve(directoryHoldingTheCorruptJar).resolve("corrupt.jar"), "this is not a zip archive");
+
+        assertFailedWith(runOverlapCheck(plugin), "Cannot list the entries of");
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @CsvSource(delimiter = '|', textBlock = """
+            the plugin directory does not exist | false
+            the plugin directory holds no JAR   | true
+            """)
+    void overlapCheckFailsWhenThePluginDirectoryHoldsNoJar(String scenario, boolean directoryExists) throws Exception {
+        installDockerThatSuppliesProxyLibraries(jarDirectory(PROXY, "kroxylicious-runtime.jar", "io/kroxylicious/Proxy.class"));
+        Path pluginDirectory = workDirectory.resolve("plugin-without-a-jar");
+        if (directoryExists) {
+            Files.createDirectories(pluginDirectory);
+        }
+
+        assertFailedWith(runOverlapCheck(pluginDirectory), "No JAR found");
+    }
+
+    @Test
+    void upLoadsAndDeploysTheProxyImageThatTheManifestsName() throws Exception {
+        Path repository = copyOfTheDeployDirectoryWithStubbedImageBuild();
+        installStubsForUp();
+
+        Result result = runUp(repository, Map.of("IMAGE", "stale-override:0"));
+
+        String proxyImage = proxyImageNamedByTheManifest(repository);
+        List<String> calls = Files.readAllLines(callsLog);
+        assertEquals(0, result.exitCode(), result.output());
+        assertTrue(calls.contains("build-image " + proxyImage), calls.toString());
+        assertTrue(calls.contains("kind load docker-image " + proxyImage + " --name " + CLUSTER), calls.toString());
+        assertFalse(calls.stream().anyMatch(call -> call.contains("stale-override")), calls.toString());
+    }
+
+    @Test
+    void upPullsOnlyTheImagesThatTheProxyImageDependsOn() throws Exception {
+        Path repository = copyOfTheDeployDirectoryWithStubbedImageBuild();
+        installStubsForUp();
+
+        Result result = runUp(repository, Map.of("IMAGE", "stale-override:0"));
+
+        List<String> pulls = Files.readAllLines(callsLog).stream().filter(call -> call.startsWith("docker pull ")).toList();
+        assertEquals(0, result.exitCode(), result.output());
+        assertEquals(List.of("docker pull apache/kafka:4.3.1", "docker pull localstack/localstack:4.9"), pulls);
+    }
+
+    @Test
+    void upFailsBeforeCreatingAClusterWhenTheManifestsNameNoProxyImage() throws Exception {
+        Path repository = copyOfTheDeployDirectoryWithStubbedImageBuild();
+        Path proxyManifest = repository.resolve("deploy/kind/claim-check-proxy.yaml");
+        Files.writeString(proxyManifest, Files.readString(proxyManifest).replace("claim-check-proxy:", "example/proxy:"));
+        installStubsForUp();
+
+        Result result = runUp(repository, Map.of());
+
+        assertNotEquals(0, result.exitCode(), result.output());
+        assertTrue(result.output().contains("does not reference a claim-check-proxy image"), result.output());
+        assertFalse(Files.exists(callsLog) && Files.readString(callsLog).contains("kind create"), "no cluster may be created");
+    }
+
+    @Test
+    void smokeTestPassesWhenTheBucketHoldsTheExpectedObjects() throws Exception {
+        installKubectlForSmokeTest(null);
+
+        Result result = runSmokeTest();
+
+        assertEquals(0, result.exitCode(), result.output());
+        assertTrue(result.output().contains("PASS"), result.output());
+        List<String> kubectlCalls = Files.readAllLines(callsLog).stream().filter(line -> line.startsWith("kubectl ")).toList();
+        assertEquals(3, kubectlCalls.size(), kubectlCalls.toString());
+        assertTrue(kubectlCalls.stream().allMatch(call -> call.contains("--kubeconfig " + kubeconfig() + " --context kind-" + CLUSTER)),
+                "every kubectl call must name the private kubeconfig and the kind context: " + kubectlCalls);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @CsvSource(delimiter = '|', textBlock = """
+            every exec into LocalStack fails      | deploy/localstack | could not compute the expected object keys
+            the computation of the expected keys  | sha256sum         | could not compute the expected object keys
+            the listing of the bucket             | awslocal          | listing the bucket failed or found no object
+            """)
+    void smokeTestFailsInsteadOfPassingWhenTheBucketCannotBeInspected(String scenario, String failingArgument, String expectedMessage)
+            throws Exception {
+        installKubectlForSmokeTest(failingArgument);
+
+        Result result = runSmokeTest();
+
+        assertNotEquals(0, result.exitCode(), result.output());
+        assertTrue(result.output().contains(expectedMessage), result.output());
+        assertFalse(result.output().contains("PASS"), result.output());
+    }
+
+    private static void assertFailedWith(Result result, String message) {
+        assertNotEquals(0, result.exitCode(), result.output());
+        assertTrue(result.output().contains(message), result.output());
+        assertFalse(result.output().contains(SUCCESS_LINE), result.output());
+    }
+
+    private Result runOverlapCheck(Path pluginDirectory) throws IOException, InterruptedException {
+        return run(Map.of(), deployDirectory.resolve("docker/check-classpath-overlap.sh").toString(), "quay.io/example/proxy:0", pluginDirectory.toString());
+    }
+
+    private Result runUp(Path repository, Map<String, String> environment) throws IOException, InterruptedException {
+        Map<String, String> withStubbedKubeconfig = new HashMap<>(environment);
+        withStubbedKubeconfig.put("KUBECONFIG_FILE", kubeconfig().toString());
+        return run(withStubbedKubeconfig, repository.resolve("deploy/kind/up.sh").toString());
+    }
+
+    private Result runSmokeTest() throws IOException, InterruptedException {
+        return run(Map.of("KUBECONFIG_FILE", kubeconfig().toString()), deployDirectory.resolve("kind/smoke.sh").toString());
+    }
+
+    private Path kubeconfig() {
+        return workDirectory.resolve("kubeconfig/config");
+    }
+
+    private Result run(Map<String, String> environment, String script, String... arguments) throws IOException, InterruptedException {
+        Path outputFile = Files.createTempFile(workDirectory, "output", ".txt");
+        List<String> command = new ArrayList<>(List.of("sh", script));
+        command.addAll(List.of(arguments));
+        ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(outputFile.toFile());
+        builder.environment().put("CLUSTER_NAME", CLUSTER);
+        builder.environment().putAll(environment);
+        builder.environment().put("PATH", stubBin + File.pathSeparator + System.getenv("PATH"));
+        builder.environment().put("CALLS_LOG", callsLog.toString());
+        Process process = builder.start();
+        if (!process.waitFor(60, TimeUnit.SECONDS)) {
+            process.destroyForcibly();
+            throw new AssertionError("the script did not finish within 60 seconds: " + Files.readString(outputFile));
+        }
+        return new Result(process.exitValue(), Files.readString(outputFile));
+    }
+
+    private Path jarDirectory(String name, String jarName, String... entries) throws IOException {
+        Path directory = Files.createDirectories(workDirectory.resolve(name));
+        writeJar(directory.resolve(jarName), entries);
+        return directory;
+    }
+
+    private static void writeJar(Path jar, String... entries) throws IOException {
+        try (ZipOutputStream out = new ZipOutputStream(Files.newOutputStream(jar))) {
+            for (String entry : entries) {
+                out.putNextEntry(new ZipEntry(entry));
+                out.write(1);
+                out.closeEntry();
+            }
+        }
+    }
+
+    private void installDockerThatSuppliesProxyLibraries(Path proxyLibraries) throws IOException {
+        installStub("docker", """
+                case "$1" in
+                  create) echo stub-container ;;
+                  cp) mkdir -p "$3" && cp -R "%s/." "$3" ;;
+                  rm) ;;
+                  *) echo "unexpected docker $*" >&2; exit 2 ;;
+                esac
+                """.formatted(proxyLibraries));
+    }
+
+    private Path copyOfTheDeployDirectoryWithStubbedImageBuild() throws IOException {
+        Path repository = Files.createDirectories(workDirectory.resolve("repository"));
+        Path kind = Files.createDirectories(repository.resolve("deploy/kind"));
+        try (var manifests = Files.list(deployDirectory.resolve("kind"))) {
+            for (Path source : manifests.toList()) {
+                Files.copy(source, kind.resolve(source.getFileName()));
+            }
+        }
+        Path docker = Files.createDirectories(repository.resolve("deploy/docker"));
+        writeExecutable(docker.resolve("build-image.sh"), "echo \"build-image $*\" >> \"$CALLS_LOG\"\n");
+        return repository;
+    }
+
+    private void installStubsForUp() throws IOException {
+        installStub("kind", """
+                echo "kind $*" >> "$CALLS_LOG"
+                if [ "$1 $2" = "get clusters" ]; then echo claim-check; fi
+                """);
+        installStub("kubectl", """
+                echo "kubectl $*" >> "$CALLS_LOG"
+                if [ "$1" = kustomize ]; then
+                  for manifest in namespace kafka localstack claim-check-proxy; do cat "$2/$manifest.yaml"; done
+                fi
+                """);
+        installStub("docker", """
+                echo "docker $*" >> "$CALLS_LOG"
+                if [ "$1 $2" = "image inspect" ]; then exit 1; fi
+                """);
+    }
+
+    private void installKubectlForSmokeTest(String failingArgument) throws IOException {
+        String failure = failingArgument == null ? "" : "*" + failingArgument + "*) echo \"stub: kubectl exec failed\" >&2; exit 1 ;;";
+        installStub("kubectl", """
+                echo "kubectl $*" >> "$CALLS_LOG"
+                all="$*"
+                case "$all" in
+                  FAILURE
+                  *"exec -i deploy/kafka"*) cat >/dev/null ;;
+                  *awslocal*)
+                    rest=${all#*claim-checks/}
+                    topic=${rest%%/*}
+                    echo "2026-12-22 10:00:00       1025 claim-checks/$topic/aaa"
+                    echo "2026-12-22 10:00:00       5000 claim-checks/$topic/bbb" ;;
+                  *"env TOPIC="*)
+                    topic=${all#*TOPIC=}
+                    topic=${topic%% *}
+                    echo "1025 claim-checks/$topic/aaa"
+                    echo "5000 claim-checks/$topic/bbb" ;;
+                esac
+                """.replace("FAILURE", failure));
+    }
+
+    private void installStub(String name, String body) throws IOException {
+        writeExecutable(stubBin.resolve(name), body);
+    }
+
+    private static void writeExecutable(Path file, String body) throws IOException {
+        Files.writeString(file, "#!/bin/sh\n" + body, UTF_8);
+        Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rwxr-xr-x"));
+    }
+
+    private static String proxyImageNamedByTheManifest(Path repository) {
+        try {
+            Matcher matcher = PROXY_IMAGE_IN_MANIFEST.matcher(Files.readString(repository.resolve("deploy/kind/claim-check-proxy.yaml")));
+            assertTrue(matcher.find(), "the proxy manifest must name a claim-check-proxy image");
+            return matcher.group(1);
+        }
+        catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private record Result(int exitCode, String output) {
+    }
+}

@@ -104,6 +104,7 @@ class PluginDistributionTest {
             "org/slf4j/",
             "org/apache/kafka/",
             "com/fasterxml/jackson/",
+            "org/apache/commons/codec/",
             "io/kroxylicious/proxy/",
             "io/netty/util/",
             "io/netty/buffer/",

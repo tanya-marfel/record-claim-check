@@ -17,7 +17,7 @@ metadata:
   name: orders-large-payloads
   namespace: team-orders
 spec:
-  topics: ["orders.large"]
+  topics: [ "orders.large" ]
   bucketName: example-claim-checks-orders
   region: eu-west-1
   roleArn: arn:aws:iam::111122223333:role/claim-check/orders
@@ -199,6 +199,8 @@ defaultFilters:
 Broker-side checks see the envelope too. A topic with broker-side schema validation, such as Confluent Schema Validation, rejects the envelope. Do not map such a topic.
 
 ## Operator notes
+
+Install the plugin by unzipping `record-claim-check-plugin.zip`, built by `./gradlew pluginZip`, into the proxy's `classpath-plugins/` directory. That adds `classpath-plugins/claim-check/`. Alternatively build an image with `deploy/docker/build-image.sh`. Kroxylicious 0.25.0 marks loading plugins from that directory as an Alpha feature that may change or be removed without warning ([ADR 0011](adr/0011-plugin-distribution-layout.md)).
 
 The proxy's own role needs `sts:AssumeRole` and nothing on team buckets. Limit it to roles under a dedicated path:
 

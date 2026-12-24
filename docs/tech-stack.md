@@ -1,14 +1,17 @@
 # Tech Stack
 
-This document summarizes the language, build toolchain, libraries, testing tools, and deployment targets used by `record-claim-check`. Dependency coordinates and versions live in [gradle/libs.versions.toml](../gradle/libs.versions.toml); dependency declarations live in [build.gradle.kts](../build.gradle.kts).
+This document summarizes the language, build toolchain, libraries, testing tools, and deployment targets used by
+`record-claim-check`. Dependency coordinates and versions live
+in [gradle/libs.versions.toml](../gradle/libs.versions.toml); dependency declarations live
+in [build.gradle.kts](../build.gradle.kts).
 
 ## Language and Build Toolchain
 
-| Component | Version / Tool | Purpose |
-| --- | --- | --- |
-| Java | **JDK 21** (LTS) | Language runtime, enforced via Gradle Java toolchain (`records`, sealed interfaces, pattern matching `switch`) |
-| Gradle Wrapper | **9.8.2** (`./gradlew` / `gradlew.bat`) | Reproducible builds with Kotlin DSL (`build.gradle.kts`), version catalog (`gradle/libs.versions.toml`), and configuration cache |
-| Foojay Toolchain Plugin | **1.0.0** (`settings.gradle.kts`) | Automatic JDK 21 toolchain resolution when not pre-installed |
+| Component               | Version / Tool                          | Purpose                                                                                                                          |
+|-------------------------|-----------------------------------------|----------------------------------------------------------------------------------------------------------------------------------|
+| Java                    | **JDK 21** (LTS)                        | Language runtime, enforced via Gradle Java toolchain (`records`, sealed interfaces, pattern matching `switch`)                   |
+| Gradle Wrapper          | **9.8.2** (`./gradlew` / `gradlew.bat`) | Reproducible builds with Kotlin DSL (`build.gradle.kts`), version catalog (`gradle/libs.versions.toml`), and configuration cache |
+| Foojay Toolchain Plugin | **1.0.0** (`settings.gradle.kts`)       | Automatic JDK 21 toolchain resolution when not pre-installed                                                                     |
 
 Conventions:
 
@@ -17,71 +20,115 @@ Conventions:
 
 ## Core Proxy and Runtime Dependencies
 
-| Library | Version | Scope | Role |
-| --- | --- | --- | --- |
-| `io.kroxylicious:kroxylicious-bom` | `0.25.0` | `implementation(platform(...))` | Aligns all Kroxylicious API, runtime, and test-support artifacts |
-| `io.kroxylicious:kroxylicious-api` | `0.25.0` (BOM) | `compileOnly` | Filter interfaces (`ProduceRequestFilter`, `FetchResponseFilter`, `FilterFactory`), plugin annotations (`@Plugin`, `@PluginImplName`, `@PluginImplConfig`), and `FilterFactoryContext` |
-| `io.kroxylicious:kroxylicious-kafka-message-tools` | `0.25.0` (BOM) | `implementation` | `RecordStream` for batch-preserving produce/fetch record rewrites (not provided transitively by `kroxylicious-runtime:0.25.0`) |
-| `org.apache.kafka:kafka-clients` | `4.3.1` | `compileOnly` | Kafka protocol data types, record batches, and error codes (error behavior verified against 4.3.1 in [ADR 0004](adr/0004-fail-closed-on-storage-errors.md)) |
-| `com.fasterxml.jackson.dataformat:jackson-dataformat-yaml` | `2.22.3` | `compileOnly` | YAML parsing for `FileMappingSource` (with SnakeYAML `2.5` hardened `LoaderOptions`); version matches `kroxylicious-runtime:0.25.0` |
-| `org.slf4j:slf4j-api` | `2.0.20` (transitive) | Provided by proxy / AWS SDK | Logging facade; concrete logging backend is supplied by the Kroxylicious proxy runtime |
+| Library                                                    | Version               | Scope                           | Role                                                                                                                                                                                   |
+|------------------------------------------------------------|-----------------------|---------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `io.kroxylicious:kroxylicious-bom`                         | `0.25.0`              | `implementation(platform(...))` | Aligns all Kroxylicious API, runtime, and test-support artifacts                                                                                                                       |
+| `io.kroxylicious:kroxylicious-api`                         | `0.25.0` (BOM)        | `compileOnly`                   | Filter interfaces (`ProduceRequestFilter`, `FetchResponseFilter`, `FilterFactory`), plugin annotations (`@Plugin`, `@PluginImplName`, `@PluginImplConfig`), and `FilterFactoryContext` |
+| `io.kroxylicious:kroxylicious-kafka-message-tools`         | `0.25.0` (BOM)        | `implementation`                | `RecordStream` for batch-preserving produce/fetch record rewrites (not provided transitively by `kroxylicious-runtime:0.25.0`)                                                         |
+| `org.apache.kafka:kafka-clients`                           | `4.3.1`               | `compileOnly`                   | Kafka protocol data types, record batches, and error codes (error behavior verified against 4.3.1 in [ADR 0004](adr/0004-fail-closed-on-storage-errors.md))                            |
+| `com.fasterxml.jackson.dataformat:jackson-dataformat-yaml` | `2.22.3`              | `compileOnly`                   | YAML parsing for `FileMappingSource` (with SnakeYAML `2.5` hardened `LoaderOptions`); version matches `kroxylicious-runtime:0.25.0`                                                    |
+| `org.slf4j:slf4j-api`                                      | `2.0.20` (transitive) | Provided by proxy / AWS SDK     | Logging facade; concrete logging backend is supplied by the Kroxylicious proxy runtime                                                                                                 |
 
 ### Dependency Scoping for Proxy Libraries
 
-Kroxylicious loads filter plugins into a proxy runtime that already supplies `kroxylicious-api`, `kafka-clients`, Jackson/YAML (`2.22.3`), and SLF4J, so those remain `compileOnly`. `kroxylicious-kafka-message-tools` is not included transitively by `kroxylicious-runtime:0.25.0`, so it is declared `implementation`. The AWS SDK modules, including both HTTP clients, are `implementation` because the proxy runtime does not supply them. How these scopes become a plugin distribution is described under [Plugin Distribution](#plugin-distribution).
+Kroxylicious loads filter plugins into a proxy runtime that already supplies `kroxylicious-api`, `kafka-clients`,
+Jackson/YAML (`2.22.3`), and SLF4J, so those remain `compileOnly`. `kroxylicious-kafka-message-tools` is not included
+transitively by `kroxylicious-runtime:0.25.0`, so it is declared `implementation`. The AWS SDK modules, including both
+HTTP clients, are `implementation` because the proxy runtime does not supply them. How these scopes become a plugin
+distribution is described under [Plugin Distribution](#plugin-distribution).
 
 ## Cloud Storage and IAM Dependencies
 
-| Library | Version | Scope | Role |
-| --- | --- | --- | --- |
-| `software.amazon.awssdk:bom` | `2.33.0` | `implementation(platform(...))` | Aligns AWS SDK v2 modules |
-| `software.amazon.awssdk:s3` | `2.33.0` (BOM) | `implementation` | S3 object uploads/downloads and AWS `Region` metadata for mapping validation |
-| `software.amazon.awssdk:sts` | `2.33.0` (BOM) | `implementation` | Per-mapping `sts:AssumeRole` credentials providers ([ADR 0009](adr/0009-assume-one-role-per-storage-mapping.md)) |
-| `software.amazon.awssdk:netty-nio-client` | `2.33.0` (BOM) | `implementation` | Async HTTP client backing `S3AsyncClient`; `software.amazon.awssdk:s3` does not bring it transitively, and without it the async client fails to build ([ADR 0007](adr/0007-shared-nonblocking-object-store.md)) |
-| `org.reactivestreams:reactive-streams` | `1.0.4` | `implementation` | Subscriber and Subscription types for the SDK's streaming response API; the store subscribes to `GetObject` response bodies itself so a download can be bounded and cancelled while it arrives ([ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md)) |
-| `software.amazon.awssdk:url-connection-client` | `2.33.0` (BOM) | `implementation` | Sync HTTP client for the `StsClient` that `StsAssumeRoleCredentialsProvider` refreshes credentials with; that refresh runs on the store's own executor, never on a filter thread ([ADR 0009](adr/0009-assume-one-role-per-storage-mapping.md)) |
+| Library                                        | Version        | Scope                           | Role                                                                                                                                                                                                                                                               |
+|------------------------------------------------|----------------|---------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `software.amazon.awssdk:bom`                   | `2.33.0`       | `implementation(platform(...))` | Aligns AWS SDK v2 modules                                                                                                                                                                                                                                          |
+| `software.amazon.awssdk:s3`                    | `2.33.0` (BOM) | `implementation`                | S3 object uploads/downloads and AWS `Region` metadata for mapping validation                                                                                                                                                                                       |
+| `software.amazon.awssdk:sts`                   | `2.33.0` (BOM) | `implementation`                | Per-mapping `sts:AssumeRole` credentials providers ([ADR 0009](adr/0009-assume-one-role-per-storage-mapping.md))                                                                                                                                                   |
+| `software.amazon.awssdk:netty-nio-client`      | `2.33.0` (BOM) | `implementation`                | Async HTTP client backing `S3AsyncClient`; `software.amazon.awssdk:s3` does not bring it transitively, and without it the async client fails to build ([ADR 0007](adr/0007-shared-nonblocking-object-store.md))                                                    |
+| `org.reactivestreams:reactive-streams`         | `1.0.4`        | `implementation`                | Subscriber and Subscription types for the SDK's streaming response API; the store subscribes to `GetObject` response bodies itself so a download can be bounded and cancelled while it arrives ([ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md)) |
+| `software.amazon.awssdk:url-connection-client` | `2.33.0` (BOM) | `implementation`                | Sync HTTP client for the `StsClient` that `StsAssumeRoleCredentialsProvider` refreshes credentials with; that refresh runs on the store's own executor, never on a filter thread ([ADR 0009](adr/0009-assume-one-role-per-storage-mapping.md))                     |
 
 ## Plugin Distribution
 
-The proxy loads a third-party plugin from `classpath-plugins/<plugin-name>/` onto a classpath it shares with every other plugin, without classloader isolation ([ADR 0011](adr/0011-plugin-distribution-layout.md)). Two Gradle tasks build what goes there:
+The proxy loads a third-party plugin from `classpath-plugins/<plugin-name>/` onto a classpath it shares with every other
+plugin, without classloader isolation ([ADR 0011](adr/0011-plugin-distribution-layout.md)). Two Gradle tasks build what
+goes there:
 
-| Task | Output | Purpose |
-| --- | --- | --- |
-| `assemblePluginDirectory` | `build/plugin/claim-check/` | The plugin JAR plus the libraries on `runtimeClasspath` that the proxy does not supply |
-| `pluginZip` | `build/distributions/record-claim-check-plugin.zip` | The same directory under one top-level `claim-check/` directory, ready to unzip into `classpath-plugins/`; also part of `assemble` |
+| Task                      | Output                                              | Purpose                                                                                                                            |
+|---------------------------|-----------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------|
+| `assemblePluginDirectory` | `build/plugin/claim-check/`                         | The plugin JAR plus the libraries on `runtimeClasspath` that the proxy does not supply                                             |
+| `pluginZip`               | `build/distributions/record-claim-check-plugin.zip` | The same directory under one top-level `claim-check/` directory, ready to unzip into `classpath-plugins/`; also part of `assemble` |
 
-- **Proxy-supplied libraries are excluded.** The build-only `proxySupplied` configuration holds `kroxylicious-runtime`, and a library whose group and module appear in its dependency graph, at any version, is left out of the distribution. `kroxylicious-kafka-message-tools` is bundled because that graph does not contain it.
-- **Netty is pinned.** Every `io.netty` module on `runtimeClasspath` and `testRuntimeClasspath` is forced to the `netty-common` version in the proxy's graph (4.2.18.Final with Kroxylicious 0.25.0). Modules the proxy does not supply but the AWS async HTTP client needs, such as `netty-codec-http2`, are bundled at that version.
-- **Verification:** `PluginDistributionTest` runs in `./gradlew check` against the directory and zip that these tasks build.
+- **Proxy-supplied libraries are excluded.** The build-only `proxySupplied` configuration holds `kroxylicious-runtime`,
+  and a library whose group and module appear in its dependency graph, at any version, is left out of the distribution.
+  `kroxylicious-kafka-message-tools` is bundled because that graph does not contain it, although the 0.25.0 image's
+  `libs/` also carries it at the same version. `modulesOnlyTheProxyImageSupplies` in `build.gradle.kts` names the
+  libraries that the image carries beyond that graph, currently `commons-codec`.
+- **Netty is pinned.** Every `io.netty` module on `runtimeClasspath` and `testRuntimeClasspath` is forced to the
+  `netty-common` version in the proxy's graph (4.2.18.Final with Kroxylicious 0.25.0). Modules the proxy does not supply
+  but the AWS async HTTP client needs, such as `netty-codec-http2`, are bundled at that version.
+- **Verification:** `PluginDistributionTest` runs in `./gradlew check` against the directory and zip that these tasks
+  build.
+- **Image:** `deploy/docker/Dockerfile` copies the directory into the pinned `quay.io/kroxylicious/proxy:0.25.0`, and
+  `deploy/docker/check-classpath-overlap.sh` reports every class that the directory repeats from a different JAR in that
+  image.
 
 ### No Kubernetes Dependency in Core
 
-Per [ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md), the core artifact intentionally has **no** Kubernetes client dependency. Kubernetes integration uses either a controller projecting `StorageMapping` CRDs to the file read by `FileMappingSource`, or a separate optional module implementing `io.github.tm.claimcheck.spi.MappingSourceFactory`.
+Per [ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md), the core artifact intentionally has **no**
+Kubernetes client dependency. Kubernetes integration uses either a controller projecting `StorageMapping` CRDs to the
+file read by `FileMappingSource`, or a separate optional module implementing
+`io.github.tm.claimcheck.spi.MappingSourceFactory`.
 
 ## Testing Stack
 
-| Library | Version | Scope | Role |
-| --- | --- | --- | --- |
-| `org.junit.jupiter:junit-jupiter` | `6.1.3` | `testImplementation` | Unit and integration test framework (`@Test`, `@ParameterizedTest`, `@TempDir`) |
-| `org.junit.platform:junit-platform-launcher` | `6.1.3` | `testRuntimeOnly` | JUnit Platform test execution under Gradle |
-| `io.kroxylicious:kroxylicious-filter-test-support` | `0.25.0` (BOM) | `testImplementation` | Unit test helpers and assertions for Kafka protocol filters |
-| `io.kroxylicious:kroxylicious-integration-test-support` | `0.25.0` (BOM) | `testImplementation` | In-VM Kroxylicious proxy and real Kafka producer/consumer integration tests (also brings in Netty, AssertJ, Awaitility, and Testcontainers) |
-| `io.kroxylicious:kroxylicious-runtime` | `0.25.0` (BOM) | `testRuntimeOnly` (and transitive test compile via integration test support) | Runs real Kroxylicious plugin discovery (`ServiceBasedPluginFactoryRegistry`, `NettyFilterContext`, `ConfigParser`) and YAML parsing during tests |
-| `org.apache.kafka:kafka_2.13` | `4.3.1` | `testRuntimeOnly` | Provides the in-VM KRaft Kafka broker for `InVMKafkaCluster` integration tests (`ClaimCheckFilterIntegrationTest`) without Docker |
-| `org.testcontainers:testcontainers` | `2.0.5` (transitive via integration test support) | `testImplementation` | Runs the disposable LocalStack container (`localstack/localstack:4.9`) behind `S3StoreIntegrationTest`; the core module is used directly, with no LocalStack module dependency |
+| Library                                                 | Version                                           | Scope                                                                        | Role                                                                                                                                                                           |
+|---------------------------------------------------------|---------------------------------------------------|------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `org.junit.jupiter:junit-jupiter`                       | `6.1.3`                                           | `testImplementation`                                                         | Unit and integration test framework (`@Test`, `@ParameterizedTest`, `@TempDir`)                                                                                                |
+| `org.junit.platform:junit-platform-launcher`            | `6.1.3`                                           | `testRuntimeOnly`                                                            | JUnit Platform test execution under Gradle                                                                                                                                     |
+| `io.kroxylicious:kroxylicious-filter-test-support`      | `0.25.0` (BOM)                                    | `testImplementation`                                                         | Unit test helpers and assertions for Kafka protocol filters                                                                                                                    |
+| `io.kroxylicious:kroxylicious-integration-test-support` | `0.25.0` (BOM)                                    | `testImplementation`                                                         | In-VM Kroxylicious proxy and real Kafka producer/consumer integration tests (also brings in Netty, AssertJ, Awaitility, and Testcontainers)                                    |
+| `io.kroxylicious:kroxylicious-runtime`                  | `0.25.0` (BOM)                                    | `testRuntimeOnly` (and transitive test compile via integration test support) | Runs real Kroxylicious plugin discovery (`ServiceBasedPluginFactoryRegistry`, `NettyFilterContext`, `ConfigParser`) and YAML parsing during tests                              |
+| `org.apache.kafka:kafka_2.13`                           | `4.3.1`                                           | `testRuntimeOnly`                                                            | Provides the in-VM KRaft Kafka broker for `InVMKafkaCluster` integration tests (`ClaimCheckFilterIntegrationTest`) without Docker                                              |
+| `org.testcontainers:testcontainers`                     | `2.0.5` (transitive via integration test support) | `testImplementation`                                                         | Runs the disposable LocalStack container (`localstack/localstack:4.9`) behind `S3StoreIntegrationTest`; the core module is used directly, with no LocalStack module dependency |
 
-Tests must remain deterministic and must never require production AWS credentials or a personal AWS account. `S3StoreIntegrationTest` targets a disposable LocalStack container with static test credentials and is skipped when no Docker daemon is reachable, so `./gradlew check` passes with or without Docker.
+Tests must remain deterministic and must never require production AWS credentials or a personal AWS account.
+`S3StoreIntegrationTest` targets a disposable LocalStack container with static test credentials and is skipped when no
+Docker daemon is reachable, so `./gradlew check` passes with or without Docker. `DeployScriptsTest` runs the scripts
+under `deploy/` against stand-in `docker`, `kind`, and `kubectl` commands, so it needs neither Docker nor a cluster,
+only `sh`, `unzip`, `join`, and `awk`, and is skipped on Windows, where those POSIX shell scripts do not run.
 
 ## Target Local and Deployment Stack (Planned)
 
-- **Local end-to-end cluster:** `kind` (Kubernetes in Docker) with Strimzi (single KRaft Kafka broker), MinIO (multiple buckets with lifecycle expiration rules), and Kroxylicious running with this filter JAR and a ConfigMap-mounted mappings file.
-- **Cloud verification:** Amazon EKS with IAM Roles for Service Accounts (IRSA) for the proxy role (`sts:AssumeRole` only) and team-owned IAM roles and encrypted S3 buckets.
+- **Local end-to-end cluster (smoke-tested on arm64):** `kind` (Kubernetes in Docker) with one combined KRaft node,
+  LocalStack for S3 and STS with a lifecycle expiration rule, and the proxy image from `deploy/docker` with
+  ConfigMap-mounted proxy configuration and mappings file. See [deploy/README.md](../deploy/README.md).
+
+| Image                        | Version                             | Role                                                                                     |
+|------------------------------|-------------------------------------|------------------------------------------------------------------------------------------|
+| `quay.io/kroxylicious/proxy` | `0.25.0`, pinned by digest          | Base of the proxy image; keep in step with `kroxylicious` in `gradle/libs.versions.toml` |
+| `apache/kafka`               | `4.3.1`                             | The single KRaft node behind the proxy                                                   |
+| `localstack/localstack`      | `4.9`                               | S3 and STS emulation, the same image as `S3StoreIntegrationTest`                         |
+| `kindest/node`               | the default of the installed `kind` | The kind node                                                                            |
+
+LocalStack stands in for the planned MinIO because the store calls `sts:AssumeRole` per mapping and the LocalStack suite
+already exercises that path; MinIO was not tried. A plain Kafka image stands in for the planned Strimzi because the
+filter does not depend on the operator, which would add an operator, its CRDs, and more images to a memory-limited local
+Docker VM.
+
+- **Cloud verification:** Amazon EKS with IAM Roles for Service Accounts (IRSA) for the proxy role (`sts:AssumeRole`
+  only) and team-owned IAM roles and encrypted S3 buckets.
 
 ## Upgrade Verification Checklist
 
 When upgrading `kroxylicious` or `kafka-clients` in `gradle/libs.versions.toml`:
 
-1. Re-verify Kafka Java producer/consumer handling of `REQUEST_TIMED_OUT`, `MESSAGE_TOO_LARGE`, `UNKNOWN_SERVER_ERROR`, and `CORRUPT_MESSAGE` ([ADR 0004](adr/0004-fail-closed-on-storage-errors.md)).
+1. Re-verify Kafka Java producer/consumer handling of `REQUEST_TIMED_OUT`, `MESSAGE_TOO_LARGE`, `UNKNOWN_SERVER_ERROR`,
+   and `CORRUPT_MESSAGE` ([ADR 0004](adr/0004-fail-closed-on-storage-errors.md)).
 2. Keep `jackson-dataformat-yaml` aligned with the Jackson version provided by `kroxylicious-runtime`.
 3. Re-run `./gradlew check` and verify plugin discovery (`FileMappingSourceTest`) and `RecordStream` compatibility.
-4. Confirm that `PluginDistributionTest` passes and that the Netty version the proxy supplies still works with the AWS async HTTP client in the LocalStack suite ([ADR 0011](adr/0011-plugin-distribution-layout.md)).
+4. Confirm that `PluginDistributionTest` passes and that the Netty version the proxy supplies still works with the AWS
+   async HTTP client in the LocalStack suite ([ADR 0011](adr/0011-plugin-distribution-layout.md)).
+5. Update the proxy image tag and digest in `deploy/docker/Dockerfile`, then run
+   `deploy/docker/check-classpath-overlap.sh` against the new image and add any library it reports to
+   `modulesOnlyTheProxyImageSupplies`.
