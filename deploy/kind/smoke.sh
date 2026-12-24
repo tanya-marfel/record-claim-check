@@ -40,6 +40,20 @@ count() {
     tr -d ' '
 }
 
+record() {
+    head -n "$1" "$2" | tail -n 1
+}
+
+assert_record_is_only() {
+    file=$1
+    number=$2
+    length=$3
+    character=$4
+    description=$5
+    [ "$(record "$number" "$file" | wc -c | count)" -eq $((length + 1)) ] || fail "$description has the wrong length"
+    [ "$(record "$number" "$file" | tr -d "$character\n" | wc -c | count)" -eq 0 ] || fail "$description was altered"
+}
+
 $bin/kafka-topics.sh --bootstrap-server "$broker" --create --topic "$TOPIC" --partitions 1 --replication-factor 1 >/dev/null
 
 { repeated_value 1024 b; repeated_value 1025 c; repeated_value 5000 a; } |
@@ -51,18 +65,14 @@ $bin/kafka-console-consumer.sh --bootstrap-server "$broker" --topic "$TOPIC" --f
     --max-messages 3 --timeout-ms 40000 >/tmp/from-broker.txt 2>/dev/null || true
 
 [ "$(wc -l </tmp/through-proxy.txt | count)" -eq 3 ] || fail "the consumer behind the proxy did not receive 3 records"
-[ "$(awk '{printf "%d ", length($0)}' /tmp/through-proxy.txt)" = "1024 1025 5000 " ] ||
-    fail "a value restored by the proxy has the wrong length"
-[ -z "$(sed -n 1p /tmp/through-proxy.txt | tr -d b)" ] || fail "record 1 was altered"
-[ -z "$(sed -n 2p /tmp/through-proxy.txt | tr -d c)" ] || fail "record 2 was not restored"
-[ -z "$(sed -n 3p /tmp/through-proxy.txt | tr -d a)" ] || fail "record 3 was not restored"
+assert_record_is_only /tmp/through-proxy.txt 1 1024 b "record 1 restored by the proxy"
+assert_record_is_only /tmp/through-proxy.txt 2 1025 c "record 2 restored by the proxy"
+assert_record_is_only /tmp/through-proxy.txt 3 5000 a "record 3 restored by the proxy"
 [ "$(grep -a -c KRC1 /tmp/through-proxy.txt || true)" -eq 0 ] || fail "an envelope reached the consumer"
 
 [ "$(grep -a -o KRC1 /tmp/from-broker.txt | wc -l | count)" -eq 2 ] ||
     fail "the broker does not hold exactly two envelopes"
-[ "$(sed -n 1p /tmp/from-broker.txt | awk '{print length($0)}')" -eq 1024 ] ||
-    fail "the value at the threshold was not left in the record"
-[ -z "$(sed -n 1p /tmp/from-broker.txt | tr -d b)" ] || fail "the value at the threshold was altered"
+assert_record_is_only /tmp/from-broker.txt 1 1024 b "the value at the threshold on the broker"
 
 echo "ok: three values restored through the proxy, two envelopes and one inline value on the broker"
 POD_SCRIPT

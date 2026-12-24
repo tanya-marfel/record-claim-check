@@ -173,6 +173,7 @@ class DeployScriptsTest {
         Result result = runSmokeTest();
 
         assertEquals(0, result.exitCode(), result.output());
+        assertTrue(result.output().contains("ok: three values restored through the proxy"), result.output());
         assertTrue(result.output().contains("PASS"), result.output());
         List<String> kubectlCalls = Files.readAllLines(callsLog).stream().filter(line -> line.startsWith("kubectl ")).toList();
         assertEquals(3, kubectlCalls.size(), kubectlCalls.toString());
@@ -194,6 +195,37 @@ class DeployScriptsTest {
 
         assertNotEquals(0, result.exitCode(), result.output());
         assertTrue(result.output().contains(expectedMessage), result.output());
+        assertFalse(result.output().contains("PASS"), result.output());
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @CsvSource(delimiter = '|', textBlock = """
+            the first byte of the first restored value is NUL        | NUL_IN_RECORD_1     | 1    | record 1 restored by the proxy was altered
+            a middle byte of the first restored value is NUL         | NUL_IN_RECORD_1     | 500  | record 1 restored by the proxy was altered
+            a middle byte of the second restored value is NUL        | NUL_IN_RECORD_2     | 600  | record 2 restored by the proxy was altered
+            the last byte of the third restored value is NUL         | NUL_IN_RECORD_3     | 5000 | record 3 restored by the proxy was altered
+            a middle byte of the value left inline on the broker is NUL | NUL_IN_BROKER_VALUE | 500  | the value at the threshold on the broker was altered
+            """)
+    void smokeTestFailsWhenARestoredOrInlineValueHoldsANulByteInPlaceOfAnExpectedOne(String scenario, String variable, String position,
+                                                                                    String expectedMessage)
+            throws Exception {
+        installKubectlForSmokeTest(null);
+
+        Result result = runSmokeTest(Map.of(variable, position));
+
+        assertNotEquals(0, result.exitCode(), result.output());
+        assertTrue(result.output().contains(expectedMessage), result.output());
+        assertFalse(result.output().contains("PASS"), result.output());
+    }
+
+    @Test
+    void smokeTestFailsWhenARestoredValueIsOneByteShort() throws Exception {
+        installKubectlForSmokeTest(null);
+
+        Result result = runSmokeTest(Map.of("LENGTH_OF_RECORD_1", "1023"));
+
+        assertNotEquals(0, result.exitCode(), result.output());
+        assertTrue(result.output().contains("record 1 restored by the proxy has the wrong length"), result.output());
         assertFalse(result.output().contains("PASS"), result.output());
     }
 
@@ -261,7 +293,40 @@ class DeployScriptsTest {
     }
 
     private Result runSmokeTest() throws IOException, InterruptedException {
-        return run(Map.of("KUBECONFIG_FILE", kubeconfig().toString()), deployDirectory.resolve("kind/smoke.sh").toString());
+        return runSmokeTest(Map.of());
+    }
+
+    private Result runSmokeTest(Map<String, String> corruption) throws IOException, InterruptedException {
+        Path kafkaBin = Files.createDirectories(workDirectory.resolve("smoke-kafka-bin"));
+        writeExecutable(kafkaBin.resolve("kafka-topics.sh"), "exit 0\n");
+        writeExecutable(kafkaBin.resolve("kafka-console-producer.sh"), "cat >/dev/null\n");
+        writeExecutable(kafkaBin.resolve("kafka-console-consumer.sh"), """
+                emit() {
+                  if [ "$3" -eq 0 ]; then
+                    head -c "$1" /dev/zero | tr '\\0' "$2"
+                  else
+                    head -c $(($3 - 1)) /dev/zero | tr '\\0' "$2"
+                    printf '\\0'
+                    head -c $(($1 - $3)) /dev/zero | tr '\\0' "$2"
+                  fi
+                  echo
+                }
+                case " $* " in
+                  *" claim-check-proxy:9192 "*)
+                    emit "${LENGTH_OF_RECORD_1:-1024}" b "${NUL_IN_RECORD_1:-0}"
+                    emit 1025 c "${NUL_IN_RECORD_2:-0}"
+                    emit 5000 a "${NUL_IN_RECORD_3:-0}" ;;
+                  *)
+                    emit 1024 b "${NUL_IN_BROKER_VALUE:-0}"
+                    echo "KRC1 stand-in envelope one"
+                    echo "KRC1 stand-in envelope two" ;;
+                esac
+                """);
+        Map<String, String> environment = new HashMap<>(corruption);
+        environment.put("KUBECONFIG_FILE", kubeconfig().toString());
+        environment.put("KAFKA_BIN", kafkaBin.toString());
+        environment.put("POD_TMP", Files.createDirectories(workDirectory.resolve("pod-tmp")).toString());
+        return run(environment, deployDirectory.resolve("kind/smoke.sh").toString());
     }
 
     private Result runMeasurement(String producerBehaviour) throws IOException, InterruptedException {
@@ -380,7 +445,10 @@ class DeployScriptsTest {
                 all="$*"
                 case "$all" in
                   FAILURE
-                  *"exec -i deploy/kafka"*) cat >/dev/null ;;
+                  *"exec -i deploy/kafka"*)
+                    while [ "$1" != "--" ]; do shift; done
+                    shift
+                    sed -e "s#/opt/kafka/bin#$KAFKA_BIN#" -e "s#/tmp/#$POD_TMP/#g" | "$@" ;;
                   *awslocal*)
                     rest=${all#*claim-checks/}
                     topic=${rest%%/*}
