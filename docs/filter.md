@@ -17,7 +17,7 @@ metadata:
   name: orders-large-payloads
   namespace: team-orders
 spec:
-  topics: ["orders.large"]
+  topics: [ "orders.large" ]
   bucketName: example-claim-checks-orders
   region: eu-west-1
   roleArn: arn:aws:iam::111122223333:role/claim-check/orders
