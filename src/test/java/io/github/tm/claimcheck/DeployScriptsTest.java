@@ -214,6 +214,7 @@ class DeployScriptsTest {
             the producer exits with an error                  | exits-with-an-error | the producer exited with an error
             the producer exits without reporting a record     | reports-no-record   | the producer did not report one record sent
             the background load reports no latency            | load-reports-nothing | the background load reported no latency
+            the background load fails after reporting latency | load-fails-after-reporting | the background load producer exited with status 1
             """)
     void measurementFailsInsteadOfReportingAZeroWhenAProducerFails(String scenario, String behaviour, String expectedMessage) throws Exception {
         installKubectlForMeasurement(null);
@@ -272,6 +273,10 @@ class DeployScriptsTest {
                     if [ "$PRODUCER_BEHAVIOUR" != load-reports-nothing ]; then
                       echo "51 records sent, 50.0 records/sec (0.00 MB/sec), 3.10 ms avg latency, 7.00 ms max latency."
                       echo "100 records sent, 50.0 records/sec (0.00 MB/sec), 3.20 ms avg latency, 9.00 ms max latency."
+                    fi
+                    if [ "$PRODUCER_BEHAVIOUR" = load-fails-after-reporting ]; then
+                      echo "ERROR: lost the connection to the proxy" >&2
+                      exit 1
                     fi ;;
                   *)
                     case "$PRODUCER_BEHAVIOUR" in

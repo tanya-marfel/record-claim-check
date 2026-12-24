@@ -35,6 +35,7 @@ measure_in_tools_pod() {
 set -eu
 bin=/opt/kafka/bin
 load_file=/tmp/first-use-load.txt
+load_status_file=/tmp/first-use-load.status
 
 fail() {
     echo "FAIL: $*" >&2
@@ -61,7 +62,9 @@ one_record_latency_ms() {
 "$bin/kafka-topics.sh" --bootstrap-server "$BROKER" --create --topic "$TOPIC" --partitions 1 --replication-factor 1 >/dev/null
 "$bin/kafka-topics.sh" --bootstrap-server "$BROKER" --create --topic "$TOPIC.load" --partitions 1 --replication-factor 1 >/dev/null
 
-produce "$TOPIC.load" 1500 "$SMALL" 50 | while IFS= read -r line; do printf '%s %s\n' "$(now_ms)" "$line"; done >"$load_file" &
+rm -f "$load_status_file"
+{ load_status=0; produce "$TOPIC.load" 1500 "$SMALL" 50 || load_status=$?; echo "$load_status" >"$load_status_file"; } |
+    while IFS= read -r line; do printf '%s %s\n' "$(now_ms)" "$line"; done >"$load_file" &
 load_pid=$!
 sleep 10
 
@@ -70,6 +73,8 @@ cold=$(one_record_latency_ms "$TOPIC")
 cold_end=$(now_ms)
 warm=$(one_record_latency_ms "$TOPIC")
 wait "$load_pid"
+load_status=$(cat "$load_status_file" 2>/dev/null) || fail "the background load did not record how its producer ended"
+[ "$load_status" = 0 ] || fail "the background load producer exited with status $load_status, so a stall could not be seen"
 
 awk -v start="$cold_start" -v end="$cold_end" -v cold="$cold" -v warm="$warm" '
     / ms max latency/ {
