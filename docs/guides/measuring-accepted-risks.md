@@ -20,14 +20,20 @@ nothing. Run it where the proxy will run.
 ## Before you start
 
 - Use a proxy that serves no traffic you care about. The first measurement restarts the proxy on every run, and the
-  shutdown one deletes its pod.
+  shutdown one deletes its pod. The first measurement needs a proxy deployment with exactly one replica, because the
+  load, the cold produce, and the warm produce must reach the same pod, and it refuses to start otherwise.
 - Use the proxy's production CPU and memory limits, the production image, and a copy of the production mappings. Without
   the limits, the stall is hidden.
 - Use a pod that has the Kafka command-line tools at `/opt/kafka/bin`, plus `sh`, `awk`, and `date`, and a network path
   to the proxy and to the brokers. The `kafka` pod in `deploy/kind` is one; so is any pod running the `apache/kafka`
   image.
 - Choose a topic pattern that a mapping covers, and two value sizes: one below the mapping's `thresholdBytes` and one
-  above it.
+  above it. The large value must also stay within the filter's `maxValueBytes`, which is 16 MiB unless the filter
+  configuration sets it, and which a mapping cannot raise. `SMALL_BYTES`, `LARGE_BYTES`, and `RUNS` must be positive
+  whole numbers, and the script refuses anything else before it touches the cluster. It sets each producer's
+  `max.request.size` to `LARGE_BYTES` plus 1 MiB and its `buffer.memory` to twice that, and to at least 32 MiB, so
+  Kafka's 1 MiB default for a request does not block a larger value. The producer in the tools pod runs with a 512 MiB
+  heap. The kind rehearsal measured values of 5,000, 2,000,000, and 10,000,000 bytes.
 - Pass an explicit kubeconfig, context, and namespace to every command, so that none of them reaches whatever cluster
   your shell currently points at. Every example below uses a `k` function for that. Set the three variables to yours
   first; the function refuses to run while one of them is unset or empty.
@@ -58,8 +64,9 @@ nothing. Run it where the proxy will run.
    maximum latency in the window around the cold produce.
 
 The script stops with a `FAIL:` message and a non-zero status instead of printing a row when a producer exits with an
-error or reports no record sent, when the load reports no latency or its producer exits with an error, or when a
-`kubectl` call fails. A zero in a row is therefore a measurement, not a failed step.
+error or reports no record sent, when the load's producer exits with an error, when the load reports no latency during
+the first large produce or none outside it, or when a `kubectl` call fails. A zero in a row is therefore a measurement,
+not a failed step.
 
 Run it against the kind environment with its defaults, or point it at another deployment:
 

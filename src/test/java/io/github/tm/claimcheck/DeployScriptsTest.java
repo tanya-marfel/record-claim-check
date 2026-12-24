@@ -236,7 +236,8 @@ class DeployScriptsTest {
         Result result = runMeasurement("reports-a-latency");
 
         assertEquals(0, result.exitCode(), result.output());
-        assertTrue(result.output().contains("1 133 133 0 "), result.output());
+        assertTrue(result.output().contains("\n1 133 133 0 9 7\n"),
+                "cold, warm, their difference, the load's median window maximum outside the first use, and its maximum during it: " + result.output());
         assertTrue(MEASUREMENT_ROW.matcher(result.output()).find(), result.output());
         assertTrue(result.output().contains("Created AWS clients for region=eu-west-1"), result.output());
     }
@@ -247,6 +248,8 @@ class DeployScriptsTest {
             the producer exits without reporting a record     | reports-no-record   | the producer did not report one record sent
             the background load reports no latency            | load-reports-nothing | the background load reported no latency
             the background load fails after reporting latency | load-fails-after-reporting | the background load producer exited with status 1
+            the load reports nothing while the first large produce runs | load-reports-only-outside-the-window | the background load reported no latency while the first large produce ran
+            the load reports nothing outside the first large produce    | load-reports-only-inside-the-window  | the background load reported no latency outside the first large produce
             """)
     void measurementFailsInsteadOfReportingAZeroWhenAProducerFails(String scenario, String behaviour, String expectedMessage) throws Exception {
         installKubectlForMeasurement(null);
@@ -256,6 +259,61 @@ class DeployScriptsTest {
         assertNotEquals(0, result.exitCode(), result.output());
         assertTrue(result.output().contains(expectedMessage), result.output());
         assertFalse(MEASUREMENT_ROW.matcher(result.output()).find(), "a failed run must not print a measurement row: " + result.output());
+    }
+
+    @Test
+    void measurementRefusesAProxyWithSeveralReplicasBeforeRestartingIt() throws Exception {
+        installKubectlForMeasurement(null);
+
+        Result result = runMeasurement("reports-a-latency", Map.of("PROXY_REPLICAS", "3"));
+
+        assertNotEquals(0, result.exitCode(), result.output());
+        assertTrue(result.output().contains("has 3 replicas"), result.output());
+        assertFalse(Files.readString(callsLog).contains("rollout restart"), "the proxy must not be restarted: " + Files.readString(callsLog));
+        assertFalse(MEASUREMENT_ROW.matcher(result.output()).find(), result.output());
+    }
+
+    @ParameterizedTest(name = "{0}={1}")
+    @CsvSource(delimiter = '|', textBlock = """
+            LARGE_BYTES | abc
+            LARGE_BYTES | 0
+            LARGE_BYTES | -1
+            LARGE_BYTES | 1.5
+            LARGE_BYTES | 010
+            SMALL_BYTES | ten
+            RUNS        | 0
+            """)
+    void measurementRejectsASizeOrRunCountThatIsNotAPositiveWholeNumberBeforeTouchingTheCluster(String variable, String value) throws Exception {
+        installKubectlForMeasurement(null);
+
+        Result result = runMeasurement("reports-a-latency", Map.of(variable, value));
+
+        assertNotEquals(0, result.exitCode(), result.output());
+        assertTrue(result.output().contains(variable + " must be a positive whole number"), result.output());
+        assertFalse(Files.exists(callsLog) && Files.readString(callsLog).contains("kubectl "), "no cluster call may be made: " + result.output());
+    }
+
+    @ParameterizedTest(name = "a large value of {0} bytes")
+    @CsvSource(delimiter = '|', textBlock = """
+            5000     | 1053576  | 33554432
+            2000000  | 3048576  | 33554432
+            20000000 | 21048576 | 42097152
+            """)
+    void measurementRaisesTheProducerLimitsSoThatTheLargeValueIsNotBlockedByTheKafkaDefaults(String largeBytes, String maxRequestSize,
+                                                                                            String bufferMemory)
+            throws Exception {
+        installKubectlForMeasurement(null);
+
+        Result result = runMeasurement("reports-a-latency", Map.of("LARGE_BYTES", largeBytes));
+
+        assertEquals(0, result.exitCode(), result.output());
+        List<String> largeProduces = Files.readAllLines(workDirectory.resolve("producer-args.log")).stream()
+                .filter(line -> line.contains("--record-size " + largeBytes + " ")).toList();
+        assertEquals(2, largeProduces.size(), "the cold and the warm produce: " + largeProduces);
+        for (String produce : largeProduces) {
+            assertTrue(produce.contains("max.request.size=" + maxRequestSize), "room for the value and the record overhead: " + produce);
+            assertTrue(produce.contains("buffer.memory=" + bufferMemory), "a buffer that holds at least two such requests: " + produce);
+        }
     }
 
     @ParameterizedTest(name = "{0}")
@@ -330,19 +388,29 @@ class DeployScriptsTest {
     }
 
     private Result runMeasurement(String producerBehaviour) throws IOException, InterruptedException {
+        return runMeasurement(producerBehaviour, Map.of());
+    }
+
+    private Result runMeasurement(String producerBehaviour, Map<String, String> extraEnvironment) throws IOException, InterruptedException {
         Path kafkaBin = Files.createDirectories(workDirectory.resolve("kafka-bin"));
         writeExecutable(kafkaBin.resolve("kafka-topics.sh"), "exit 0\n");
         writeExecutable(kafkaBin.resolve("kafka-producer-perf-test.sh"), """
+                echo "$*" >> "$POD_TMP/producer-args.log"
+                inside_the_window="51 records sent, 50.0 records/sec (0.00 MB/sec), 3.10 ms avg latency, 7.00 ms max latency."
+                outside_the_window="100 records sent, 50.0 records/sec (0.00 MB/sec), 3.20 ms avg latency, 9.00 ms max latency."
                 case " $* " in
                   *" --num-records 1500 "*)
-                    if [ "$PRODUCER_BEHAVIOUR" != load-reports-nothing ]; then
-                      echo "51 records sent, 50.0 records/sec (0.00 MB/sec), 3.10 ms avg latency, 7.00 ms max latency."
-                      echo "100 records sent, 50.0 records/sec (0.00 MB/sec), 3.20 ms avg latency, 9.00 ms max latency."
-                    fi
-                    if [ "$PRODUCER_BEHAVIOUR" = load-fails-after-reporting ]; then
-                      echo "ERROR: lost the connection to the proxy" >&2
-                      exit 1
-                    fi ;;
+                    case "$PRODUCER_BEHAVIOUR" in
+                      load-reports-nothing) ;;
+                      load-reports-only-inside-the-window) echo "$inside_the_window" ;;
+                      load-reports-only-outside-the-window) sleep 1.5; echo "$outside_the_window" ;;
+                      load-fails-after-reporting)
+                        echo "$inside_the_window"
+                        echo "$outside_the_window"
+                        echo "ERROR: lost the connection to the proxy" >&2
+                        exit 1 ;;
+                      *) echo "$inside_the_window"; sleep 1.5; echo "$outside_the_window" ;;
+                    esac ;;
                   *)
                     case "$PRODUCER_BEHAVIOUR" in
                       exits-with-an-error) echo "ERROR: could not send the record" >&2; exit 1 ;;
@@ -351,13 +419,26 @@ class DeployScriptsTest {
                     esac ;;
                 esac
                 """);
-        installStub("sleep", "exit 0\n");
-        return run(Map.of(
+        installStub("sleep", """
+                case "$1" in
+                  10) exit 0 ;;
+                  *) exec /bin/sleep "$@" ;;
+                esac
+                """);
+        installStub("date", """
+                if [ "$1" = "+%s%N" ]; then
+                  exec perl -MTime::HiRes=gettimeofday -e '($seconds, $microseconds) = gettimeofday; printf "%d%06d000\\n", $seconds, $microseconds'
+                fi
+                exec /bin/date "$@"
+                """);
+        Map<String, String> environment = new HashMap<>(Map.of(
                 "KUBECONFIG_FILE", kubeconfig().toString(),
                 "RUNS", "1",
                 "KAFKA_BIN", kafkaBin.toString(),
-                "PRODUCER_BEHAVIOUR", producerBehaviour),
-                deployDirectory.resolve("kind/measure-first-use.sh").toString());
+                "POD_TMP", Files.createDirectories(workDirectory).toString(),
+                "PRODUCER_BEHAVIOUR", producerBehaviour));
+        environment.putAll(extraEnvironment);
+        return run(environment, deployDirectory.resolve("kind/measure-first-use.sh").toString());
     }
 
     private Path kubeconfig() {
@@ -473,7 +554,8 @@ class DeployScriptsTest {
                   *"exec -i deploy/kafka"*)
                     while [ "$1" != "--" ]; do shift; done
                     shift
-                    sed "s#/opt/kafka/bin#$KAFKA_BIN#" | "$@" ;;
+                    sed -e "s#/opt/kafka/bin#$KAFKA_BIN#" -e "s#/tmp/#$POD_TMP/#g" | "$@" ;;
+                  *"spec.replicas"*) echo "${PROXY_REPLICAS:-1}" ;;
                   *"get deployment"*) echo 1 ;;
                   *"get pods"*) echo pod/claim-check-proxy-abc ;;
                   *" logs "*) echo "2026-12-22T10:00:00Z Created AWS clients for region=eu-west-1" ;;

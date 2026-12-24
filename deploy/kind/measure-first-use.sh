@@ -22,6 +22,22 @@ fail() {
     exit 1
 }
 
+require_positive_whole_number() {
+    case "$2" in
+        '' | 0* | *[!0-9]*) fail "$1 must be a positive whole number without leading zeros, not '$2'" ;;
+    esac
+}
+
+require_positive_whole_number SMALL_BYTES "$small_bytes"
+require_positive_whole_number LARGE_BYTES "$large_bytes"
+require_positive_whole_number RUNS "$runs"
+
+request_headroom_bytes=1048576
+default_buffer_memory_bytes=33554432
+max_request_size=$((large_bytes + request_headroom_bytes))
+buffer_memory=$((max_request_size * 2))
+[ "$buffer_memory" -ge "$default_buffer_memory_bytes" ] || buffer_memory=$default_buffer_memory_bytes
+
 in_cluster() {
     kubectl --kubeconfig "$KUBECONFIG" --context "$context" --namespace "$namespace" "$@"
 }
@@ -31,7 +47,8 @@ in_tools_pod() {
 }
 
 measure_in_tools_pod() {
-    in_tools_pod env PROXY="$proxy_bootstrap" BROKER="$broker_bootstrap" SMALL="$small_bytes" LARGE="$large_bytes" TOPIC="$1" sh -s <<'POD_SCRIPT'
+    in_tools_pod env PROXY="$proxy_bootstrap" BROKER="$broker_bootstrap" SMALL="$small_bytes" LARGE="$large_bytes" \
+        MAX_REQUEST_SIZE="$max_request_size" BUFFER_MEMORY="$buffer_memory" TOPIC="$1" sh -s <<'POD_SCRIPT'
 set -eu
 bin=/opt/kafka/bin
 load_file=/tmp/first-use-load.txt
@@ -48,7 +65,8 @@ now_ms() {
 
 produce() {
     "$bin/kafka-producer-perf-test.sh" --bootstrap-server "$PROXY" --topic "$1" --num-records "$2" \
-        --record-size "$3" --throughput "$4" --reporting-interval 100 --command-property acks=all 2>&1
+        --record-size "$3" --throughput "$4" --reporting-interval 100 \
+        --command-property acks=all max.request.size="$MAX_REQUEST_SIZE" buffer.memory="$BUFFER_MEMORY" 2>&1
 }
 
 one_record_latency_ms() {
@@ -82,6 +100,7 @@ awk -v start="$cold_start" -v end="$cold_end" -v cold="$cold" -v warm="$warm" '
         max = substr($0, RSTART, RLENGTH) + 0
         reported++
         if ($1 >= start - 500 && $1 <= end + 500) {
+            inside++
             if (max > during) during = max
         }
         else {
@@ -91,6 +110,14 @@ awk -v start="$cold_start" -v end="$cold_end" -v cold="$cold" -v warm="$warm" '
     END {
         if (reported == 0) {
             print "FAIL: the background load reported no latency, so a stall could not be seen" > "/dev/stderr"
+            exit 1
+        }
+        if (inside == 0) {
+            print "FAIL: the background load reported no latency while the first large produce ran, so a stall could not be seen" > "/dev/stderr"
+            exit 1
+        }
+        if (n == 0) {
+            print "FAIL: the background load reported no latency outside the first large produce, so there is nothing to compare the first use with" > "/dev/stderr"
             exit 1
         }
         for (i = 1; i <= n; i++) {
@@ -106,6 +133,10 @@ awk -v start="$cold_start" -v end="$cold_end" -v cold="$cold" -v warm="$warm" '
 POD_SCRIPT
 }
 
+replicas=$(in_cluster get "deployment/$proxy_deployment" -o jsonpath='{.spec.replicas}') ||
+    fail "could not read the replica count of deployment/$proxy_deployment"
+[ "$replicas" = 1 ] ||
+    fail "deployment/$proxy_deployment has ${replicas:-no} replicas; the load, the cold produce and the warm produce must reach one pod, so scale it to 1 for the measurement"
 cpu_limit=$(in_cluster get "deployment/$proxy_deployment" -o jsonpath='{.spec.template.spec.containers[0].resources.limits.cpu}')
 echo "proxy $context/$namespace/$proxy_deployment, cpu limit ${cpu_limit:-none}, small value $small_bytes bytes, large value $large_bytes bytes, $runs runs"
 echo "each run restarts the proxy, so do not point this at a proxy that serves traffic"
