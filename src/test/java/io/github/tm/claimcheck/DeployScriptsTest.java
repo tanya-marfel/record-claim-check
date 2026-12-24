@@ -529,7 +529,7 @@ class DeployScriptsTest {
                   *"exec -i deploy/kafka"*)
                     while [ "$1" != "--" ]; do shift; done
                     shift
-                    sed -e "s#/opt/kafka/bin#$KAFKA_BIN#" -e "s#/tmp/#$POD_TMP/#g" | "$@" ;;
+                    sed -e "s#/tmp/#$POD_TMP/#g" -e "s#/opt/kafka/bin#$KAFKA_BIN#" | "$@" ;;
                   *awslocal*)
                     rest=${all#*claim-checks/}
                     topic=${rest%%/*}
@@ -554,7 +554,7 @@ class DeployScriptsTest {
                   *"exec -i deploy/kafka"*)
                     while [ "$1" != "--" ]; do shift; done
                     shift
-                    sed -e "s#/opt/kafka/bin#$KAFKA_BIN#" -e "s#/tmp/#$POD_TMP/#g" | "$@" ;;
+                    sed -e "s#/tmp/#$POD_TMP/#g" -e "s#/opt/kafka/bin#$KAFKA_BIN#" | "$@" ;;
                   *"spec.replicas"*) echo "${PROXY_REPLICAS:-1}" ;;
                   *"get deployment"*) echo 1 ;;
                   *"get pods"*) echo pod/claim-check-proxy-abc ;;
