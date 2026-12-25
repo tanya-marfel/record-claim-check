@@ -73,7 +73,7 @@ public final class StorageResolver implements AutoCloseable {
     }
 
     private MappingSnapshot buildAndReport(List<RawStorageMapping> mappings) {
-        MappingSnapshot built = MappingSnapshot.build(mappings, ownershipRules);
+        var built = MappingSnapshot.build(mappings, ownershipRules);
         for (RejectedMapping rejected : built.rejectedMappings()) {
             LOGGER.warn("Rejected storage mapping namespace={} name={}: {}",
                     rejected.namespace(), rejected.name(), rejected.reason());

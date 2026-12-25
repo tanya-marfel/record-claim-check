@@ -11,7 +11,6 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -45,7 +44,7 @@ class AsyncCredentialsProviderTest {
 
     @Test
     void resolvesOnTheExecutorRatherThanTheCallingThread() throws Exception {
-        ExecutorService executor = Executors.newSingleThreadExecutor();
+        var executor = Executors.newSingleThreadExecutor();
         try {
             var resolvingThread = new AtomicReference<Thread>();
             var provider = new AsyncCredentialsProvider(
@@ -120,7 +119,7 @@ class AsyncCredentialsProviderTest {
 
     @Test
     void aResolutionStillQueuedWhenTheProviderClosesIsFailedRatherThanLeftPending() throws Exception {
-        ExecutorService executor = Executors.newSingleThreadExecutor();
+        var executor = Executors.newSingleThreadExecutor();
         var occupied = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         try {
@@ -150,7 +149,7 @@ class AsyncCredentialsProviderTest {
 
     @Test
     void aResolutionAskedForAfterCloseNeverReachesTheDelegate() {
-        ExecutorService executor = Executors.newSingleThreadExecutor();
+        var executor = Executors.newSingleThreadExecutor();
         try {
             var resolves = new AtomicInteger();
             var provider = new AsyncCredentialsProvider(

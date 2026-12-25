@@ -84,7 +84,7 @@ public final class MappingSnapshot {
         Map<String, StorageMapping> mappingsById = new LinkedHashMap<>();
         List<StorageMapping> activeMappings = new ArrayList<>();
 
-        for (Map.Entry<String, List<StorageMapping>> entry : groupedById.entrySet()) {
+        for (var entry : groupedById.entrySet()) {
             List<StorageMapping> group = entry.getValue();
             if (group.size() > 1) {
                 for (StorageMapping duplicate : group) {
