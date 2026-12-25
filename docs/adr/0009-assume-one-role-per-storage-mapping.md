@@ -55,3 +55,9 @@ example `role/claim-check/*`, so it cannot assume unrelated roles.
 
 An STS or role failure affects only the topics of that mapping. Each mapping role needs a trust policy and a permission
 policy, which the owning team maintains.
+
+## Amendment 2026-12-25
+
+Keep one credentials provider per region, role, external ID, and role session name. The session name is derived from the
+topic and cut to 64 characters. Topics that share their first 52 characters therefore share a provider and a session, and
+CloudTrail cannot tell them apart by session name.

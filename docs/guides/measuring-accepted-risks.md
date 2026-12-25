@@ -24,7 +24,7 @@ nothing. Run it where the proxy will run.
   load, the cold produce, and the warm produce must reach the same pod, and it refuses to start otherwise.
 - Use the proxy's production CPU and memory limits, the production image, and a copy of the production mappings. Without
   the limits, the stall is hidden.
-- Use a pod that has the Kafka command-line tools at `/opt/kafka/bin`, plus `sh`, `awk`, and `date`, and a network path
+- Use a pod that has the Kafka command-line tools at `/opt/kafka/bin`, plus `sh`, `awk`, `date`, and `pkill`, and a network path
   to the proxy and to the brokers. The `kafka` pod in `deploy/kind` is one; so is any pod running the `apache/kafka`
   image.
 - Choose a topic pattern that a mapping covers, and two value sizes: one below the mapping's `thresholdBytes` and one
@@ -33,7 +33,7 @@ nothing. Run it where the proxy will run.
   whole numbers, and the script refuses anything else before it touches the cluster. It sets each producer's
   `max.request.size` to `LARGE_BYTES` plus 1 MiB and its `buffer.memory` to twice that, and to at least 32 MiB, so
   Kafka's 1 MiB default for a request does not block a larger value. The producer in the tools pod runs with a 512 MiB
-  heap. The kind rehearsal measured values of 5,000, 2,000,000, and 10,000,000 bytes.
+  heap.
 - Pass an explicit kubeconfig, context, and namespace to every command, so that none of them reaches whatever cluster
   your shell currently points at. Every example below uses a `k` function for that. Set the three variables to yours
   first; the function refuses to run while one of them is unset or empty.
@@ -114,7 +114,8 @@ done
 
 `regions` is the number of regions first used on that pod, and `providers` the number of credentials providers it built.
 The filter keeps one provider for each role, external ID, and topic, because the session name that identifies a provider
-is derived from the topic. Each replica builds its own. Compare the counts with the caps of 32 regions and 512 providers
+is derived from the topic. That name is cut to 64 characters, so topics that share their first 52 characters share a
+provider. Each replica builds its own. Compare the counts with the caps of 32 regions and 512 providers
 per region.
 
 The mappings bound the regions, because a region is only used if a mapping names it:
@@ -124,15 +125,10 @@ k get configmap claim-check-mappings -o jsonpath='{.data.mappings\.yaml}' | grep
 ```
 
 They do not bound the providers. A region's working set is the number of distinct topics in use that its mappings cover,
-for each role and external ID, so a single role can pass 512 on its own. Count the distinct sessions a pod built
-instead. The line does not name the region, so a total below 512 means no region can be over its cap, and a total above
-it needs the topics split by region:
-
-```sh
-for pod in $(k get pods -l app.kubernetes.io/name=claim-check-proxy -o name); do
-  echo "$pod distinct_sessions=$(k logs "$pod" --since=10m | grep 'Created assume-role credentials provider' | sed 's/.*session=//' | sort -u | wc -l)"
-done
-```
+for each role and external ID, so a single role can pass 512 on its own. Use the `providers` count from above. The log
+line does not name the region, so a total below 512 means no region can be over its cap, and a total above it needs the
+topics split by region. Do not count distinct session names instead: one topic used under two roles is two providers with
+one session name.
 
 Then check for rebuilds. Take the same counts over a window long after the restart, while traffic is steady. A count
 above zero for a region or topic seen before means a cache evicted it and a later request paid the build again, so the
@@ -176,6 +172,13 @@ Use the deployment's own tools pod, bootstrap addresses, record size, and rate. 
 The Java clients are the only ones the failure behavior was verified for
 ([ADR 0004](../adr/0004-fail-closed-on-storage-errors.md)). Repeat this with the other client libraries that produce
 through the proxy.
+
+Delete the test topic afterwards. Objects uploaded by either measurement stay in the bucket until its lifecycle rule
+expires them.
+
+```sh
+k exec deploy/kafka -- /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --delete --topic "$topic"
+```
 
 ## Recording the result
 

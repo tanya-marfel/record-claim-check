@@ -72,3 +72,8 @@ On fetch:
 This was verified for the Java producer and consumer in kafka-clients 4.3.1 by inspecting the exception hierarchy and
 the consumer's fetch error handling. Other clients were not verified. Integration tests with the real Java producer and
 consumer must pin this behavior.
+
+## Amendment 2026-12-25
+
+An object larger than the envelope declares is refused while it arrives and reported as `UNKNOWN_SERVER_ERROR`, because
+it is a problem with storage and not a corrupt record. A shorter object or a digest mismatch remains `CORRUPT_MESSAGE`.

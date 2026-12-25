@@ -47,7 +47,7 @@ is `claim-check/`, so unzipping it into `classpath-plugins/` installs the plugin
   into `/opt/kroxylicious/classpath-plugins/claim-check/` of the pinned `quay.io/kroxylicious/proxy:0.25.0`.
 - **The layout is verified in `./gradlew check`.** `PluginDistributionTest` checks that the zip holds only the plugin
   directory's JARs under one directory, that each of the three `META-INF/services` registrations exists and names a
-  class in the plugin JAR, that no JAR bundles a package the proxy supplies, that every bundled Netty module matches the
+  class in the plugin JAR, that no JAR bundles any of a listed set of packages the proxy supplies, that every bundled Netty module matches the
   Netty version in the test runtime, and that what the proxy does not supply is present.
 
 Rejected:

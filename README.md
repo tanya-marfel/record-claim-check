@@ -6,80 +6,39 @@ delivering records to consumers.
 
 ## Status
 
-The core filter, plugin SPIs, mapping resolver, production S3 store, plugin distribution, proxy image, a local
-Kubernetes environment with a smoke test and end-to-end scenarios, and test suites are implemented; measuring the
-accepted risks under a deployment's limits and operational hardening are next.
+The filter is implemented and tested. Production use needs the review and measurements listed below.
 
-Implemented and tested:
+| Area | What exists |
+| --- | --- |
+| Filter | Offload on produce and restore on fetch, with size and SHA-256 verification and fail-closed errors |
+| Storage | Per-topic storage mappings from a reloadable YAML file, and a non-blocking S3 store that assumes each mapping's role |
+| Plugins | `MappingSource` and `ObjectStore` interfaces for other implementations |
+| Packaging | A plugin zip, a proxy image, and a local kind environment |
+| Tests | Unit tests, an in-VM Kafka broker, a LocalStack container, and end-to-end scenarios in kind |
 
-- **`KRC1` binary envelope codec** (`io.github.tm.claimcheck.envelope`): encodes, decodes, and validates the binary
-  claim-check envelope with zero Kafka or S3 dependencies.
-- **Pluggable Kroxylicious SPIs** (`io.github.tm.claimcheck.spi`): stateless `MappingSourceFactory` and
-  `ObjectStoreFactory` plugin contracts, `StorageTarget`, and `ObjectStoreException` (with fixed
-  `ObjectStoreException.Reason` outcomes).
-- **Storage mappings and resolver** (`io.github.tm.claimcheck.mapping`): mapping validation, fail-closed glob topic
-  ownership enforcement, immutable `MappingSnapshot`, lock-free `StorageResolver`, and the built-in `FileMappingSource`
-  YAML plugin with background reload watching.
-- **Non-blocking `ClaimCheck` filter** (`io.github.tm.claimcheck`): `ClaimCheck` (`FilterFactory`), `ClaimCheckConfig`,
-  and `ClaimCheckFilter` (`ProduceRequestFilter` and `FetchResponseFilter`) using `RecordStream` to preserve record
-  metadata, headers, compression, control batches, and producer fields, resolving Fetch/Produce v13+ topic IDs
-  asynchronously, verifying restored size and SHA-256, and
-  enforcing [ADR 0004](docs/adr/0004-fail-closed-on-storage-errors.md) fail-closed error codes.
-- **`S3ObjectStore`** (`io.github.tm.claimcheck.store`): non-blocking AWS SDK v2 `S3AsyncClient` plugin that assumes
-  each mapping's IAM role through STS, sends the `roleArn` account as the expected bucket owner, groups each region's S3
-  client, STS client, and assumed-role providers in a size-bounded cache so they are closed together and away from the
-  event loop, streams downloads under the size the record's envelope declares, bounds call and attempt timeouts,
-  retries, and the queues behind credential resolution and resource cleanup, and maps SDK failures onto the fixed
-  `ObjectStoreException.Reason` outcomes.
-- **Plugin distribution**: `./gradlew pluginZip` builds `build/distributions/record-claim-check-plugin.zip`. Its one
-  `claim-check/` directory holds the plugin JAR and the libraries the proxy does not supply, and unzipping it into the
-  proxy's `classpath-plugins/` directory installs the plugin. Libraries the proxy already supplies are left out, and
-  Netty is pinned to the proxy's version because plugins share the proxy's classpath
-  ([ADR 0011](docs/adr/0011-plugin-distribution-layout.md)). `PluginDistributionTest` checks the layout, the service
-  registrations, and the bundled libraries. `deploy/docker` builds a proxy image from it, and `deploy/kind` holds
-  manifests for a local kind cluster ([deploy/README.md](deploy/README.md)). In the local kind cluster, a smoke test
-  produces values through the proxy and reads them back, and `./gradlew e2eKind` runs end-to-end scenarios with real
-  Kafka clients: round trips, the threshold boundary, an unavailable store, a missing or altered object, untrusted
-  references, and a mapping reload.
-- **Automated unit and in-VM integration tests**: verified with a test-only `InMemoryObjectStore` plugin (`src/test`),
-  an in-VM KRaft Kafka 4.3.1 broker with real Java `KafkaProducer` and `KafkaConsumer` clients, and a disposable
-  LocalStack container exercising the real S3 and STS calls.
+Before production traffic:
 
-Still planned:
+- **Review the accepted risks for your deployment.** Building AWS clients can stall an event loop, and evicting or
+  closing them has a cost. See
+  [Accepted Risks Requiring Deployment Review](docs/architecture.md#accepted-risks-requiring-deployment-review).
+- **Measure start-up and shutdown cost.** No test asserts it. Use the
+  [measurement runbook](docs/guides/measuring-accepted-risks.md).
 
-- **Measurements of start-up and shutdown cost in a deployment.** The kind scenarios assert behavior, not
-  cost. [The measurement runbook](docs/guides/measuring-accepted-risks.md) and `deploy/kind/measure-first-use.sh` say
-  how to capture how long the first use of a region takes under the proxy's CPU limit, what other connections wait
-  meanwhile, and how long shutdown takes. A rehearsal in the kind environment produced one sample from one laptop, which
-  bounds nothing for a deployment. [ADR 0011](docs/adr/0011-plugin-distribution-layout.md) lists what remains
-  unverified.
-- **Deployment-specific review of accepted risks.** Event-loop stalls on first use of a client and the risks of client
-  eviction and shutdown are accepted, and the local-emulator and loopback tests cannot establish their production
-  impact, so a person who knows the deployment must review them before production traffic.
-  See [Accepted Risks Requiring Deployment Review](docs/architecture.md#accepted-risks-requiring-deployment-review).
-- **Further operational hardening**: in-flight concurrency bounds across partitions, and metrics. The first use of a
-  region or topic builds its AWS client and credentials provider on the thread that asked, which reads the shared
-  configuration profile from disk and starts an HTTP client, so that one request can stall its event loop while it
-  builds, along with any request for the same region or topic that arrives meanwhile; requests for other keys do not
-  wait, because the build runs outside the cache's lock. Building the clients was measured at roughly 240 ms for the
-  very first region in a JVM and 1.3–2.2 ms for each region after it, with a credentials provider under 1 ms after the
-  first and a warm lookup around 0.02 ms: the first region pays the SDK's one-time class loading, which any first use in
-  the process pays, and a later region pays little. Those are single samples from one idle developer machine with a warm
-  page cache, so they indicate the shape of the stall and bound nothing: a proxy under a container CPU limit, starting
-  on a cold page cache, or competing with a busy event loop can be slower, and no timeout or cap applies to a build.
-  Bounding it means moving the build off the filter thread, which is left for later. The default credential chain is not
-  part of this cost; it is built once in the constructor and resolved when a request is signed, on the credentials
-  executor rather than on an event loop. Moving the build off the filter thread is left for later. A download is held in
-  memory while it is verified, bounded by the envelope's declared size (itself bounded by `maxValueBytes`) rather than
-  by what the bucket happens to hold. A mapping reload does not reach the object store's caches: a role or region that
-  the mappings no longer name keeps its cached client and assumed-role provider, and that provider keeps refreshing its
-  STS session on a schedule, until cache pressure evicts it or the proxy stops. Nothing uses those credentials and the
-  caches stay bounded, but the session stays warm and its refreshes stay in CloudTrail. Invalidating on a mapping change
-  needs a notification across the object-store plugin boundary that ADR 0010 does not define.
+Not done yet:
 
-Target behavior is defined in [docs/filter.md](docs/filter.md).
-See [docs/architecture.md](docs/architecture.md), [docs/tech-stack.md](docs/tech-stack.md), and [docs/adr](docs/adr) for
-component layout, dependencies, and accepted decisions.
+- Bounds on in-flight work across partitions, and metrics.
+- Building AWS clients off the filter thread.
+- Invalidating cached clients and credentials when a mapping reload no longer names them.
+
+## Documentation
+
+| To | Read |
+| --- | --- |
+| Set up claim check for a team's topics | [Setup guide](docs/guides/set-up-claim-check.md) |
+| Look up fields, defaults, and error codes | [Filter reference](docs/filter.md) |
+| Run it locally | [Proxy image and kind environment](deploy/README.md) |
+| Understand the design | [Architecture](docs/architecture.md) and [decision records](docs/adr) |
+| See libraries and versions | [Tech stack](docs/tech-stack.md) |
 
 ## Behavior
 
@@ -99,12 +58,9 @@ Teams own topics. A team that expects large payloads registers a storage mapping
 role the proxy assumes to reach it. Topics without an active mapping are not offloaded, and topics with small messages
 do not need the proxy.
 
-A failed upload fails the produce (`REQUEST_TIMED_OUT` or `MESSAGE_TOO_LARGE`, or connection closure on `acks=0`). A
-failed download fails only the affected fetch partition (`UNKNOWN_SERVER_ERROR` or `CORRUPT_MESSAGE`). The filter never
-deletes objects; bucket lifecycle expiration must cover topic retention.
-
-The storage mapping, envelope layout, object key format, failure codes, and configuration are defined
-in [docs/filter.md](docs/filter.md).
+If an upload fails, the produce request fails and nothing in it reaches the broker. If a download fails, only the
+affected partition of the fetch fails. The filter never deletes objects, so the bucket's lifecycle expiration must cover
+topic retention.
 
 ## Development
 
@@ -141,8 +97,9 @@ To build the proxy image that carries the plugin, or to run it in a local kind c
 see [deploy/README.md](deploy/README.md).
 
 `./gradlew check` runs the unit test suites, the in-VM KRaft Kafka integration tests using the test-only
-`InMemoryObjectStore`, and the checks of the plugin distribution. External Kafka brokers, S3 buckets, and AWS
-credentials are never required.
+`InMemoryObjectStore`, the checks of the plugin distribution, and tests of the `deploy/` scripts against stand-in
+commands. External Kafka brokers, S3 buckets, and AWS credentials are never required. The end-to-end scenarios are not
+part of `check`; see [deploy/README.md](deploy/README.md#end-to-end-scenarios).
 
 `S3StoreIntegrationTest` additionally round-trips objects through a
 disposable [LocalStack](https://www.localstack.cloud/) container, exercising the real `sts:AssumeRole` and S3 calls. It
@@ -168,9 +125,9 @@ See [AGENTS.md](AGENTS.md) for repository conventions, testing requirements, and
 credentials or record payloads containing sensitive data.
 
 Pull requests use the [PR template](.github/pull_request_template.md). Describe the change, report validation results,
-and note any compatibility or operational impact. GitHub inserts the template into the web form once it is on the
-default branch; the author fills in the details. When asking Cursor to create a PR, the instructions in `AGENTS.md`
-direct it to fill the template from the branch diff and observed check results.
+and note any compatibility or operational impact. GitHub inserts the template into the web form; the author fills in the
+details. Coding agents follow [AGENTS.md](AGENTS.md), which directs them to fill the template from the branch diff and
+observed check results.
 
 ## License
 
