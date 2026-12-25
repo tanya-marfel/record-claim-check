@@ -156,7 +156,7 @@ A failure covers the whole produce request. Nothing in it reaches the broker, in
 | The object is larger than the envelope declares | `UNKNOWN_SERVER_ERROR` |
 | The envelope is malformed, or declares more than `maxValueBytes` | `CORRUPT_MESSAGE` |
 | The object is missing | `CORRUPT_MESSAGE` |
-| The downloaded size or digest does not match | `CORRUPT_MESSAGE` |
+| The object is shorter than the envelope declares, or its digest does not match | `CORRUPT_MESSAGE` |
 | The storage ID names a mapping that does not cover the topic | `CORRUPT_MESSAGE` |
 
 A failure covers one partition. The proxy sets the error on it and clears its records. Other partitions in the same fetch may succeed.

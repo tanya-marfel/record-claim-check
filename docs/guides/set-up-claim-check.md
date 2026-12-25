@@ -167,6 +167,7 @@ The proxy logs these messages at `WARN`. A store failure logs only its `reason`,
 | `reason=ACCESS_DENIED` | The trust policy, external ID, role permissions, KMS key, or bucket account is wrong. On fetch, also a missing object when the role lacks `s3:ListBucket` | Recheck steps 2 to 4 |
 | `reason=THROTTLED_OR_UNAVAILABLE` or `reason=TIMEOUT` | S3 or STS is throttling, unreachable, or slow, or the proxy's credential queue is full | Check the network path and AWS service health |
 | `reason=NOT_FOUND` | The object was deleted or expired, or the mapping's bucket or `keyPrefix` changed | Check the lifecycle rule and the mapping's history |
+| `reason=OTHER` | On fetch, the object is larger than the record's envelope declares. Otherwise an unclassified S3 or STS failure | Inspect the object, who can write to the bucket, and the S3 access logs |
 | `Unknown storage id on fetch` | The mapping that wrote the record was removed or renamed | Restore it as `readOnly` |
 | `Storage id does not cover topic on fetch` | The mapping's `topics` changed, or the record was copied from another topic | Restore the topic in the mapping's `topics` |
 | `Downloaded object failed integrity check` or `Malformed claim-check envelope` | The object or the record was altered, or a value that starts with `KRC1` is not an envelope | Inspect the object and who can write to the bucket and topic |
