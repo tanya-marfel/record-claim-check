@@ -42,7 +42,7 @@ spec:
 | `spec.thresholdBytes` | no | filter-wide value | Positive. Values strictly larger than this are offloaded |
 | `spec.state` | no | `active` | `active` or `readOnly` |
 
-A topic pattern has at most 249 characters: letters, digits, `.`, `_`, `-`, `*` (any run of characters, including none), and `?` (exactly one character).
+A topic pattern has at most 249 characters: letters, digits, `.`, `_`, `-`, `*` (any run of characters, including none), and `?` (exactly one character). The entries `.` and `..` are not allowed.
 
 ### Which mapping applies
 
