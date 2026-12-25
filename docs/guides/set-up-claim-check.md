@@ -148,20 +148,20 @@ Set the bootstrap address of every producer and consumer that should see origina
 
 ## 8. Verify
 
-`proxy.example.com:9192` stands for the proxy's bootstrap address. Run the check while no other producer writes to `orders.large`. If the proxy's listener needs TLS or authentication, add `--command-config` with your client properties file to both Kafka commands. The options are those of Kafka 4.3.1. Older releases use `--producer-property` in place of `--command-property`, and `--producer.config` and `--consumer.config` in place of `--command-config`.
+`proxy.example.com:9192` stands for the proxy's bootstrap address. Run the check while no other producer writes to `orders.large`. If the proxy's listener needs TLS or authentication, add `--command-config` with your client properties file to all three Kafka commands. The options are those of Kafka 4.3.1. Older releases use `--producer-property` in place of the producer's `--command-property`, and `--producer.config` and `--consumer.config` in place of `--command-config` on the producer and consumer.
 
-1. Produce a value of 2,000,000 bytes through the proxy and consume it through the proxy. Use a larger value, and raise `max.request.size` with it, if the mapping's threshold is higher than that. The consumer starts first, so that it reads only the new record:
+1. Produce a value of 2,000,000 bytes through the proxy and consume it through the proxy. Use a larger value, and raise `max.request.size` with it, if the mapping's threshold is higher than that. The first Kafka command moves the `claim-check-verify` consumer group to the end of the topic, so that the consumer reads only the new record:
 
    ```sh
    head -c 2000000 /dev/zero | tr '\0' x > value.txt
    echo >> value.txt
 
-   kafka-console-consumer.sh --bootstrap-server proxy.example.com:9192 --topic orders.large \
-     --max-messages 1 --timeout-ms 60000 > consumed.txt &
-   sleep 10
+   kafka-consumer-groups.sh --bootstrap-server proxy.example.com:9192 --group claim-check-verify \
+     --topic orders.large --reset-offsets --to-latest --execute
    kafka-console-producer.sh --bootstrap-server proxy.example.com:9192 --topic orders.large \
      --request-timeout-ms 30000 --command-property max.request.size=3000000 < value.txt
-   wait
+   kafka-console-consumer.sh --bootstrap-server proxy.example.com:9192 --topic orders.large \
+     --group claim-check-verify --max-messages 1 --timeout-ms 60000 > consumed.txt
 
    cmp value.txt consumed.txt && echo "restored unchanged"
    ```
