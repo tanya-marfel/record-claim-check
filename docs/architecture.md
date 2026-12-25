@@ -358,10 +358,14 @@ boundary, which [ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md
 `FilterFactory.close` closes the `StorageResolver`, which closes the `MappingSource` and stops its watcher, and then the
 `ObjectStore`. The store:
 
-1. closes each region's providers, STS client, and S3 client on the calling thread,
-2. drains the cleanup executor,
-3. stops the credentials executor, and
-4. closes the proxy identity it created, after every client that signed with it.
+1. closes the providers, STS client, and S3 client of each cached region on the calling thread,
+2. waits up to 5 s for the cleanup executor to close evicted entries,
+3. stops the credentials executor and waits up to 5 s for it, and
+4. closes the proxy identity it created.
+
+Closing the identity last does not guarantee that every client that signed with it is closed. When a wait times out, the
+store logs a warning and continues, so evicted entries may still be closing. A region still being built is closed only
+when its build finishes, which can be after `close` returns.
 
 An operation still in flight over an evicted or closed client fails retriably rather than returning wrong data.
 
@@ -397,7 +401,8 @@ nor can make it.
   retriably rather than returning wrong data, and a key used again after eviction is a first use again, so it pays the
   build stall above.
 - **Accepted, shutdown:** `FilterFactory.close` closes each region's providers, STS client, and S3 client on the calling
-  thread with no bound, then waits up to 5 s for each of the two executors. Operations still in flight fail retriably.
+  thread with no bound, then waits up to 5 s for each of the two executors. If a wait times out, shutdown continues and
+  closes the proxy identity while cleanups may still be running. Operations still in flight fail retriably.
 - **What the evidence is:** closing a client with a download in flight took about 2.3 s on one developer machine. The
   tests exercise eviction and close with small capacities and loopback connections. They do not show how often a real
   deployment evicts, how long a close takes over a real connection pool, or how clients behave when a restart fails
