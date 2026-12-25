@@ -15,6 +15,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -68,6 +69,8 @@ class ClaimCheckConfigAndFactoryTest {
     private static final String ENDPOINT_SECRET = "should-not-appear";
     private static final String PLAINTEXT_ENDPOINT_WITH_SECRET =
             "http://" + ENDPOINT_HOST + ":9000/?token=" + ENDPOINT_SECRET;
+
+    private static final String S3_STORE_PROXY_YAML = "proxy-with-s3-store.yaml";
 
     private static final String VALID_MAPPINGS_YAML = """
             - apiVersion: claimcheck.example.com/v1alpha1
@@ -205,7 +208,7 @@ class ClaimCheckConfigAndFactoryTest {
     }
 
     @Test
-    void aPlaintextS3EndpointFailsProxyConfigurationWithoutRepeatingTheEndpoint() {
+    void aPlaintextS3EndpointFailsProxyConfigurationWithoutRepeatingTheEndpoint() throws IOException {
         var proxyYaml = proxyYamlWithS3Store("endpointOverride: '" + PLAINTEXT_ENDPOINT_WITH_SECRET + "'");
         var parser = new ConfigParser();
 
@@ -218,7 +221,7 @@ class ClaimCheckConfigAndFactoryTest {
     }
 
     @Test
-    void proxyConfigurationAcceptsAPlaintextS3EndpointThatIsExplicitlyAllowed() {
+    void proxyConfigurationAcceptsAPlaintextS3EndpointThatIsExplicitlyAllowed() throws IOException {
         var proxyYaml = proxyYamlWithS3Store("endpointOverride: '" + PLAINTEXT_ENDPOINT_WITH_SECRET
                 + "', allowPlaintextEndpoint: true");
 
@@ -230,31 +233,12 @@ class ClaimCheckConfigAndFactoryTest {
         assertTrue(storeConfig.usesPlaintextEndpoint());
     }
 
-    private static String proxyYamlWithS3Store(String storeSettings) {
-        return """
-                virtualClusters:
-                  - name: demo
-                    targetCluster:
-                      bootstrapServers: localhost:9092
-                    gateways:
-                      - name: default
-                        portIdentifiesNode:
-                          bootstrapAddress: localhost:9192
-                filterDefinitions:
-                  - name: claim-check
-                    type: ClaimCheck
-                    config:
-                      mappingSource: FileMappingSource
-                      mappingSourceConfig:
-                        path: /etc/claim-check/mappings.yaml
-                      objectStore: S3ObjectStore
-                      objectStoreConfig: { %s }
-                      topicOwnership:
-                        - namespace: team-orders
-                          topics: ["orders.*"]
-                defaultFilters:
-                  - claim-check
-                """.formatted(storeSettings);
+    private static String proxyYamlWithS3Store(String storeSettings) throws IOException {
+        try (var fixture = ClaimCheckConfigAndFactoryTest.class.getResourceAsStream(S3_STORE_PROXY_YAML)) {
+            var template = new String(
+                    Objects.requireNonNull(fixture, S3_STORE_PROXY_YAML).readAllBytes(), StandardCharsets.UTF_8);
+            return template.replace("${objectStoreConfig}", "{ " + storeSettings + " }");
+        }
     }
 
     private static String rendered(Throwable failure) {
