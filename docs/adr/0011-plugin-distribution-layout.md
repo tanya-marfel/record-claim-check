@@ -87,12 +87,18 @@ Checked against `quay.io/kroxylicious/proxy:0.25.0` (arm64) on 2026-12-19:
   proxy, three values of 1,024, 1,025, and 5,000 bytes with a 1,024-byte threshold were produced and read back
   unchanged. The broker held two `KRC1` envelopes and the 1,024-byte value inline, and the bucket held exactly the two
   offloaded values under their SHA-256 keys. The AWS client was built and used inside the real proxy on arm64 Linux, and
-  `deploy/kind/smoke.sh` repeats the check.
+  `deploy/kind/smoke.sh` repeats the check. `./gradlew e2eKind` then drove the same cluster with real Kafka clients. A 5
+  MiB value was restored through the proxy while the broker held only its envelope. With LocalStack stopped, a produce
+  timed out and left nothing on the broker, and a consumer retried without an application error and received the value
+  once the store was back. A missing, altered, or truncated object, a malformed envelope, and an envelope naming an
+  unknown storage ID were never returned as values, and a changed mappings ConfigMap took effect without a restart.
 
 Not verified:
 
-- **Failure behavior and first-use cost in the real proxy.** Store failures, a missing object, and the time to build the
-  first client under a CPU limit were not exercised there, and which Netty transport the AWS client used is not known.
+- **First-use and shutdown cost in a deployment.** [The measurement runbook](../guides/measuring-accepted-risks.md) was
+  rehearsed once in the kind environment, which showed the first client being built on a Netty event loop and other
+  connections waiting for it, but one laptop sample under a one-CPU limit says nothing about a deployment. Which Netty
+  transport the AWS client used is not known.
 - **amd64.** Only the arm64 image was run.
 - **The Alpha status of `classpath-plugins/`.** If the feature changes, the fallback is to put the same JARs on the
   proxy's classpath directly.

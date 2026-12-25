@@ -120,12 +120,39 @@ tasks.assemble {
     dependsOn(pluginZip)
 }
 
+val kindE2eTag = "kind-e2e"
+
 tasks.named<Test>("test") {
-    useJUnitPlatform()
+    useJUnitPlatform {
+        excludeTags(kindE2eTag)
+    }
     dependsOn(assemblePluginDirectory, pluginZip)
     systemProperty("claimcheck.pluginDirectory", pluginDirectory.get().asFile.path)
     systemProperty("claimcheck.pluginZip", pluginZip.get().archiveFile.get().asFile.path)
     systemProperty("claimcheck.pluginName", pluginName)
     systemProperty("claimcheck.deployDirectory", layout.projectDirectory.dir("deploy").asFile.path)
     inputs.dir("deploy").withPropertyName("deployDirectory").withPathSensitivity(PathSensitivity.RELATIVE)
+}
+
+val kindClusterName = providers.environmentVariable("CLUSTER_NAME").orElse("claim-check")
+val kindKubeconfig = providers.environmentVariable("KUBECONFIG_FILE")
+    .orElse(layout.buildDirectory.file("kind/kubeconfig").map { it.asFile.path })
+
+tasks.register<Test>("e2eKind") {
+    group = "verification"
+    description = "Runs the end-to-end scenarios against the kind cluster that deploy/kind/up.sh created. Not part of check."
+    testClassesDirs = sourceSets["test"].output.classesDirs
+    classpath = sourceSets["test"].runtimeClasspath
+    useJUnitPlatform {
+        includeTags(kindE2eTag)
+    }
+    systemProperty("claimcheck.e2e.kubeconfig", kindKubeconfig.get())
+    systemProperty("claimcheck.e2e.context", "kind-" + kindClusterName.get())
+    systemProperty("jdk.net.hosts.file", layout.projectDirectory.file("deploy/kind/e2e.hosts").asFile.path)
+    inputs.dir("deploy/kind").withPropertyName("kindManifests").withPathSensitivity(PathSensitivity.RELATIVE)
+    outputs.upToDateWhen { false }
+    testLogging {
+        events("passed", "failed")
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
 }
