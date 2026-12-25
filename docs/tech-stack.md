@@ -18,6 +18,9 @@ Conventions:
 - Declare all dependencies in `build.gradle.kts` and keep coordinates and versions in `gradle/libs.versions.toml`.
 - Align proxy and AWS dependencies through `io.kroxylicious:kroxylicious-bom` and `software.amazon.awssdk:bom`.
 
+Continuous integration is GitHub Actions ([build.yml](../.github/workflows/build.yml)): `./gradlew check` on
+`ubuntu-latest` with Temurin JDK 21, for pull requests to `main` and pushes to `main`.
+
 ## Core Proxy and Runtime Dependencies
 
 | Library                                                    | Version               | Scope                           | Role                                                                                                                                                                                   |
@@ -104,7 +107,7 @@ shell scripts do not run. The classes tagged `kind-e2e` (`io.github.tm.claimchec
 `deploy/kind/up.sh`: `check` leaves them out, and `./gradlew e2eKind` runs only them with the same Kafka clients,
 through `kubectl port-forward` and the private kubeconfig.
 
-## Target Local and Deployment Stack (Planned)
+## Local and Deployment Stack
 
 - **Local end-to-end cluster (smoke test and `e2eKind` scenarios pass on arm64):** `kind` (Kubernetes in Docker) with
   one combined KRaft node, LocalStack for S3 and STS with a lifecycle expiration rule, and the proxy image from
@@ -123,7 +126,7 @@ already exercises that path; MinIO was not tried. A plain Kafka image stands in 
 filter does not depend on the operator, which would add an operator, its CRDs, and more images to a memory-limited local
 Docker VM.
 
-- **Cloud verification:** Amazon EKS with IAM Roles for Service Accounts (IRSA) for the proxy role (`sts:AssumeRole`
+- **Cloud verification (planned):** Amazon EKS with IAM Roles for Service Accounts (IRSA) for the proxy role (`sts:AssumeRole`
   only) and team-owned IAM roles and encrypted S3 buckets.
 
 ## Upgrade Verification Checklist

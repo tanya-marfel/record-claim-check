@@ -4,9 +4,7 @@ Review every pull request against **both** engineering best practices **and** th
 
 ## 1. Requirements and ADR Conformance (Highest Priority)
 
-The authoritative specification is `docs/filter.md` together with `docs/adr/0001` through `docs/adr/0010` and `AGENTS.md`. When flagging a requirement mismatch, cite the specific document or ADR and state the gap between required and implemented behavior.
-
-Note: Legacy prototype classes (`S3ClaimCheck*`, `S3Service`) do not match the target design. Do not suggest extending prototype behavior (`s3://` URLs, `{topic}/{date}/{uuid}` keys, flattening `MemoryRecordsBuilder`, or synchronous per-connection S3 clients).
+The authoritative specification is `docs/filter.md` together with `docs/adr/0001` through `docs/adr/0011` and `AGENTS.md`. When flagging a requirement mismatch, cite the specific document or ADR and state the gap between required and implemented behavior.
 
 Check changed code against these non-negotiable requirements:
 

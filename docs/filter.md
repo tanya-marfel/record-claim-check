@@ -36,8 +36,17 @@ Rules:
 - A namespace may register only topics it owns. A mapping for a topic outside the namespace's allowed patterns is ignored and reported.
 - If two `active` mappings cover one topic, produce to that topic fails until the conflict is removed.
 - A topic with no mapping is not offloaded. Produce passes it through unchanged.
+- A storage ID must be unique across all namespaces. If two or more otherwise valid mappings share one, all of them are rejected.
+
+A topic entry is a topic name or a glob pattern of at most 249 characters: letters, digits, `.`, `_`, `-`, `*` (any run of characters, including none), and `?` (exactly one character). A namespace may register a pattern only if one of its ownership patterns matches every topic the registered pattern matches.
 
 The filter reads mappings through a `MappingSource` plugin ([ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md)). The `FileMappingSource` that ships with the filter reads a mounted YAML file that contains a list of these resources. A source that reads Kubernetes resources, or a controller that writes the file, can replace it without changing the filter, and the filter has no Kubernetes dependency. The ownership, uniqueness, and validation rules apply to every source. The proxy keeps an immutable snapshot and swaps it atomically on reload. Filter methods read only the snapshot. If the source cannot be read at startup, the proxy fails to start. If a reload fails, the proxy keeps the last good snapshot and reports the failure.
+
+### Mapping file
+
+`FileMappingSource` accepts a YAML list of resources, a stream of YAML documents, or a Kubernetes-style object with an `items` list. The file must be a regular file of at most 4 MiB. The source reads it every 5 seconds and reloads when the content changes.
+
+A file is rejected as a whole, and not entry by entry, when it cannot be parsed: malformed YAML, duplicate keys, a `kind` other than `StorageMapping`, or a field of the wrong type, such as a quoted `thresholdBytes`. At startup the proxy then fails to start. On reload it keeps the last good snapshot.
 
 ## What is offloaded
 
@@ -87,6 +96,8 @@ A failed upload fails the produce. The proxy does not send the original value or
 - When `acks` is not 0, return a short-circuit `ProduceResponse` with a per-partition error.
 - When `acks` is 0, close the connection. That produce has no response.
 
+A failure covers the whole produce request. Nothing in it reaches the broker, including partitions that succeeded and topics with no mapping. A partition with no error of its own gets `REQUEST_TIMED_OUT`.
+
 A failed download fails the fetch. The proxy does not return the envelope as the record value. A download is bounded by the size the envelope declares: an object larger than that is refused while it arrives, so the proxy never buffers it whole and never restores it. It is bounded in time as well: the client's call timeout covers the body, not only the response headers, so a body that stops arriving ends the fetch on that budget instead of holding it open.
 
 - Set the error on the affected partition and clear that partition's records.
@@ -118,13 +129,20 @@ Offloaded values have the same confidentiality requirements as Kafka values. Use
 Proxy-wide settings are part of the filter configuration. Bucket, region, and role are not: they belong to mappings. The mapping source and the object store are plugins. Each is named in the filter configuration and has its own configuration block ([ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md)).
 
 ```yaml
-config:
-  mappingSource: FileMappingSource
-  mappingSourceConfig:
-    path: /etc/claim-check/mappings.yaml
-  objectStore: S3ObjectStore
-  objectStoreConfig: {}
-  topicOwnership: []   # list of namespace and topics patterns
+filterDefinitions:
+  - name: claim-check
+    type: ClaimCheck
+    config:
+      mappingSource: FileMappingSource
+      mappingSourceConfig:
+        path: /etc/claim-check/mappings.yaml
+      objectStore: S3ObjectStore
+      objectStoreConfig: {}
+      topicOwnership:
+        - namespace: team-orders
+          topics: ["orders.*"]
+defaultFilters:
+  - claim-check
 ```
 
 | Field | Required | Default | Purpose |
@@ -167,7 +185,7 @@ Mapping fields:
 | `thresholdBytes` | no | filter-wide value | Offload values strictly larger than this |
 | `state` | no | `active` | `active` or `readOnly` |
 
-Invalid configuration fails proxy startup: an unknown plugin name, a missing or unreadable mapping file, `thresholdBytes <= 0`, or `maxValueBytes < thresholdBytes`. A mapping that is invalid is rejected and reported, and it does not stop other mappings from loading. A mapping is invalid when `bucketName`, `region`, or `roleArn` is blank or malformed, or when its `topics` are empty. `roleArn` must look like `arn:aws:iam::{12-digit account}:role/{path and name}`.
+Invalid configuration fails proxy startup: an unknown plugin name, a missing or unreadable mapping file, `thresholdBytes <= 0`, `maxValueBytes < thresholdBytes`, `maxValueBytes` above 2147483647, or an invalid `topicOwnership` pattern. A mapping that is invalid is rejected and reported, and it does not stop other mappings from loading. A mapping is invalid when `bucketName`, `region`, or `roleArn` is blank or malformed, or when its `topics` are empty. `roleArn` must look like `arn:aws:iam::{12-digit account}:role/{path and name}`. It is also invalid when `region` is not an AWS region known to the SDK, when `externalId` is not 2 to 1224 characters from letters, digits, and `_+=,.@:/-`, or when `keyPrefix` is longer than 512 UTF-8 bytes, starts with `/`, or contains `..`, `\`, whitespace, or control characters.
 
 The proxy assumes each mapping's role using its own identity from the default AWS credential chain or a workload identity. It does not use its own identity for team buckets. Production S3 connections require TLS with certificate verification. `endpointOverride` may use HTTP only in test and development configuration.
 

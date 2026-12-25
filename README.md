@@ -57,25 +57,11 @@ Still planned:
   eviction and shutdown are accepted, and the local-emulator and loopback tests cannot establish their production
   impact, so a person who knows the deployment must review them before production traffic.
   See [Accepted Risks Requiring Deployment Review](docs/architecture.md#accepted-risks-requiring-deployment-review).
-- **Further operational hardening**: in-flight concurrency bounds across partitions, and metrics. The first use of a
-  region or topic builds its AWS client and credentials provider on the thread that asked, which reads the shared
-  configuration profile from disk and starts an HTTP client, so that one request can stall its event loop while it
-  builds, along with any request for the same region or topic that arrives meanwhile; requests for other keys do not
-  wait, because the build runs outside the cache's lock. Building the clients was measured at roughly 240 ms for the
-  very first region in a JVM and 1.3–2.2 ms for each region after it, with a credentials provider under 1 ms after the
-  first and a warm lookup around 0.02 ms: the first region pays the SDK's one-time class loading, which any first use in
-  the process pays, and a later region pays little. Those are single samples from one idle developer machine with a warm
-  page cache, so they indicate the shape of the stall and bound nothing: a proxy under a container CPU limit, starting
-  on a cold page cache, or competing with a busy event loop can be slower, and no timeout or cap applies to a build.
-  Bounding it means moving the build off the filter thread, which is left for later. The default credential chain is not
-  part of this cost; it is built once in the constructor and resolved when a request is signed, on the credentials
-  executor rather than on an event loop. Moving the build off the filter thread is left for later. A download is held in
-  memory while it is verified, bounded by the envelope's declared size (itself bounded by `maxValueBytes`) rather than
-  by what the bucket happens to hold. A mapping reload does not reach the object store's caches: a role or region that
-  the mappings no longer name keeps its cached client and assumed-role provider, and that provider keeps refreshing its
-  STS session on a schedule, until cache pressure evicts it or the proxy stops. Nothing uses those credentials and the
-  caches stay bounded, but the session stays warm and its refreshes stay in CloudTrail. Invalidating on a mapping change
-  needs a notification across the object-store plugin boundary that ADR 0010 does not define.
+- **Further operational hardening**: in-flight concurrency bounds across partitions, and metrics. Building AWS clients
+  off the filter thread is also left for later: today the first use of a region or topic can stall an event loop
+  ([details](docs/architecture.md#accepted-risks-requiring-deployment-review)). A mapping reload does not invalidate
+  cached clients or credentials providers
+  ([details](docs/architecture.md#concurrency-reloading-and-lifecycle)).
 
 Target behavior is defined in [docs/filter.md](docs/filter.md).
 See [docs/architecture.md](docs/architecture.md), [docs/tech-stack.md](docs/tech-stack.md), and [docs/adr](docs/adr) for
@@ -141,8 +127,9 @@ To build the proxy image that carries the plugin, or to run it in a local kind c
 see [deploy/README.md](deploy/README.md).
 
 `./gradlew check` runs the unit test suites, the in-VM KRaft Kafka integration tests using the test-only
-`InMemoryObjectStore`, and the checks of the plugin distribution. External Kafka brokers, S3 buckets, and AWS
-credentials are never required.
+`InMemoryObjectStore`, the checks of the plugin distribution, and tests of the `deploy/` scripts against stand-in
+commands. External Kafka brokers, S3 buckets, and AWS credentials are never required. The end-to-end scenarios are not
+part of `check`; see [deploy/README.md](deploy/README.md#end-to-end-scenarios).
 
 `S3StoreIntegrationTest` additionally round-trips objects through a
 disposable [LocalStack](https://www.localstack.cloud/) container, exercising the real `sts:AssumeRole` and S3 calls. It
@@ -168,9 +155,9 @@ See [AGENTS.md](AGENTS.md) for repository conventions, testing requirements, and
 credentials or record payloads containing sensitive data.
 
 Pull requests use the [PR template](.github/pull_request_template.md). Describe the change, report validation results,
-and note any compatibility or operational impact. GitHub inserts the template into the web form once it is on the
-default branch; the author fills in the details. When asking Cursor to create a PR, the instructions in `AGENTS.md`
-direct it to fill the template from the branch diff and observed check results.
+and note any compatibility or operational impact. GitHub inserts the template into the web form; the author fills in the
+details. Coding agents follow [AGENTS.md](AGENTS.md), which directs them to fill the template from the branch diff and
+observed check results.
 
 ## License
 
