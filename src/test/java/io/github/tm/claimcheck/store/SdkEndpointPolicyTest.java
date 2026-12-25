@@ -12,11 +12,16 @@ import java.io.StringWriter;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import software.amazon.awssdk.awscore.AwsClient;
 import software.amazon.awssdk.awscore.AwsServiceClientConfiguration;
@@ -31,6 +36,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class SdkEndpointPolicyTest {
 
     private static final String SECRET_MARKER = "should-not-appear";
+    private static final long PATIENCE_SECONDS = 30;
     private static final URI PLAINTEXT = URI.create("http://sdk-endpoint.example.invalid/?token=" + SECRET_MARKER);
     private static final URI TLS = URI.create("https://sdk-endpoint.example.invalid");
 
@@ -101,6 +107,48 @@ class SdkEndpointPolicyTest {
 
         assertSame(corrected, built);
         assertEquals(0, corrected.closes.get());
+    }
+
+    @Test
+    void buildsRejectedAtTheSameTimeAreReportedOnce() {
+        var bothBuilding = new CyclicBarrier(2);
+        Supplier<FakeClient> build = () -> {
+            await(bothBuilding);
+            return new FakeClient(() -> PLAINTEXT);
+        };
+        Runnable rejected = () -> assertThrows(IllegalStateException.class,
+                () -> policy.build(SdkEndpointPolicy.Service.S3, build));
+
+        CompletableFuture.allOf(CompletableFuture.runAsync(rejected), CompletableFuture.runAsync(rejected))
+                .orTimeout(PATIENCE_SECONDS, TimeUnit.SECONDS)
+                .join();
+
+        assertEquals(1, reports.size());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 65536, 99999})
+    void aPortOutsideTheTcpRangeIsRejected(int port) {
+        var client = new FakeClient(() -> URI.create("https://sdk-endpoint.example.invalid:" + port));
+
+        assertThrows(IllegalStateException.class,
+                () -> policy.build(SdkEndpointPolicy.Service.S3, () -> client));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 443, 65535})
+    void aPortInTheTcpRangeIsAccepted(int port) {
+        var client = new FakeClient(() -> URI.create("https://sdk-endpoint.example.invalid:" + port));
+
+        assertSame(client, policy.build(SdkEndpointPolicy.Service.S3, () -> client));
+    }
+
+    private static void await(CyclicBarrier barrier) {
+        try {
+            barrier.await(PATIENCE_SECONDS, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            throw new AssertionError("the other build did not arrive", e);
+        }
     }
 
     private static String rendered(Throwable failure) {

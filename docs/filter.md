@@ -242,7 +242,7 @@ Proxy startup fails on:
 - `maxValueBytes < thresholdBytes`, or `maxValueBytes` above 2147483647
 - an invalid `topicOwnership` pattern
 - an `http` S3 or STS endpoint without `allowPlaintextEndpoint: true`, whether it comes from `endpointOverride` or from the AWS SDK's own settings ([Credentials and transport](#credentials-and-transport)). The error does not repeat the endpoint
-- an endpoint in the AWS SDK's own settings that is not an `http` or `https` URL with a host, or that the SDK cannot use
+- an endpoint in the AWS SDK's own settings that is not an `http` or `https` URL with a host and a port from 1 to 65535, or that the SDK cannot use
 
 ### Credentials and transport
 
@@ -253,7 +253,8 @@ Proxy startup fails on:
   - the `aws.endpointUrlS3`, `aws.endpointUrlSts`, and `aws.endpointUrl` system properties
   - `endpoint_url` in the shared AWS configuration file, in a profile or in its `services` section
 - `endpointOverride` takes the place of those settings for the filter's own S3 and STS calls. The default credential chain still reads the STS setting, for example to exchange a web identity token, so a plaintext STS setting fails startup even when `endpointOverride` is set.
-- The check runs at proxy startup, for the clients of each new region, and before each use of the proxy identity. If the shared configuration file has gained a plaintext endpoint in the meantime, the proxy logs the reason at `ERROR` and requests that need new clients or new role credentials fail. A rejection stands for 30 seconds before the settings are read again.
+- The check runs at proxy startup and for the clients of each new region. The default credential chain builds its own clients when it first needs them, so the filter also stops any plaintext AWS SDK request before it is sent while it obtains the proxy identity. The chain may then try its next credential source. Credential sources that do not use an AWS SDK client, such as the instance and container metadata services, are not checked.
+- If the shared configuration file has gained a plaintext endpoint since startup, the proxy logs the reason at `ERROR`, and requests that need it fail. A rejection stands for 30 seconds before new clients are built again.
 - The filter's errors and logs do not repeat an endpoint, but the AWS SDK's own `DEBUG` and `TRACE` logs do, including a rejected one. Keep the `software.amazon.awssdk` loggers at `INFO` or above in production, and never put credentials in an endpoint URL.
 
 ### Upgrading a configuration with an `http` endpoint

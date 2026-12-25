@@ -28,6 +28,7 @@ import software.amazon.awssdk.awscore.AwsClient;
  * anything, because building reads the shared configuration file and starts an HTTP client, on a
  * filter thread for the first use of a region. One rejection stands for both services: a region
  * needs both clients. Corrected settings are picked up by the first build after the backoff.
+ * Failures that arrive together are reported once.
  *
  * <p>Neither the failure nor the report repeats the endpoint or attaches the SDK's exception,
  * which quotes an endpoint it cannot parse.
@@ -41,6 +42,10 @@ final class SdkEndpointPolicy {
 
     private static final String SECURE_SCHEME = "https";
     private static final String PLAINTEXT_SCHEME = "http";
+
+    private static final int UNSPECIFIED_PORT = -1;
+    private static final int LOWEST_PORT = 1;
+    private static final int HIGHEST_PORT = 65_535;
 
     private final boolean allowPlaintext;
     private final LongSupplier nanoTime;
@@ -66,7 +71,7 @@ final class SdkEndpointPolicy {
      */
     <C extends AwsClient> C build(Service service, Supplier<C> build) {
         var recent = lastRejection.get();
-        if (recent != null && nanoTime.getAsLong() - recent.atNanos() < REJECTION_BACKOFF.toNanos()) {
+        if (recent != null && recent.standsAt(nanoTime.getAsLong())) {
             throw new IllegalStateException(recent.reason());
         }
         C client = null;
@@ -76,17 +81,38 @@ final class SdkEndpointPolicy {
             if (isAllowed(client)) {
                 return client;
             }
-            reason = "The AWS SDK " + service + " endpoint must be an https URL with a host: remove the "
-                    + "setting that names it to connect to AWS, or, for local testing only, set "
+            reason = "The AWS SDK " + service + " endpoint must be an https URL with a host and a usable port: "
+                    + "remove the setting that names it to connect to AWS, or, for local testing only, set "
                     + "allowPlaintextEndpoint to true. Check " + service.endpointSettings();
         } catch (RuntimeException e) {
             reason = "The AWS SDK could not build the " + service + " client ("
                     + e.getClass().getSimpleName() + "). Check " + service.endpointSettings();
         }
         closeRejected(client);
-        lastRejection.set(new Rejection(reason, nanoTime.getAsLong()));
-        reporter.accept(reason);
-        throw new IllegalStateException(reason);
+        throw rejected(reason);
+    }
+
+    /**
+     * Refuses a request that would be sent with {@code protocol}, if that may not be used.
+     *
+     * @throws IllegalStateException if it may not
+     */
+    void requireAllowedRequest(String protocol) {
+        if (!isAllowedScheme(protocol)) {
+            throw rejected("The AWS SDK must use https to obtain the proxy identity: remove the setting "
+                    + "that names a plaintext endpoint, or, for local testing only, set "
+                    + "allowPlaintextEndpoint to true. Check " + Service.STS.endpointSettings());
+        }
+    }
+
+    private IllegalStateException rejected(String reason) {
+        var fresh = new Rejection(reason, nanoTime.getAsLong());
+        var standing = lastRejection.updateAndGet(
+                previous -> previous != null && previous.standsAt(fresh.atNanos()) ? previous : fresh);
+        if (standing == fresh) {
+            reporter.accept(reason);
+        }
+        return new IllegalStateException(reason);
     }
 
     /** Whether {@code client} resolved an endpoint that uses plaintext HTTP. */
@@ -103,10 +129,17 @@ final class SdkEndpointPolicy {
     }
 
     private boolean isAllowed(URI endpoint) {
-        var scheme = endpoint.getScheme();
-        return endpoint.getHost() != null
-                && (SECURE_SCHEME.equalsIgnoreCase(scheme)
-                        || allowPlaintext && PLAINTEXT_SCHEME.equalsIgnoreCase(scheme));
+        return endpoint.getHost() != null && hasUsablePort(endpoint) && isAllowedScheme(endpoint.getScheme());
+    }
+
+    private boolean isAllowedScheme(String scheme) {
+        return SECURE_SCHEME.equalsIgnoreCase(scheme)
+                || allowPlaintext && PLAINTEXT_SCHEME.equalsIgnoreCase(scheme);
+    }
+
+    private static boolean hasUsablePort(URI endpoint) {
+        var port = endpoint.getPort();
+        return port == UNSPECIFIED_PORT || port >= LOWEST_PORT && port <= HIGHEST_PORT;
     }
 
     private void closeRejected(AwsClient client) {
@@ -140,5 +173,9 @@ final class SdkEndpointPolicy {
     }
 
     private record Rejection(String reason, long atNanos) {
+
+        private boolean standsAt(long nowNanos) {
+            return nowNanos - atNanos < REJECTION_BACKOFF.toNanos();
+        }
     }
 }

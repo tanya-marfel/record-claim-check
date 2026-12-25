@@ -29,6 +29,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.sun.net.httpserver.HttpServer;
@@ -36,9 +37,14 @@ import com.sun.net.httpserver.HttpServer;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.WebIdentityTokenFileCredentialsProvider;
 import software.amazon.awssdk.core.async.AsyncRequestBody;
+import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
 import software.amazon.awssdk.identity.spi.ResolveIdentityRequest;
+import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import software.amazon.awssdk.services.sts.StsClient;
+import software.amazon.awssdk.services.sts.model.StsException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -65,7 +71,10 @@ class S3SdkEndpointSettingsTest {
             PROFILE_PROPERTY,
             "aws.endpointUrl",
             "aws.endpointUrlS3",
-            "aws.endpointUrlSts");
+            "aws.endpointUrlSts",
+            "aws.webIdentityTokenFile",
+            "aws.roleArn",
+            "aws.region");
 
     private static final int ACCEPTED = 0;
     private static final int REJECTED = 3;
@@ -166,13 +175,7 @@ class S3SdkEndpointSettingsTest {
     @Test
     void anAllowedPlaintextStsEndpointIsUsed() throws IOException {
         var requests = new AtomicInteger();
-        var server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
-        server.createContext("/", exchange -> {
-            requests.incrementAndGet();
-            exchange.sendResponseHeaders(403, -1);
-            exchange.close();
-        });
-        server.start();
+        var server = stsServerCounting(requests);
         try {
             System.setProperty("aws.endpointUrlSts", "http://localhost:" + server.getAddress().getPort());
             clients = new S3Clients(allowingPlaintext(), PROXY_IDENTITY);
@@ -182,6 +185,51 @@ class S3SdkEndpointSettingsTest {
                     () -> identity.resolveIdentity(ResolveIdentityRequest.builder().build()).join());
 
             assertTrue(requests.get() > 0, "the assume-role call must reach the allowed endpoint");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void theCredentialChainMayUseAnAllowedPlaintextEndpoint() throws IOException {
+        var requests = new AtomicInteger();
+        var server = stsServerCounting(requests);
+        try {
+            System.setProperty("aws.webIdentityTokenFile",
+                    Files.writeString(directory.resolve("token"), "example-token").toString());
+            System.setProperty("aws.roleArn", TestTargets.ORDERS_ROLE_ARN);
+            System.setProperty("aws.region", TestTargets.ORDERS_REGION);
+            System.setProperty("aws.endpointUrlSts", "http://localhost:" + server.getAddress().getPort());
+            AwsCredentialsProvider chain = () -> {
+                try (var webIdentity = WebIdentityTokenFileCredentialsProvider.create()) {
+                    return webIdentity.resolveCredentials();
+                }
+            };
+            clients = new S3Clients(allowingPlaintext(), chain);
+            var credentials = clients.credentialsFor(TestTargets.ORDERS);
+
+            assertThrows(CompletionException.class,
+                    () -> credentials.resolveIdentity(ResolveIdentityRequest.builder().build()).join());
+
+            assertTrue(requests.get() > 0, "the web identity call must reach the allowed endpoint");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void sdkClientsOutsideAProxyIdentityResolutionAreLeftAlone() throws IOException {
+        var requests = new AtomicInteger();
+        var server = stsServerCounting(requests);
+        try (var unrelated = StsClient.builder()
+                .region(Region.US_EAST_1)
+                .credentialsProvider(PROXY_IDENTITY)
+                .endpointOverride(URI.create("http://localhost:" + server.getAddress().getPort()))
+                .httpClientBuilder(UrlConnectionHttpClient.builder())
+                .build()) {
+            assertThrows(StsException.class, unrelated::getCallerIdentity);
+
+            assertTrue(requests.get() > 0, "the guard is registered for every client but must only act for ours");
         } finally {
             server.stop(0);
         }
@@ -240,31 +288,47 @@ class S3SdkEndpointSettingsTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"aws.endpointUrlS3", "aws.endpointUrlSts"})
-    void startupRejectsAnEndpointWithoutAHost(String property) {
-        System.setProperty(property, "https:/missing-host");
+    @CsvSource({
+            "aws.endpointUrlS3, https:/missing-host",
+            "aws.endpointUrlSts, https:/missing-host",
+            "aws.endpointUrlS3, https://sdk-endpoint.example.invalid:65536",
+            "aws.endpointUrlSts, https://sdk-endpoint.example.invalid:65536"
+    })
+    void startupRejectsAnEndpointThatCannotBeConnectedTo(String property, String endpoint) {
+        System.setProperty(property, endpoint);
 
         assertStartupRejected(S3ObjectStoreConfig.defaults());
     }
 
     @Test
-    void theProxyIdentityIsNotResolvedOnceTheStsSettingHasTurnedPlaintext() {
-        var resolutions = new AtomicInteger();
-        AwsCredentialsProvider countingIdentity = () -> {
-            resolutions.incrementAndGet();
-            return PROXY_IDENTITY.resolveCredentials();
-        };
-        clients = new S3Clients(new S3ObjectStoreConfig("https://localhost:1", true, false), countingIdentity);
-        var credentials = clients.credentialsFor(TestTargets.ORDERS);
-        writeConfigFile("[default]\nservices = local\n[services local]\nsts =\n  endpoint_url = "
-                + PLAINTEXT_ENDPOINT + "\n");
+    void theCredentialChainSendsNothingInPlaintextWhenTheSettingTurnsAfterTheLastCheck() throws IOException {
+        var requests = new AtomicInteger();
+        var server = stsServerCounting(requests);
+        try {
+            System.setProperty("aws.webIdentityTokenFile",
+                    Files.writeString(directory.resolve("token"), "example-token").toString());
+            System.setProperty("aws.roleArn", TestTargets.ORDERS_ROLE_ARN);
+            System.setProperty("aws.region", TestTargets.ORDERS_REGION);
+            AwsCredentialsProvider chainBuiltAfterTheSettingTurns = () -> {
+                writeConfigFile("[default]\nservices = local\n[services local]\nsts =\n  endpoint_url = "
+                        + "http://localhost:" + server.getAddress().getPort() + "\n");
+                try (var chain = WebIdentityTokenFileCredentialsProvider.create()) {
+                    return chain.resolveCredentials();
+                }
+            };
+            clients = new S3Clients(new S3ObjectStoreConfig("https://localhost:1", true, false),
+                    chainBuiltAfterTheSettingTurns);
+            var credentials = clients.credentialsFor(TestTargets.ORDERS);
 
-        var failure = assertThrows(CompletionException.class,
-                () -> credentials.resolveIdentity(ResolveIdentityRequest.builder().build()).join());
+            var failure = assertThrows(CompletionException.class,
+                    () -> credentials.resolveIdentity(ResolveIdentityRequest.builder().build()).join());
 
-        assertEquals(0, resolutions.get(),
-                "the default chain builds its STS client on first resolution, so it must not be reached");
-        assertFalse(rendered(failure).contains(ENDPOINT_HOST), "the endpoint must not reach a log");
+            assertEquals(0, requests.get(), "the web identity token must not be sent in plaintext");
+            assertFalse(rendered(failure).contains("localhost:" + server.getAddress().getPort()),
+                    "the endpoint must not reach a log");
+        } finally {
+            server.stop(0);
+        }
     }
 
     @Test
@@ -299,6 +363,17 @@ class S3SdkEndpointSettingsTest {
         var remembered = assertThrows(IllegalStateException.class, () -> clients.clientFor(TestTargets.ORDERS));
 
         assertNamesTheOptInAndNotTheEndpoint(remembered);
+    }
+
+    private static HttpServer stsServerCounting(AtomicInteger requests) throws IOException {
+        var server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/", exchange -> {
+            requests.incrementAndGet();
+            exchange.sendResponseHeaders(403, -1);
+            exchange.close();
+        });
+        server.start();
+        return server;
     }
 
     private static void assertStartupRejected(S3ObjectStoreConfig config) {
