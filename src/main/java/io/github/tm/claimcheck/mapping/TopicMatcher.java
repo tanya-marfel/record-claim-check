@@ -86,7 +86,7 @@ public final class TopicMatcher {
         String owner = coalesceStars(ownerPattern);
         String mapping = coalesceStars(mappingPattern);
 
-        BitSet initial = new BitSet(owner.length() + 1);
+        var initial = new BitSet(owner.length() + 1);
         initial.set(0);
         epsilonClosure(owner, initial);
 
@@ -108,7 +108,7 @@ public final class TopicMatcher {
             return states.get(owner.length());
         }
 
-        MemoKey key = new MemoKey((BitSet) states.clone(), mIdx);
+        var key = new MemoKey((BitSet) states.clone(), mIdx);
         Boolean cached = memo.get(key);
         if (cached != null) {
             return cached;
@@ -144,7 +144,7 @@ public final class TopicMatcher {
     }
 
     private static BitSet stepLiteral(String owner, BitSet states, char c) {
-        BitSet next = new BitSet(owner.length() + 1);
+        var next = new BitSet(owner.length() + 1);
         for (int i = states.nextSetBit(0); i >= 0 && i < owner.length(); i = states.nextSetBit(i + 1)) {
             char oc = owner.charAt(i);
             if (oc == '*') {
@@ -158,7 +158,7 @@ public final class TopicMatcher {
     }
 
     private static BitSet stepWildcard(String owner, BitSet states) {
-        BitSet next = new BitSet(owner.length() + 1);
+        var next = new BitSet(owner.length() + 1);
         for (int i = states.nextSetBit(0); i >= 0 && i < owner.length(); i = states.nextSetBit(i + 1)) {
             char oc = owner.charAt(i);
             if (oc == '*') {
@@ -180,7 +180,7 @@ public final class TopicMatcher {
     }
 
     private static String coalesceStars(String pattern) {
-        StringBuilder sb = new StringBuilder(pattern.length());
+        var sb = new StringBuilder(pattern.length());
         boolean prevStar = false;
         for (int i = 0; i < pattern.length(); i++) {
             char c = pattern.charAt(i);

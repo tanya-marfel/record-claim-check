@@ -311,14 +311,14 @@ class InMemoryObjectStoreTest {
             assertEquals(InMemoryObjectStoreConfig.class,
                     configParser.pluginFactory(ObjectStoreFactory.class).configType("InMemoryObjectStore"));
 
-            UnknownPluginInstanceException unknown = assertThrows(
+            var unknown = assertThrows(
                     UnknownPluginInstanceException.class,
                     () -> context.pluginInstance(ObjectStoreFactory.class, "NoSuchObjectStore")
             );
             assertTrue(unknown.getMessage().contains("InMemoryObjectStore"));
 
-            InMemoryObjectStore factory = (InMemoryObjectStore) bySimpleName;
-            try (ObjectStore store = factory.create(null)) {
+            var factory = (InMemoryObjectStore) bySimpleName;
+            try (var store = factory.create(null)) {
                 assertNotNull(store);
                 byte[] bytes = "via-plugin".getBytes(StandardCharsets.UTF_8);
                 store.put(ORDERS_TARGET, "claim-checks/orders.large/p", bytes).toCompletableFuture().join();
@@ -331,7 +331,7 @@ class InMemoryObjectStoreTest {
     }
 
     private static ObjectStoreException unwrapFailure(CompletionStage<?> stage) {
-        CompletionException ex = assertThrows(CompletionException.class, () -> stage.toCompletableFuture().join());
+        var ex = assertThrows(CompletionException.class, () -> stage.toCompletableFuture().join());
         return assertInstanceOf(ObjectStoreException.class, ex.getCause());
     }
 }

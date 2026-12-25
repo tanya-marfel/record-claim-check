@@ -17,7 +17,6 @@ import io.kroxylicious.proxy.filter.FilterFactoryContext;
 import io.kroxylicious.proxy.internal.filter.NettyFilterContext;
 import io.kroxylicious.proxy.plugin.Plugin;
 
-import io.github.tm.claimcheck.spi.ObjectStore;
 import io.github.tm.claimcheck.spi.ObjectStoreFactory;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -60,14 +59,14 @@ class S3ObjectStoreTest {
 
     @Test
     void createsAStoreForTheGivenConfiguration() {
-        try (ObjectStore store = new S3ObjectStore().create(new S3ObjectStoreConfig("https://s3.example.com", true))) {
+        try (var store = new S3ObjectStore().create(new S3ObjectStoreConfig("https://s3.example.com", true))) {
             assertInstanceOf(S3Store.class, store);
         }
     }
 
     @Test
     void absentConfigurationFallsBackToTlsRegionalEndpoints() {
-        try (ObjectStore store = new S3ObjectStore().create(null)) {
+        try (var store = new S3ObjectStore().create(null)) {
             assertNotNull(store);
         }
     }

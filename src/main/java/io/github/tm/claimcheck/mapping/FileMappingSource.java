@@ -9,7 +9,6 @@ package io.github.tm.claimcheck.mapping;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -109,8 +108,8 @@ public final class FileMappingSource implements MappingSourceFactory<FileMapping
                 throw new IllegalStateException("mapping source is already watching");
             }
 
-            ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread thread = new Thread(r, "claim-check-mapping-file-watcher");
+            var executor = Executors.newSingleThreadScheduledExecutor(r -> {
+                var thread = new Thread(r, "claim-check-mapping-file-watcher");
                 thread.setDaemon(true);
                 return thread;
             });
@@ -185,8 +184,8 @@ public final class FileMappingSource implements MappingSourceFactory<FileMapping
             if (!Files.isRegularFile(path)) {
                 throw new MappingSourceException("mapping file does not exist or is not a regular file");
             }
-            try (InputStream in = Files.newInputStream(path);
-                 ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            try (var in = Files.newInputStream(path);
+                 var out = new ByteArrayOutputStream()) {
                 byte[] buffer = new byte[8192];
                 int total = 0;
                 int read;
@@ -337,12 +336,12 @@ public final class FileMappingSource implements MappingSourceFactory<FileMapping
         }
 
         private static ObjectMapper createYamlMapper() {
-            LoaderOptions loaderOptions = new LoaderOptions();
+            var loaderOptions = new LoaderOptions();
             loaderOptions.setAllowDuplicateKeys(false);
             loaderOptions.setAllowRecursiveKeys(false);
             loaderOptions.setMaxAliasesForCollections(50);
             loaderOptions.setCodePointLimit(MAX_FILE_BYTES);
-            YAMLFactory factory = YAMLFactory.builder()
+            var factory = YAMLFactory.builder()
                     .loaderOptions(loaderOptions)
                     .build();
             return new ObjectMapper(factory);

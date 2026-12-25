@@ -11,7 +11,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -94,7 +93,7 @@ public record StorageMapping(
         if (raw == null) {
             throw new InvalidMappingException("mapping must not be null");
         }
-        MappingState parsedState = MappingState.parse(raw.state());
+        var parsedState = MappingState.parse(raw.state());
         return new StorageMapping(
                 raw.namespace(),
                 raw.name(),
@@ -113,7 +112,7 @@ public record StorageMapping(
      * Extracts the 12-digit AWS account ID from {@link #roleArn()} (used as expected bucket owner in Step 7).
      */
     public String accountId() {
-        Matcher matcher = ROLE_ARN_PATTERN.matcher(roleArn);
+        var matcher = ROLE_ARN_PATTERN.matcher(roleArn);
         if (!matcher.matches()) {
             throw new IllegalStateException("validated roleArn did not match pattern");
         }
@@ -192,7 +191,7 @@ public record StorageMapping(
         if (roleArn == null) {
             throw new InvalidMappingException("roleArn must not be null");
         }
-        Matcher matcher = ROLE_ARN_PATTERN.matcher(roleArn);
+        var matcher = ROLE_ARN_PATTERN.matcher(roleArn);
         if (!matcher.matches()) {
             throw new InvalidMappingException("invalid roleArn");
         }

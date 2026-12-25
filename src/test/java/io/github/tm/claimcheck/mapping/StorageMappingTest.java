@@ -36,7 +36,7 @@ class StorageMappingTest {
 
     @Test
     void acceptsValidMappingWithAllFields() {
-        StorageMapping mapping = StorageMapping.fromRaw(rawOrdersMapping());
+        var mapping = StorageMapping.fromRaw(rawOrdersMapping());
 
         assertEquals(ORDERS_NAMESPACE, mapping.namespace());
         assertEquals(ORDERS_STORAGE_ID, mapping.name());
@@ -66,7 +66,7 @@ class StorageMappingTest {
                 null
         );
 
-        StorageMapping mapping = StorageMapping.fromRaw(raw);
+        var mapping = StorageMapping.fromRaw(raw);
 
         assertNull(mapping.externalId());
         assertEquals("", mapping.keyPrefix());
@@ -138,7 +138,7 @@ class StorageMappingTest {
 
     @Test
     void toStringDoesNotExposeSensitiveFields() {
-        StorageMapping mapping = StorageMapping.fromRaw(rawOrdersMapping());
+        var mapping = StorageMapping.fromRaw(rawOrdersMapping());
         RawStorageMapping raw = rawOrdersMapping();
 
         String mappingText = mapping.toString();
@@ -323,7 +323,7 @@ class StorageMappingTest {
     @ParameterizedTest
     @ValueSource(strings = { "", "x", "   ", "has space", "secret\nid", "bad!char" })
     void rejectsInvalidExternalIdWithoutLeakingIt(String externalId) {
-        InvalidMappingException ex = assertThrows(InvalidMappingException.class, () -> new StorageMapping(
+        var ex = assertThrows(InvalidMappingException.class, () -> new StorageMapping(
                 ORDERS_NAMESPACE, ORDERS_STORAGE_ID, List.of("orders.large"), ORDERS_BUCKET, ORDERS_REGION,
                 ORDERS_ROLE_ARN, externalId, "", null, MappingState.ACTIVE
         ));

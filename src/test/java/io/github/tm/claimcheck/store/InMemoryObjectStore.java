@@ -45,7 +45,7 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
         if (storeId == null || storeId.isBlank()) {
             throw new IllegalArgumentException("storeId must not be blank");
         }
-        Handle handle = new Handle();
+        var handle = new Handle();
         if (REGISTRY.putIfAbsent(storeId, handle) != null) {
             throw new IllegalStateException("in-memory object store already registered for id: " + storeId);
         }
@@ -119,7 +119,7 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
 
             putCount.incrementAndGet();
             byte[] copy = value.clone();
-            ObjectId id = new ObjectId(target.bucketName(), objectKey);
+            var id = new ObjectId(target.bucketName(), objectKey);
 
             if (delayPuts) {
                 var future = new CompletableFuture<Void>();
@@ -147,7 +147,7 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
             }
 
             getCount.incrementAndGet();
-            ObjectId id = new ObjectId(target.bucketName(), objectKey);
+            var id = new ObjectId(target.bucketName(), objectKey);
 
             if (delayGets) {
                 var future = new CompletableFuture<byte[]>();
@@ -221,7 +221,7 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
         }
 
         public void failPut(String bucketName, String objectKey, ObjectStoreException.Reason reason) {
-            ObjectId id = new ObjectId(bucketName, objectKey);
+            var id = new ObjectId(bucketName, objectKey);
             if (reason == null) {
                 putKeyFailures.remove(id);
             } else {
@@ -230,7 +230,7 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
         }
 
         public void failGet(String bucketName, String objectKey, ObjectStoreException.Reason reason) {
-            ObjectId id = new ObjectId(bucketName, objectKey);
+            var id = new ObjectId(bucketName, objectKey);
             if (reason == null) {
                 getKeyFailures.remove(id);
             } else {
@@ -247,7 +247,7 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
         }
 
         public void corrupt(String bucketName, String objectKey, byte[] corruptedBytes) {
-            ObjectId id = new ObjectId(bucketName, objectKey);
+            var id = new ObjectId(bucketName, objectKey);
             corruptedReads.put(id, Objects.requireNonNull(corruptedBytes, "corruptedBytes").clone());
         }
 
@@ -255,7 +255,7 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
          * Test fault-injection helper simulating an expired or externally removed object (404).
          */
         public void removeObject(String bucketName, String objectKey) {
-            ObjectId id = new ObjectId(bucketName, objectKey);
+            var id = new ObjectId(bucketName, objectKey);
             objects.remove(id);
             corruptedReads.remove(id);
         }

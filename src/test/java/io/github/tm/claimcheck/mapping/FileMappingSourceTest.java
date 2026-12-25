@@ -94,7 +94,7 @@ class FileMappingSourceTest {
         Path file = writeYaml("mappings.yaml", DOCUMENTED_YAML_LIST);
         var factory = new FileMappingSource();
 
-        try (MappingSource source = factory.create(new FileMappingSourceConfig(file.toString()))) {
+        try (var source = factory.create(new FileMappingSourceConfig(file.toString()))) {
             List<RawStorageMapping> mappings = source.load();
 
             assertEquals(2, mappings.size());
@@ -167,9 +167,9 @@ class FileMappingSourceTest {
         Path empty = writeYaml("empty.yaml", "# no mappings configured yet\n");
 
         var factory = new FileMappingSource();
-        try (MappingSource s1 = factory.create(new FileMappingSourceConfig(multiDoc.toString()));
-             MappingSource s2 = factory.create(new FileMappingSourceConfig(k8sList.toString()));
-             MappingSource s3 = factory.create(new FileMappingSourceConfig(empty.toString()))) {
+        try (var s1 = factory.create(new FileMappingSourceConfig(multiDoc.toString()));
+             var s2 = factory.create(new FileMappingSourceConfig(k8sList.toString()));
+             var s3 = factory.create(new FileMappingSourceConfig(empty.toString()))) {
             assertEquals(List.of("orders-one", "orders-two"),
                     s1.load().stream().map(RawStorageMapping::name).toList());
             assertEquals(List.of("orders-item"),
@@ -249,21 +249,21 @@ class FileMappingSourceTest {
 
         var factory = new FileMappingSource();
 
-        MappingSourceException missingEx = assertThrows(MappingSourceException.class, () -> {
+        var missingEx = assertThrows(MappingSourceException.class, () -> {
             try (var source = factory.create(new FileMappingSourceConfig(missing.toString()))) {
                 new StorageResolver(source, List.of(ordersOwnership())).close();
             }
         });
         assertFalse(missingEx.getMessage().contains(missing.toString()));
 
-        MappingSourceException dirEx = assertThrows(MappingSourceException.class, () -> {
+        var dirEx = assertThrows(MappingSourceException.class, () -> {
             try (var source = factory.create(new FileMappingSourceConfig(tempDir.toString()))) {
                 source.load();
             }
         });
         assertFalse(dirEx.getMessage().contains(tempDir.toString()));
 
-        MappingSourceException brokenEx = assertThrows(MappingSourceException.class, () -> {
+        var brokenEx = assertThrows(MappingSourceException.class, () -> {
             try (var source = factory.create(new FileMappingSourceConfig(brokenYaml.toString()))) {
                 source.load();
             }
@@ -295,7 +295,7 @@ class FileMappingSourceTest {
         try {
             Assumptions.assumeFalse(Files.isReadable(unreadable), "file remains readable (e.g. running as root)");
             var factory = new FileMappingSource();
-            MappingSourceException ex = assertThrows(MappingSourceException.class, () -> {
+            var ex = assertThrows(MappingSourceException.class, () -> {
                 try (var source = factory.create(new FileMappingSourceConfig(unreadable.toString()))) {
                     source.load();
                 }
@@ -323,7 +323,7 @@ class FileMappingSourceTest {
                 "mkfifo failed to create FIFO");
 
         var factory = new FileMappingSource();
-        MappingSourceException ex = assertThrows(MappingSourceException.class, () -> {
+        var ex = assertThrows(MappingSourceException.class, () -> {
             try (var source = factory.create(new FileMappingSourceConfig(fifo.toString()))) {
                 source.load();
             }
@@ -533,14 +533,14 @@ class FileMappingSourceTest {
             assertEquals(FileMappingSourceConfig.class,
                     configParser.pluginFactory(MappingSourceFactory.class).configType("FileMappingSource"));
 
-            UnknownPluginInstanceException unknown = assertThrows(
+            var unknown = assertThrows(
                     UnknownPluginInstanceException.class,
                     () -> context.pluginInstance(MappingSourceFactory.class, "NoSuchMappingSource")
             );
             assertTrue(unknown.getMessage().contains("FileMappingSource"));
 
-            FileMappingSource fileSourceFactory = (FileMappingSource) bySimpleName;
-            try (MappingSource source = fileSourceFactory.create(new FileMappingSourceConfig(file.toString()))) {
+            var fileSourceFactory = (FileMappingSource) bySimpleName;
+            try (var source = fileSourceFactory.create(new FileMappingSourceConfig(file.toString()))) {
                 assertEquals(2, source.load().size());
             }
         } finally {
