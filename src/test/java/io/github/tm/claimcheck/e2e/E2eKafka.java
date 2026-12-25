@@ -52,7 +52,7 @@ final class E2eKafka {
 
     static String newTopic(String purpose) throws Exception {
         String topic = "orders.e2e." + purpose + "." + UUID.randomUUID().toString().substring(0, 8);
-        try (Admin admin = Admin.create(Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, KindEnvironment.BROKER_BOOTSTRAP))) {
+        try (var admin = Admin.create(Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, KindEnvironment.BROKER_BOOTSTRAP))) {
             admin.createTopics(List.of(new NewTopic(topic, 1, (short) 1))).all().get(ADMIN_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
         }
         return topic;
@@ -101,9 +101,9 @@ final class E2eKafka {
     }
 
     static void sendAll(String bootstrap, List<ProducerRecord<byte[], byte[]>> records, Duration timeout) throws Exception {
-        try (KafkaProducer<byte[], byte[]> producer = producer(bootstrap, Map.of())) {
+        try (var producer = producer(bootstrap, Map.of())) {
             List<Future<RecordMetadata>> sends = records.stream().map(producer::send).toList();
-            for (Future<RecordMetadata> send : sends) {
+            for (var send : sends) {
                 send.get(timeout.toSeconds(), TimeUnit.SECONDS);
             }
         }
@@ -117,20 +117,20 @@ final class E2eKafka {
         config.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
         config.put(ConsumerConfig.MAX_PARTITION_FETCH_BYTES_CONFIG, 32 * MIB);
         KafkaConsumer<byte[], byte[]> consumer = new KafkaConsumer<>(config);
-        TopicPartition partition = new TopicPartition(topic, 0);
+        var partition = new TopicPartition(topic, 0);
         consumer.assign(List.of(partition));
         consumer.seekToBeginning(List.of(partition));
         return consumer;
     }
 
     static List<ConsumerRecord<byte[], byte[]>> read(String bootstrap, String topic, int expected, Duration timeout) {
-        try (KafkaConsumer<byte[], byte[]> consumer = consumer(bootstrap, topic)) {
+        try (var consumer = consumer(bootstrap, topic)) {
             return pollUntil(consumer, expected, timeout);
         }
     }
 
     static List<ConsumerRecord<byte[], byte[]>> readEverythingWithin(String bootstrap, String topic, Duration window) {
-        try (KafkaConsumer<byte[], byte[]> consumer = consumer(bootstrap, topic)) {
+        try (var consumer = consumer(bootstrap, topic)) {
             return pollFor(consumer, window);
         }
     }

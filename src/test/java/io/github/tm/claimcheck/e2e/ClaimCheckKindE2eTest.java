@@ -15,7 +15,6 @@ import java.util.List;
 import java.util.OptionalLong;
 import java.util.stream.Stream;
 
-import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.header.Header;
 import org.apache.kafka.common.header.internals.RecordHeader;
@@ -56,10 +55,10 @@ class ClaimCheckKindE2eTest extends KindClusterTest {
 
         E2eKafka.send(topic, utf8("order-1"), value);
 
-        ConsumerRecord<byte[], byte[]> throughTheProxy = only(E2eKafka.read(PROXY_BOOTSTRAP, topic, 1, READ_TIMEOUT));
+        var throughTheProxy = only(E2eKafka.read(PROXY_BOOTSTRAP, topic, 1, READ_TIMEOUT));
         assertArrayEquals(value, throughTheProxy.value(), "the proxy must restore the original value");
 
-        ConsumerRecord<byte[], byte[]> onTheBroker = only(E2eKafka.read(BROKER_BOOTSTRAP, topic, 1, READ_TIMEOUT));
+        var onTheBroker = only(E2eKafka.read(BROKER_BOOTSTRAP, topic, 1, READ_TIMEOUT));
         ClaimCheckEnvelope envelope = new EnvelopeCodec().decode(onTheBroker.value()).orElseThrow();
         assertEquals(value.length, envelope.originalSize());
         assertArrayEquals(sha256(value), envelope.sha256());
@@ -76,9 +75,9 @@ class ClaimCheckKindE2eTest extends KindClusterTest {
 
         E2eKafka.send(topic, utf8("k"), value);
 
-        ConsumerRecord<byte[], byte[]> throughTheProxy = only(E2eKafka.read(PROXY_BOOTSTRAP, topic, 1, READ_TIMEOUT));
+        var throughTheProxy = only(E2eKafka.read(PROXY_BOOTSTRAP, topic, 1, READ_TIMEOUT));
         assertArrayEquals(value, throughTheProxy.value(), "the proxy must return exactly what was produced, including a tombstone");
-        ConsumerRecord<byte[], byte[]> onTheBroker = only(E2eKafka.read(BROKER_BOOTSTRAP, topic, 1, READ_TIMEOUT));
+        var onTheBroker = only(E2eKafka.read(BROKER_BOOTSTRAP, topic, 1, READ_TIMEOUT));
         if (offloaded) {
             assertTrue(startsWithEnvelopeMagic(onTheBroker.value()), "a value above the threshold must be offloaded");
             assertEquals(List.of(objectKey(topic, value)), cluster.objectKeysFor(topic));
@@ -109,7 +108,7 @@ class ClaimCheckKindE2eTest extends KindClusterTest {
         E2eKafka.send(PROXY_BOOTSTRAP, new ProducerRecord<>(topic, 0, timestamp, utf8("order-7"), value, headers));
 
         for (String bootstrap : List.of(PROXY_BOOTSTRAP, BROKER_BOOTSTRAP)) {
-            ConsumerRecord<byte[], byte[]> record = only(E2eKafka.read(bootstrap, topic, 1, READ_TIMEOUT));
+            var record = only(E2eKafka.read(bootstrap, topic, 1, READ_TIMEOUT));
             assertArrayEquals(utf8("order-7"), record.key());
             assertEquals(timestamp, record.timestamp());
             assertEquals(2, record.headers().toArray().length);
@@ -127,7 +126,7 @@ class ClaimCheckKindE2eTest extends KindClusterTest {
         E2eKafka.send(topic, utf8("second"), value);
 
         assertEquals(List.of(objectKey(topic, value)), cluster.objectKeysFor(topic));
-        List<ConsumerRecord<byte[], byte[]>> onTheBroker = E2eKafka.read(BROKER_BOOTSTRAP, topic, 2, READ_TIMEOUT);
+        var onTheBroker = E2eKafka.read(BROKER_BOOTSTRAP, topic, 2, READ_TIMEOUT);
         assertArrayEquals(onTheBroker.get(0).value(), onTheBroker.get(1).value(), "identical values must produce identical envelopes");
     }
 
@@ -144,10 +143,10 @@ class ClaimCheckKindE2eTest extends KindClusterTest {
 
         E2eKafka.sendAll(PROXY_BOOTSTRAP, sends, Duration.ofSeconds(120));
 
-        List<ConsumerRecord<byte[], byte[]>> records = E2eKafka.read(PROXY_BOOTSTRAP, topic, count, Duration.ofSeconds(120));
+        var records = E2eKafka.read(PROXY_BOOTSTRAP, topic, count, Duration.ofSeconds(120));
         assertEquals(count, records.size());
         for (int i = 0; i < count; i++) {
-            ConsumerRecord<byte[], byte[]> record = records.get(i);
+            var record = records.get(i);
             assertEquals(Integer.toString(i), new String(record.key(), StandardCharsets.UTF_8), "records must stay in order");
             assertArrayEquals(values.get(i), record.value(), "record " + i + " was not restored intact");
         }

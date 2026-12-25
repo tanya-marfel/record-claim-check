@@ -89,7 +89,7 @@ final class KindEnvironment {
     }
 
     private static KindEnvironment fromSystemProperties() throws IOException {
-        Path kubeconfig = Path.of(requiredProperty("claimcheck.e2e.kubeconfig"));
+        var kubeconfig = Path.of(requiredProperty("claimcheck.e2e.kubeconfig"));
         String context = requiredProperty("claimcheck.e2e.context");
         if (!context.startsWith("kind-")) {
             throw new IllegalStateException("the end-to-end tests only use a kind context, not '" + context + "'");
@@ -124,7 +124,7 @@ final class KindEnvironment {
     Output kubectl(byte[] standardInput, String... arguments) throws IOException, InterruptedException {
         Path out = Files.createTempFile(workDirectory, "kubectl", ".out");
         Path err = Files.createTempFile(workDirectory, "kubectl", ".err");
-        Process process = kubectlProcess(arguments).redirectOutput(out.toFile()).redirectError(err.toFile()).start();
+        var process = kubectlProcess(arguments).redirectOutput(out.toFile()).redirectError(err.toFile()).start();
         try (var stdin = process.getOutputStream()) {
             if (standardInput != null) {
                 stdin.write(standardInput);
@@ -144,7 +144,7 @@ final class KindEnvironment {
     private ProcessBuilder kubectlProcess(String... arguments) {
         List<String> command = new ArrayList<>(baseCommand());
         command.addAll(Arrays.asList(arguments));
-        ProcessBuilder builder = new ProcessBuilder(command);
+        var builder = new ProcessBuilder(command);
         builder.environment().remove("KUBECONFIG");
         return builder;
     }
@@ -264,7 +264,7 @@ final class KindEnvironment {
         List<String> arguments = new ArrayList<>(List.of("port-forward", "service/" + service));
         Arrays.stream(ports).forEach(port -> arguments.add(port + ":" + port));
         Path log = Files.createTempFile(workDirectory, "port-forward-" + service, ".log");
-        Process process = kubectlProcess(arguments.toArray(String[]::new)).redirectErrorStream(true).redirectOutput(log.toFile()).start();
+        var process = kubectlProcess(arguments.toArray(String[]::new)).redirectErrorStream(true).redirectOutput(log.toFile()).start();
         portForwards.add(process);
         Awaitility.await("port forward to " + service)
                 .atMost(Duration.ofSeconds(30))

@@ -11,14 +11,10 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Arrays;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
-import org.apache.kafka.clients.consumer.ConsumerRecord;
-import org.apache.kafka.clients.consumer.KafkaConsumer;
-import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.KafkaException;
@@ -84,8 +80,8 @@ class StoreFailureKindE2eTest extends KindClusterTest {
         byte[] envelope = new EnvelopeCodec().encode(new ClaimCheckEnvelope(value.length, sha256(value), "not-a-configured-mapping"));
         E2eKafka.sendToBroker(topic, utf8("k"), envelope);
 
-        try (KafkaConsumer<byte[], byte[]> consumer = E2eKafka.consumer(PROXY_BOOTSTRAP, topic)) {
-            List<ConsumerRecord<byte[], byte[]>> records = E2eKafka.pollFor(consumer, QUIET_WINDOW);
+        try (var consumer = E2eKafka.consumer(PROXY_BOOTSTRAP, topic)) {
+            var records = E2eKafka.pollFor(consumer, QUIET_WINDOW);
             assertTrue(records.isEmpty(), "a reference to storage that no mapping names must not be returned or followed");
         }
     }
@@ -96,11 +92,11 @@ class StoreFailureKindE2eTest extends KindClusterTest {
         byte[] value = E2eKafka.payload(4000);
 
         cluster.whileLocalstackIsStopped(() -> {
-            try (KafkaProducer<byte[], byte[]> producer = E2eKafka.producer(PROXY_BOOTSTRAP, Map.of(
+            try (var producer = E2eKafka.producer(PROXY_BOOTSTRAP, Map.of(
                     ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, 5_000,
                     ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, 15_000,
                     ProducerConfig.MAX_BLOCK_MS_CONFIG, 15_000))) {
-                ExecutionException failure = assertThrows(ExecutionException.class,
+                var failure = assertThrows(ExecutionException.class,
                         () -> producer.send(new ProducerRecord<>(topic, utf8("k"), value)).get(60, TimeUnit.SECONDS));
                 assertInstanceOf(TimeoutException.class, failure.getCause(), "the producer retries a retriable error until its delivery timeout");
             }
@@ -120,15 +116,15 @@ class StoreFailureKindE2eTest extends KindClusterTest {
         byte[] value = E2eKafka.payload(6000);
         E2eKafka.send(topic, utf8("k"), value);
 
-        try (KafkaConsumer<byte[], byte[]> consumer = E2eKafka.consumer(PROXY_BOOTSTRAP, topic)) {
+        try (var consumer = E2eKafka.consumer(PROXY_BOOTSTRAP, topic)) {
             cluster.whileLocalstackIsStopped(() -> {
-                List<ConsumerRecord<byte[], byte[]>> whileDown = E2eKafka.pollFor(consumer, QUIET_WINDOW);
+                var whileDown = E2eKafka.pollFor(consumer, QUIET_WINDOW);
                 assertTrue(whileDown.isEmpty(), "no value, and no envelope, may be returned while the store is unavailable");
                 assertEquals(1, E2eKafka.read(BROKER_BOOTSTRAP, topic, 1, READ_TIMEOUT).size(), "the envelope stays on the broker");
             });
             cluster.putObject(objectKey(topic, value), value);
 
-            List<ConsumerRecord<byte[], byte[]>> afterwards = E2eKafka.pollUntil(consumer, 1, Duration.ofSeconds(90));
+            var afterwards = E2eKafka.pollUntil(consumer, 1, Duration.ofSeconds(90));
             assertEquals(1, afterwards.size(), "the same consumer must receive the record once the store has the object again");
             assertArrayEquals(value, afterwards.get(0).value());
         }
@@ -136,15 +132,15 @@ class StoreFailureKindE2eTest extends KindClusterTest {
     }
 
     private static void assertFetchingThroughTheProxyFailsAsCorrupt(String topic, byte[] value, String reasonTheValueMustNotBeReturned) {
-        try (KafkaConsumer<byte[], byte[]> consumer = E2eKafka.consumer(PROXY_BOOTSTRAP, topic)) {
-            KafkaException failure = assertThrows(KafkaException.class, () -> E2eKafka.pollUntil(consumer, 1, READ_TIMEOUT),
+        try (var consumer = E2eKafka.consumer(PROXY_BOOTSTRAP, topic)) {
+            var failure = assertThrows(KafkaException.class, () -> E2eKafka.pollUntil(consumer, 1, READ_TIMEOUT),
                     reasonTheValueMustNotBeReturned);
             assertReportsACorruptRecordWithoutNamingTheObject(failure, topic, value);
         }
     }
 
     private static void assertReportsACorruptRecordWithoutNamingTheObject(KafkaException failure, String topic, byte[] value) {
-        String message = String.valueOf(failure.getMessage());
+        var message = String.valueOf(failure.getMessage());
         assertTrue(message.contains("corrupt message"), "the fetch must fail with CORRUPT_MESSAGE, not another error: " + message);
         assertFalse(message.contains(sha256Hex(value)), "the error must not carry the digest or object key");
         assertFalse(message.contains(KindEnvironment.KEY_PREFIX), "the error must not carry the object key");

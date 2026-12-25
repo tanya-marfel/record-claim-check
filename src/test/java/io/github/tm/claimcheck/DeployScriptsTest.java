@@ -18,7 +18,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -305,7 +304,7 @@ class DeployScriptsTest {
     void measurementPrintsOneRowPerRunWhenEveryStepSucceeds() throws Exception {
         installKubectlForMeasurement(null);
 
-        Result result = runMeasurement(PRODUCER_REPORTS_A_LATENCY, Map.of()).assertSucceeded();
+        var result = runMeasurement(PRODUCER_REPORTS_A_LATENCY, Map.of()).assertSucceeded();
 
         assertTrue(result.output().contains("\n1 133 133 0 9 7\n"),
                 "cold, warm, their difference, the load's median window maximum outside the first use, and its maximum during it: " + result.output());
@@ -343,7 +342,7 @@ class DeployScriptsTest {
     void measurementStopsTheBackgroundLoadAndDeletesWhatItCreatedWhenAProduceFails() throws Exception {
         installKubectlForMeasurement(null);
 
-        Result result = runMeasurement("produce-fails-while-the-load-runs", Map.of());
+        var result = runMeasurement("produce-fails-while-the-load-runs", Map.of());
 
         assertMeasurementFailed(result, "the producer exited with an error");
         long loadProducer = Long.parseLong(Files.readString(podTmp.resolve("load.pid")).trim());
@@ -488,14 +487,14 @@ class DeployScriptsTest {
         Path outputFile = Files.createTempFile(workDirectory, "output", ".txt");
         List<String> command = new ArrayList<>(List.of("sh", script));
         command.addAll(List.of(arguments));
-        ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(outputFile.toFile());
+        var builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(outputFile.toFile());
         Map<String, String> scriptEnvironment = environmentOfAScript(System.getenv(), environment);
         scriptEnvironment.put("CLUSTER_NAME", CLUSTER);
         scriptEnvironment.put("PATH", stubBin + File.pathSeparator + System.getenv("PATH"));
         scriptEnvironment.put("CALLS_LOG", callsLog.toString());
         builder.environment().clear();
         builder.environment().putAll(scriptEnvironment);
-        Process process = builder.start();
+        var process = builder.start();
         if (!process.waitFor(60, TimeUnit.SECONDS)) {
             process.destroyForcibly();
             throw new AssertionError("the script did not finish within 60 seconds: " + Files.readString(outputFile));
@@ -533,7 +532,7 @@ class DeployScriptsTest {
     }
 
     private static void writeJar(Path jar, String... entries) throws IOException {
-        try (ZipOutputStream out = new ZipOutputStream(Files.newOutputStream(jar))) {
+        try (var out = new ZipOutputStream(Files.newOutputStream(jar))) {
             for (String entry : entries) {
                 out.putNextEntry(new ZipEntry(entry));
                 out.write(1);
@@ -589,7 +588,7 @@ class DeployScriptsTest {
     private Path installKafkaTools(Map<String, String> toolBodies) throws IOException {
         Path kafkaBin = Files.createDirectories(workDirectory.resolve("kafka-bin"));
         writeExecutable(kafkaBin.resolve("kafka-topics.sh"), "echo \"$*\" >> \"$POD_TMP/topics.log\"\n");
-        for (Map.Entry<String, String> tool : toolBodies.entrySet()) {
+        for (var tool : toolBodies.entrySet()) {
             writeExecutable(kafkaBin.resolve(tool.getKey()), tool.getValue());
         }
         return kafkaBin;
@@ -645,7 +644,7 @@ class DeployScriptsTest {
 
     private static String proxyImageNamedByTheManifest(Path repository) {
         try {
-            Matcher matcher = PROXY_IMAGE_IN_MANIFEST.matcher(Files.readString(repository.resolve("deploy/kind/claim-check-proxy.yaml")));
+            var matcher = PROXY_IMAGE_IN_MANIFEST.matcher(Files.readString(repository.resolve("deploy/kind/claim-check-proxy.yaml")));
             assertTrue(matcher.find(), "the proxy manifest must name a claim-check-proxy image");
             return matcher.group(1);
         }

@@ -70,7 +70,7 @@ class KindEnvironmentTest {
     void initializationForwardsTheProxyAndTheBroker() throws Exception {
         installKubectl("", "", 0);
 
-        KindEnvironment environment = KindEnvironment.connect();
+        var environment = KindEnvironment.connect();
 
         assertEquals(2, startedForwards().size(), "one forward for the proxy and one for the broker");
         environment.stopForwarding();
@@ -92,7 +92,7 @@ class KindEnvironmentTest {
         installKubectl("", "error: timed out waiting for the condition on pods/localstack-abc", 1);
 
         withAConnectedEnvironment(environment -> {
-            AssertionError failure = assertThrows(AssertionError.class, () -> environment.scaleLocalstack(0));
+            var failure = assertThrows(AssertionError.class, () -> environment.scaleLocalstack(0));
             assertTrue(failure.getMessage().contains("timed out waiting for the condition"), failure.getMessage());
         });
     }
@@ -157,7 +157,7 @@ class KindEnvironmentTest {
     }
 
     private void withAConnectedEnvironment(EnvironmentAction action) throws Exception {
-        KindEnvironment environment = KindEnvironment.connect();
+        var environment = KindEnvironment.connect();
         try {
             action.accept(environment);
         }
