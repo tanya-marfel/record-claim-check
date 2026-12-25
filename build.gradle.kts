@@ -127,6 +127,10 @@ tasks.named<Test>("test") {
         excludeTags(kindE2eTag)
     }
     dependsOn(assemblePluginDirectory, pluginZip)
+    environment.keys.removeIf { it == "AWS_PROFILE" || it.startsWith("AWS_ENDPOINT_URL") }
+    val absentAwsFile = layout.buildDirectory.file("no-aws-settings").get().asFile.path
+    environment("AWS_CONFIG_FILE", absentAwsFile)
+    environment("AWS_SHARED_CREDENTIALS_FILE", absentAwsFile)
     systemProperty("claimcheck.pluginDirectory", pluginDirectory.get().asFile.path)
     systemProperty("claimcheck.pluginZip", pluginZip.get().archiveFile.get().asFile.path)
     systemProperty("claimcheck.pluginName", pluginName)

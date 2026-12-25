@@ -19,7 +19,7 @@ import java.util.Locale;
  *
  * <p>A plaintext {@code endpointOverride} is rejected, so that the proxy does not start, unless
  * {@code allowPlaintextEndpoint} is set. The same setting governs the S3 and STS endpoints that the
- * AWS SDK takes from its own settings, which {@link S3Clients} checks.
+ * AWS SDK takes from its own settings, which {@link SdkEndpointPolicy} checks.
  *
  * @param endpointOverride       optional HTTP(S) endpoint for MinIO or LocalStack; test and
  *                               development only, and {@code null} in production so the SDK

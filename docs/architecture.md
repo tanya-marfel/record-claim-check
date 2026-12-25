@@ -313,8 +313,10 @@ without the other.
 - **Cache bound.** A cache holds at most its capacity, counting keys still being built. A key being built is never
   evicted. When every slot is being built, a new key is refused retriably.
 - **Call limits.** Each S3 and STS call is limited to 30 s in total, 10 s per attempt, and 3 attempts.
-- **Transport.** `S3Clients` reads the endpoint that the SDK resolved for each client it builds, and keeps no client
-  with a plaintext one unless `allowPlaintextEndpoint` is set.
+- **Transport.** `SdkEndpointPolicy` reads the endpoint that the SDK resolved for each client and keeps no client with
+  a plaintext one unless `allowPlaintextEndpoint` is set. It also runs before each resolution of the proxy identity, on
+  the thread that assumes a role, because the default credential chain builds its STS client on first use and does not
+  expose it. A rejection is logged once and repeated for 30 s without building a client.
 
 ### Credential resolution
 
@@ -432,13 +434,13 @@ nor can make it.
 - **Least-privilege IAM and retention:** The proxy identity holds only `sts:AssumeRole` and never accesses team buckets
   directly ([ADR 0009](adr/0009-assume-one-role-per-storage-mapping.md)). Each S3 call assumes the mapping's role, sends
   the `roleArn` account ID as expected bucket owner, and must use TLS with certificate verification in production.
-  `S3ObjectStoreConfig` rejects a plaintext `endpointOverride`, and `S3Clients` rejects a plaintext S3 or STS endpoint
+  `S3ObjectStoreConfig` rejects a plaintext `endpointOverride`, and `SdkEndpointPolicy` rejects a plaintext S3 or STS endpoint
   that the AWS SDK takes from its environment, system properties, or shared configuration file. Both fail proxy startup
   unless `allowPlaintextEndpoint` is set for local testing
   ([Credentials and transport](filter.md#credentials-and-transport)). The filter never deletes S3 objects; bucket
   lifecycle expiration covers topic retention ([ADR 0005](adr/0005-retain-objects-with-topic-retention.md)).
-- **Data redaction:** Logs, `toString()` methods, and exception chains omit payloads, full object keys, URLs,
-  credentials, `externalId`, configured file paths, and raw YAML snippets. An AWS SDK failure is never attached to a
+- **Data redaction:** The filter's own logs, `toString()` methods, and exception chains omit payloads, full object
+  keys, URLs, credentials, `externalId`, configured file paths, and raw YAML snippets. An AWS SDK failure is never attached to a
   reported `ObjectStoreException`: SDK messages quote what the SDK was given, so `S3Failures` replaces the failure with
   a cause naming its chain of exception types, HTTP status, service error code, and request id, and keeps the original
   stack trace. Service-supplied fields are rendered only when they are short plain tokens, because they arrive over the

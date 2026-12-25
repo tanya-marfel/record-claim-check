@@ -34,8 +34,11 @@ import org.junit.jupiter.params.provider.ValueSource;
 import com.sun.net.httpserver.HttpServer;
 
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.core.async.AsyncRequestBody;
 import software.amazon.awssdk.identity.spi.ResolveIdentityRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -234,6 +237,68 @@ class S3SdkEndpointSettingsTest {
                 () -> new S3ObjectStore().create(S3ObjectStoreConfig.defaults()).close());
 
         assertFalse(rendered(failure).contains(ENDPOINT_HOST), "the endpoint must not reach the startup log");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"aws.endpointUrlS3", "aws.endpointUrlSts"})
+    void startupRejectsAnEndpointWithoutAHost(String property) {
+        System.setProperty(property, "https:/missing-host");
+
+        assertStartupRejected(S3ObjectStoreConfig.defaults());
+    }
+
+    @Test
+    void theProxyIdentityIsNotResolvedOnceTheStsSettingHasTurnedPlaintext() {
+        var resolutions = new AtomicInteger();
+        AwsCredentialsProvider countingIdentity = () -> {
+            resolutions.incrementAndGet();
+            return PROXY_IDENTITY.resolveCredentials();
+        };
+        clients = new S3Clients(new S3ObjectStoreConfig("https://localhost:1", true, false), countingIdentity);
+        var credentials = clients.credentialsFor(TestTargets.ORDERS);
+        writeConfigFile("[default]\nservices = local\n[services local]\nsts =\n  endpoint_url = "
+                + PLAINTEXT_ENDPOINT + "\n");
+
+        var failure = assertThrows(CompletionException.class,
+                () -> credentials.resolveIdentity(ResolveIdentityRequest.builder().build()).join());
+
+        assertEquals(0, resolutions.get(),
+                "the default chain builds its STS client on first resolution, so it must not be reached");
+        assertFalse(rendered(failure).contains(ENDPOINT_HOST), "the endpoint must not reach a log");
+    }
+
+    @Test
+    void anS3RequestWithItsOwnCredentialsNeverAsksForTheProxyIdentity() {
+        var resolutions = new AtomicInteger();
+        AwsCredentialsProvider countingIdentity = () -> {
+            resolutions.incrementAndGet();
+            return PROXY_IDENTITY.resolveCredentials();
+        };
+        clients = new S3Clients(new S3ObjectStoreConfig("https://localhost:1", true, false), countingIdentity);
+        var request = PutObjectRequest.builder()
+                .bucket(TestTargets.ORDERS_BUCKET)
+                .key("claim-checks/example")
+                .overrideConfiguration(override -> override.credentialsProvider(PROXY_IDENTITY))
+                .build();
+        var client = clients.clientFor(TestTargets.ORDERS);
+
+        assertThrows(CompletionException.class,
+                () -> client.putObject(request, AsyncRequestBody.fromString("value")).join());
+
+        assertEquals(0, resolutions.get(),
+                "resolving it reads the shared configuration file, which must not happen on an event loop");
+    }
+
+    @Test
+    void aRejectedSettingDoesNotHaveClientsBuiltAgainAtOnce() {
+        clients = new S3Clients(S3ObjectStoreConfig.defaults(), PROXY_IDENTITY);
+        writeConfigFile("[default]\nendpoint_url = " + PLAINTEXT_ENDPOINT + "\n");
+        assertThrows(IllegalStateException.class, () -> clients.clientFor(TestTargets.ORDERS));
+        writeConfigFile("");
+
+        var remembered = assertThrows(IllegalStateException.class, () -> clients.clientFor(TestTargets.ORDERS));
+
+        assertNamesTheOptInAndNotTheEndpoint(remembered);
     }
 
     private static void assertStartupRejected(S3ObjectStoreConfig config) {

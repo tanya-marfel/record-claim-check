@@ -7,12 +7,10 @@
 
 package io.github.tm.claimcheck.store;
 
-import java.net.URI;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
-import java.util.function.Supplier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -20,7 +18,6 @@ import org.slf4j.LoggerFactory;
 import software.amazon.awssdk.auth.credentials.AwsCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
-import software.amazon.awssdk.awscore.AwsClient;
 import software.amazon.awssdk.awscore.client.builder.AwsClientBuilder;
 import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration;
 import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
@@ -54,10 +51,10 @@ import io.github.tm.claimcheck.spi.StorageTarget;
  * connection pool. The proxy's own identity, from the default credential chain, is used only to
  * call {@code sts:AssumeRole}; it is never used against a team bucket.
  *
- * <p>No client is kept whose endpoint is plaintext without {@code allowPlaintextEndpoint}. The
- * check reads the endpoint the SDK resolved for the client, so it covers the endpoints the SDK
- * takes from environment variables, system properties, and the shared configuration file. It runs
- * on construction, which is at proxy startup, and again for every client built later.
+ * <p>{@link SdkEndpointPolicy} keeps no client whose endpoint is plaintext without
+ * {@code allowPlaintextEndpoint}, wherever the SDK took the endpoint from. It checks on
+ * construction, which is at proxy startup, for every client built later, and before each
+ * resolution of the proxy identity.
  *
  * <p>The first use of a region or topic builds its resources on the calling thread. Building an
  * AWS client reads the shared configuration profile from disk and starts an HTTP client, so this
@@ -114,11 +111,8 @@ final class S3Clients implements S3ClientSupplier {
     /** Lifetime requested for each assumed-role session. */
     private static final Duration ASSUME_ROLE_DURATION = Duration.ofHours(1);
 
-    /** Stands in for a mapping's region while endpoints are checked at startup; nothing is sent. */
-    private static final String STARTUP_CHECK_REGION = Region.US_EAST_1.id();
-
-    private static final String SECURE_SCHEME = "https";
-    private static final String PLAINTEXT_SCHEME = "http";
+    /** Stands in for a mapping's region while an endpoint is checked; nothing is sent. */
+    private static final String ENDPOINT_CHECK_REGION = Region.US_EAST_1.id();
 
     private static final String SESSION_NAME_PREFIX = "claim-check-";
     private static final int MAX_SESSION_NAME_LENGTH = 64;
@@ -126,6 +120,7 @@ final class S3Clients implements S3ClientSupplier {
     private static final char SESSION_NAME_REPLACEMENT = '-';
 
     private final S3ObjectStoreConfig config;
+    private final SdkEndpointPolicy endpoints;
     private final AwsCredentialsProvider proxyIdentity;
     private final boolean ownsProxyIdentity;
     private final AwsCredentialsProvider sharedProxyIdentity;
@@ -166,7 +161,8 @@ final class S3Clients implements S3ClientSupplier {
         this.config = Objects.requireNonNull(config, "config");
         this.proxyIdentity = Objects.requireNonNull(proxyIdentity, "proxyIdentity");
         this.ownsProxyIdentity = ownsProxyIdentity;
-        this.sharedProxyIdentity = new SharedCredentialsProvider(proxyIdentity);
+        this.sharedProxyIdentity = new SharedCredentialsProvider(proxyIdentity, this::verifyCredentialChainEndpoint);
+        this.endpoints = new SdkEndpointPolicy(config.allowPlaintextEndpoint());
         if (verifyEndpointsAtStartup()) {
             LOGGER.warn("S3 or STS traffic uses plaintext HTTP because allowPlaintextEndpoint is true. "
                     + "This is supported for local MinIO or LocalStack only; production requires TLS.");
@@ -249,15 +245,27 @@ final class S3Clients implements S3ClientSupplier {
      * @return whether either endpoint is an allowed plaintext one
      */
     private boolean verifyEndpointsAtStartup() {
-        try (var s3 = buildS3Client(STARTUP_CHECK_REGION);
-             var sts = withAllowedEndpoint(SdkService.STS,
-                     () -> stsClientBuilder(STARTUP_CHECK_REGION).build())) {
-            return usesPlaintext(s3) || usesPlaintext(sts);
+        try (var s3 = buildS3Client(ENDPOINT_CHECK_REGION);
+             var sts = buildCredentialChainStsClient()) {
+            return SdkEndpointPolicy.usesPlaintext(s3) || SdkEndpointPolicy.usesPlaintext(sts);
         }
     }
 
+    /**
+     * The default credential chain builds its STS client on first resolution and does not expose
+     * it, so the setting that client reads is checked right before the chain is asked.
+     */
+    private void verifyCredentialChainEndpoint() {
+        buildCredentialChainStsClient().close();
+    }
+
+    private StsClient buildCredentialChainStsClient() {
+        return endpoints.build(SdkEndpointPolicy.Service.STS,
+                () -> stsClientBuilder(ENDPOINT_CHECK_REGION).build());
+    }
+
     private S3AsyncClient buildS3Client(String region) {
-        return withAllowedEndpoint(SdkService.S3, () -> withConfiguredEndpoint(
+        return endpoints.build(SdkEndpointPolicy.Service.S3, () -> withConfiguredEndpoint(
                 configured(S3AsyncClient.builder(), region))
                 .serviceConfiguration(S3Configuration.builder()
                         .pathStyleAccessEnabled(config.pathStyleAccess())
@@ -266,7 +274,7 @@ final class S3Clients implements S3ClientSupplier {
     }
 
     private StsClient buildStsClient(String region) {
-        return withAllowedEndpoint(SdkService.STS,
+        return endpoints.build(SdkEndpointPolicy.Service.STS,
                 () -> withConfiguredEndpoint(stsClientBuilder(region)).build());
     }
 
@@ -291,44 +299,6 @@ final class S3Clients implements S3ClientSupplier {
             builder.endpointOverride(endpoint);
         }
         return builder;
-    }
-
-    /**
-     * Builds a client and closes it again, failing, when the endpoint the SDK resolved for it may
-     * not be used. Neither failure repeats the endpoint or attaches the SDK's exception, which
-     * quotes an endpoint it cannot parse.
-     */
-    private <C extends AwsClient> C withAllowedEndpoint(SdkService service, Supplier<C> build) {
-        C client;
-        boolean allowed;
-        try {
-            client = build.get();
-            allowed = client.serviceClientConfiguration().endpointOverride()
-                    .map(this::isAllowed)
-                    .orElse(true);
-        } catch (RuntimeException e) {
-            throw new IllegalStateException("The AWS SDK could not build the " + service + " client ("
-                    + e.getClass().getSimpleName() + "). Check " + service.endpointSettings());
-        }
-        if (!allowed) {
-            client.close();
-            throw new IllegalStateException("The AWS SDK " + service + " endpoint must use https: "
-                    + "remove the setting that names it to connect to AWS, or, for local testing only, set "
-                    + "allowPlaintextEndpoint to true. Check " + service.endpointSettings());
-        }
-        return client;
-    }
-
-    private boolean isAllowed(URI endpoint) {
-        var scheme = endpoint.getScheme();
-        return SECURE_SCHEME.equalsIgnoreCase(scheme)
-                || config.allowPlaintextEndpoint() && PLAINTEXT_SCHEME.equalsIgnoreCase(scheme);
-    }
-
-    private static boolean usesPlaintext(AwsClient client) {
-        return client.serviceClientConfiguration().endpointOverride()
-                .filter(endpoint -> PLAINTEXT_SCHEME.equalsIgnoreCase(endpoint.getScheme()))
-                .isPresent();
     }
 
     private ClientOverrideConfiguration overrideConfiguration() {
@@ -415,25 +385,6 @@ final class S3Clients implements S3ClientSupplier {
         }
     }
 
-    /** A service whose endpoint the SDK can take from its own settings. */
-    private enum SdkService {
-        S3("AWS_ENDPOINT_URL_S3", "aws.endpointUrlS3"),
-        STS("AWS_ENDPOINT_URL_STS", "aws.endpointUrlSts");
-
-        private final String variable;
-        private final String property;
-
-        SdkService(String variable, String property) {
-            this.variable = variable;
-            this.property = property;
-        }
-
-        private String endpointSettings() {
-            return variable + ", AWS_ENDPOINT_URL, the " + property + " and aws.endpointUrl system "
-                    + "properties, and endpoint_url in the shared AWS configuration file";
-        }
-    }
-
     /**
      * Identifies an assume-role credentials provider within a region. The session name is part of
      * the key so that each topic keeps a stable {@code claim-check-{topic}} session in CloudTrail
@@ -460,11 +411,16 @@ final class S3Clients implements S3ClientSupplier {
      * with, and a workload-identity provider could no longer refresh. This wrapper is not
      * closeable, so the SDK leaves it alone and {@link S3Clients#close()} closes the real provider
      * once, after every client that used it has stopped.
+     *
+     * <p>It also runs {@code beforeResolving}, so that the delegate is not asked for credentials
+     * while the endpoint it would send its own requests to may not be used.
      */
-    private record SharedCredentialsProvider(AwsCredentialsProvider delegate) implements AwsCredentialsProvider {
+    private record SharedCredentialsProvider(AwsCredentialsProvider delegate, Runnable beforeResolving)
+            implements AwsCredentialsProvider {
 
         @Override
         public AwsCredentials resolveCredentials() {
+            beforeResolving.run();
             return delegate.resolveCredentials();
         }
 
