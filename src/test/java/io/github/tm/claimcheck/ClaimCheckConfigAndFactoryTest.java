@@ -8,6 +8,8 @@
 package io.github.tm.claimcheck;
 
 import java.io.IOException;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -48,6 +50,7 @@ import io.github.tm.claimcheck.spi.RawStorageMapping;
 import io.github.tm.claimcheck.spi.StorageTarget;
 import io.github.tm.claimcheck.store.InMemoryObjectStore;
 import io.github.tm.claimcheck.store.InMemoryObjectStoreConfig;
+import io.github.tm.claimcheck.store.S3ObjectStoreConfig;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -60,6 +63,11 @@ class ClaimCheckConfigAndFactoryTest {
 
     private static final List<TopicOwnership> ORDERS_OWNERSHIP =
             List.of(new TopicOwnership("team-orders", List.of("orders.*")));
+
+    private static final String ENDPOINT_HOST = "minio.internal.example.com";
+    private static final String ENDPOINT_SECRET = "should-not-appear";
+    private static final String PLAINTEXT_ENDPOINT_WITH_SECRET =
+            "http://" + ENDPOINT_HOST + ":9000/?token=" + ENDPOINT_SECRET;
 
     private static final String VALID_MAPPINGS_YAML = """
             - apiVersion: claimcheck.example.com/v1alpha1
@@ -194,6 +202,65 @@ class ClaimCheckConfigAndFactoryTest {
             factory.close(resources);
         }
         assertTrue(((InMemoryObjectStore.Handle) resources.objectStore()).isClosed());
+    }
+
+    @Test
+    void aPlaintextS3EndpointFailsProxyConfigurationWithoutRepeatingTheEndpoint() {
+        var proxyYaml = proxyYamlWithS3Store("endpointOverride: '" + PLAINTEXT_ENDPOINT_WITH_SECRET + "'");
+        var parser = new ConfigParser();
+
+        var failure = assertThrows(RuntimeException.class, () -> parser.parseConfiguration(proxyYaml));
+
+        var rendered = rendered(failure);
+        assertTrue(rendered.contains("allowPlaintextEndpoint"), "startup must fail for the plaintext endpoint");
+        assertFalse(rendered.contains(ENDPOINT_HOST), "the endpoint must not reach the startup log");
+        assertFalse(rendered.contains(ENDPOINT_SECRET), "a credential in the endpoint must not reach the startup log");
+    }
+
+    @Test
+    void proxyConfigurationAcceptsAPlaintextS3EndpointThatIsExplicitlyAllowed() {
+        var proxyYaml = proxyYamlWithS3Store("endpointOverride: '" + PLAINTEXT_ENDPOINT_WITH_SECRET
+                + "', allowPlaintextEndpoint: true");
+
+        var configuration = new ConfigParser().parseConfiguration(proxyYaml);
+
+        var parsedConfig = assertInstanceOf(ClaimCheckConfig.class,
+                configuration.filterDefinitions().getFirst().config());
+        var storeConfig = assertInstanceOf(S3ObjectStoreConfig.class, parsedConfig.objectStoreConfig());
+        assertTrue(storeConfig.usesPlaintextEndpoint());
+    }
+
+    private static String proxyYamlWithS3Store(String storeSettings) {
+        return """
+                virtualClusters:
+                  - name: demo
+                    targetCluster:
+                      bootstrapServers: localhost:9092
+                    gateways:
+                      - name: default
+                        portIdentifiesNode:
+                          bootstrapAddress: localhost:9192
+                filterDefinitions:
+                  - name: claim-check
+                    type: ClaimCheck
+                    config:
+                      mappingSource: FileMappingSource
+                      mappingSourceConfig:
+                        path: /etc/claim-check/mappings.yaml
+                      objectStore: S3ObjectStore
+                      objectStoreConfig: { %s }
+                      topicOwnership:
+                        - namespace: team-orders
+                          topics: ["orders.*"]
+                defaultFilters:
+                  - claim-check
+                """.formatted(storeSettings);
+    }
+
+    private static String rendered(Throwable failure) {
+        var text = new StringWriter();
+        failure.printStackTrace(new PrintWriter(text));
+        return text.toString();
     }
 
     @Test

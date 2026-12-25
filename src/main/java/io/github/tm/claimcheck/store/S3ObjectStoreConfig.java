@@ -17,29 +17,44 @@ import java.util.Locale;
  * <p>Bucket, region, IAM role, and key prefix are never configured here: they belong to the
  * per-topic storage mappings (ADR 0008, ADR 0009). Only endpoint addressing is configurable.
  *
- * @param endpointOverride optional HTTP(S) endpoint for MinIO or LocalStack; test and development
- *                         only, and {@code null} in production so the SDK resolves the regional
- *                         AWS endpoint over TLS
- * @param pathStyleAccess  whether to use path-style addressing for that endpoint; test and
- *                         development only, defaulting to {@code false}
+ * <p>A plaintext {@code endpointOverride} is rejected, so that the proxy does not start, unless
+ * {@code allowPlaintextEndpoint} is set.
+ *
+ * @param endpointOverride       optional HTTP(S) endpoint for MinIO or LocalStack; test and
+ *                               development only, and {@code null} in production so the SDK
+ *                               resolves the regional AWS endpoint over TLS
+ * @param pathStyleAccess        whether to use path-style addressing for that endpoint; test and
+ *                               development only, defaulting to {@code false}
+ * @param allowPlaintextEndpoint whether {@code endpointOverride} may use plaintext {@code http};
+ *                               local testing only, defaulting to {@code false}
  */
-public record S3ObjectStoreConfig(String endpointOverride, Boolean pathStyleAccess) {
+public record S3ObjectStoreConfig(
+        String endpointOverride,
+        Boolean pathStyleAccess,
+        Boolean allowPlaintextEndpoint
+) {
 
     private static final String HTTPS = "https";
     private static final String HTTP = "http";
 
     public S3ObjectStoreConfig {
+        pathStyleAccess = pathStyleAccess != null && pathStyleAccess;
+        allowPlaintextEndpoint = allowPlaintextEndpoint != null && allowPlaintextEndpoint;
         if (endpointOverride != null) {
             validateEndpoint(endpointOverride);
+            if (!allowPlaintextEndpoint && isPlaintext(endpointOverride)) {
+                throw new IllegalArgumentException("endpointOverride must use https: "
+                        + "plaintext http is allowed only for local testing, "
+                        + "by setting allowPlaintextEndpoint to true");
+            }
         }
-        pathStyleAccess = pathStyleAccess != null && pathStyleAccess;
     }
 
     /**
      * Creates a production configuration that resolves regional AWS endpoints over TLS.
      */
     public static S3ObjectStoreConfig defaults() {
-        return new S3ObjectStoreConfig(null, false);
+        return new S3ObjectStoreConfig(null, false, false);
     }
 
     /**
@@ -50,11 +65,16 @@ public record S3ObjectStoreConfig(String endpointOverride, Boolean pathStyleAcce
     }
 
     /**
-     * Returns {@code true} when the configured endpoint uses plaintext HTTP, which is permitted
-     * only for local test and development stores such as MinIO or LocalStack.
+     * Returns {@code true} when the configured endpoint uses plaintext HTTP, which a configuration
+     * can do only with {@code allowPlaintextEndpoint} set, for local test and development stores
+     * such as MinIO or LocalStack.
      */
     public boolean usesPlaintextEndpoint() {
-        return endpointOverride != null && HTTP.equals(schemeOf(URI.create(endpointOverride)));
+        return endpointOverride != null && isPlaintext(endpointOverride);
+    }
+
+    private static boolean isPlaintext(String endpoint) {
+        return HTTP.equals(schemeOf(URI.create(endpoint)));
     }
 
     private static void validateEndpoint(String endpoint) {

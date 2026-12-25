@@ -228,6 +228,7 @@ An unknown implementation name fails proxy startup and lists the known names.
 | --- | --- | --- | --- |
 | `endpointOverride` | no | | HTTP(S) endpoint for MinIO or LocalStack. Test and development only |
 | `pathStyleAccess` | no | `false` | Path-style addressing for that endpoint. Test and development only |
+| `allowPlaintextEndpoint` | no | `false` | Accept an `http` `endpointOverride`. Local testing only |
 
 The envelope, object keys, ownership rule, error codes, size limits, and the rule that the filter never deletes are fixed. No plugin can change them. A store reports a failure as not found, access denied, throttled or unavailable, timeout, or other, and the filter chooses the error code.
 
@@ -240,11 +241,28 @@ Proxy startup fails on:
 - `thresholdBytes <= 0`
 - `maxValueBytes < thresholdBytes`, or `maxValueBytes` above 2147483647
 - an invalid `topicOwnership` pattern
+- an `http` `endpointOverride` without `allowPlaintextEndpoint: true`. The error does not repeat the endpoint
 
 ### Credentials and transport
 
 - The proxy assumes each mapping's role using its own identity, from the default AWS credential chain or a workload identity. It never uses its own identity on team buckets.
-- Production S3 connections require TLS with certificate verification. `endpointOverride` may use HTTP only in test and development. The filter does not enforce this: it accepts an HTTP endpoint in any environment and logs a warning, so the deployment must enforce it.
+- Production S3 connections require TLS with certificate verification. Proxy startup fails on an `http` `endpointOverride` unless `allowPlaintextEndpoint` is `true`. Set it only for local testing; the proxy then logs a warning.
+- That check covers `endpointOverride` only. With it unset, the AWS SDK still takes an endpoint, including an `http` one, from the `AWS_ENDPOINT_URL_S3` and `AWS_ENDPOINT_URL_STS` environment variables, the `aws.endpointUrlS3` and `aws.endpointUrlSts` system properties, or `endpoint_url` in the shared AWS configuration file. Leave these unset in production.
+
+### Upgrading a configuration with an `http` endpoint
+
+Earlier versions accepted an `http` `endpointOverride` and only logged a warning. Such a configuration now fails proxy startup. Before you upgrade:
+
+- In production, use an `https` endpoint, or remove `endpointOverride` to connect to AWS.
+- For local testing with MinIO or LocalStack over `http`, opt in. Add the setting when you upgrade the plugin, and remove it if you roll back: earlier versions fail to start on a setting they do not know.
+
+```yaml
+objectStore: S3ObjectStore
+objectStoreConfig:
+  endpointOverride: http://localstack:4566
+  pathStyleAccess: true
+  allowPlaintextEndpoint: true
+```
 
 ## Runtime
 

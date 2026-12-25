@@ -46,6 +46,7 @@ data:
           objectStoreConfig:
             endpointOverride: http://localstack:4566
             pathStyleAccess: true
+            allowPlaintextEndpoint: true
           topicOwnership:
             - namespace: team-orders
               topics: ["orders.*"]

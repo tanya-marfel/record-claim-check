@@ -136,7 +136,7 @@ defaultFilters:
 
 If you run other filters, place `claim-check` last ([filter order](../filter.md#filter-order)).
 
-In production, leave `endpointOverride` unset, so that the proxy connects to AWS over TLS. The filter does not reject an `http` endpoint: it only logs `S3 endpoint override uses plaintext HTTP` at startup. Block it in your deployment checks.
+In production, leave `endpointOverride` and `allowPlaintextEndpoint` unset, so that the proxy connects to AWS over TLS. The proxy does not start with an `http` `endpointOverride` unless `allowPlaintextEndpoint` is `true`, which is for local testing only. Block that setting in your deployment checks, and also the [AWS SDK endpoint settings](../filter.md#credentials-and-transport), which the filter does not check. If you are upgrading a configuration that uses `http`, see [Upgrading](../filter.md#upgrading-a-configuration-with-an-http-endpoint).
 
 Restart the proxy. Later changes to the mapping file apply without a restart.
 

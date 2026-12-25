@@ -160,7 +160,7 @@ final class S3Clients implements S3ClientSupplier {
         this.regions = new BoundedResourceCache<>("regional AWS clients", maxRegions, cleanupExecutor);
 
         if (config.usesPlaintextEndpoint()) {
-            LOGGER.warn("S3 endpoint override uses plaintext HTTP. "
+            LOGGER.warn("S3 endpoint override uses plaintext HTTP because allowPlaintextEndpoint is true. "
                     + "This is supported for local MinIO or LocalStack only; production requires TLS.");
         }
     }
