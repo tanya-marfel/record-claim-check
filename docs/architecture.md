@@ -288,9 +288,11 @@ a CPU limit is not asserted there; [the measurement runbook](guides/measuring-ac
 
 `FilterFactory.initialize` creates the shared components (`StorageResolver`, `ObjectStore`, caches).
 `StorageResolver` runs `MappingSource.load()` synchronously, so a missing or unparseable mapping source fails proxy
-startup. If initialization fails at any stage, the source is closed immediately. `S3ObjectStoreConfig` validates the
-endpoint while the proxy parses its configuration, so a malformed endpoint, or a plaintext one that is not allowed, fails
-startup rather than the first produce.
+startup. If initialization fails at any stage, the source is closed immediately. `S3ObjectStoreConfig` validates
+`endpointOverride` while the proxy parses its configuration, so a malformed endpoint, or a plaintext one that is not
+allowed, fails startup rather than the first produce. `S3Clients` then checks the endpoints that the AWS SDK resolves
+from its own settings while `initialize` creates the store: it builds one S3 and one STS client, sends nothing, and
+closes them.
 
 ### S3 clients and credentials
 
@@ -311,6 +313,8 @@ without the other.
 - **Cache bound.** A cache holds at most its capacity, counting keys still being built. A key being built is never
   evicted. When every slot is being built, a new key is refused retriably.
 - **Call limits.** Each S3 and STS call is limited to 30 s in total, 10 s per attempt, and 3 attempts.
+- **Transport.** `S3Clients` reads the endpoint that the SDK resolved for each client it builds, and keeps no client
+  with a plaintext one unless `allowPlaintextEndpoint` is set.
 
 ### Credential resolution
 
@@ -428,9 +432,9 @@ nor can make it.
 - **Least-privilege IAM and retention:** The proxy identity holds only `sts:AssumeRole` and never accesses team buckets
   directly ([ADR 0009](adr/0009-assume-one-role-per-storage-mapping.md)). Each S3 call assumes the mapping's role, sends
   the `roleArn` account ID as expected bucket owner, and must use TLS with certificate verification in production.
-  `S3ObjectStoreConfig` rejects a plaintext `endpointOverride`, which fails proxy startup, unless
-  `allowPlaintextEndpoint` is set for local testing. It does not check the endpoint settings that the AWS SDK reads
-  from its environment, so the deployment must keep those unset
+  `S3ObjectStoreConfig` rejects a plaintext `endpointOverride`, and `S3Clients` rejects a plaintext S3 or STS endpoint
+  that the AWS SDK takes from its environment, system properties, or shared configuration file. Both fail proxy startup
+  unless `allowPlaintextEndpoint` is set for local testing
   ([Credentials and transport](filter.md#credentials-and-transport)). The filter never deletes S3 objects; bucket
   lifecycle expiration covers topic retention ([ADR 0005](adr/0005-retain-objects-with-topic-retention.md)).
 - **Data redaction:** Logs, `toString()` methods, and exception chains omit payloads, full object keys, URLs,

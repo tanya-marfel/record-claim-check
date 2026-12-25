@@ -1,0 +1,319 @@
+/*
+ * Copyright 2026 Tanya Marfel
+ *
+ * Licensed under the Apache Software License version 2.0, available at
+ * http://www.apache.org/licenses/LICENSE-2.0
+ */
+
+package io.github.tm.claimcheck.store;
+
+import java.io.IOException;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.io.UncheckedIOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import com.sun.net.httpserver.HttpServer;
+
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.identity.spi.ResolveIdentityRequest;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Endpoints that the AWS SDK takes from its own settings, which no plugin configuration names.
+ */
+class S3SdkEndpointSettingsTest {
+
+    private static final String ENDPOINT_HOST = "sdk-endpoint.example.invalid";
+    private static final String PLAINTEXT_ENDPOINT = "http://" + ENDPOINT_HOST + ":4566";
+    private static final String TLS_ENDPOINT = "https://" + ENDPOINT_HOST + ":4566";
+
+    private static final String CONFIG_FILE_PROPERTY = "aws.configFile";
+    private static final String CREDENTIALS_FILE_PROPERTY = "aws.sharedCredentialsFile";
+    private static final String PROFILE_PROPERTY = "aws.profile";
+
+    private static final List<String> TOUCHED_PROPERTIES = List.of(
+            CONFIG_FILE_PROPERTY,
+            CREDENTIALS_FILE_PROPERTY,
+            PROFILE_PROPERTY,
+            "aws.endpointUrl",
+            "aws.endpointUrlS3",
+            "aws.endpointUrlSts");
+
+    private static final int ACCEPTED = 0;
+    private static final int REJECTED = 3;
+    private static final long CHILD_PATIENCE_SECONDS = 60;
+
+    private static final StaticCredentialsProvider PROXY_IDENTITY = StaticCredentialsProvider.create(
+            AwsBasicCredentials.create("test-access-key", "test-secret-key"));
+
+    private final Map<String, String> originalProperties = new HashMap<>();
+
+    @TempDir
+    private Path directory;
+
+    private Path configFile;
+    private S3Clients clients;
+
+    @BeforeEach
+    void isolateFromTheMachinesAwsSettings() {
+        TOUCHED_PROPERTIES.forEach(name -> originalProperties.put(name, System.getProperty(name)));
+        TOUCHED_PROPERTIES.forEach(System::clearProperty);
+        configFile = directory.resolve("config");
+        System.setProperty(CONFIG_FILE_PROPERTY, configFile.toString());
+        System.setProperty(CREDENTIALS_FILE_PROPERTY, directory.resolve("credentials").toString());
+        System.setProperty(PROFILE_PROPERTY, "default");
+    }
+
+    @AfterEach
+    void restoreSystemProperties() {
+        if (clients != null) {
+            clients.close();
+        }
+        originalProperties.forEach((name, value) -> {
+            if (value == null) {
+                System.clearProperty(name);
+            } else {
+                System.setProperty(name, value);
+            }
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"aws.endpointUrlS3", "aws.endpointUrlSts", "aws.endpointUrl"})
+    void startupRejectsAPlaintextEndpointFromASystemProperty(String property) {
+        System.setProperty(property, PLAINTEXT_ENDPOINT);
+
+        assertStartupRejected(S3ObjectStoreConfig.defaults());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "[default]\nendpoint_url = %s\n",
+            "[default]\nservices = local\n[services local]\ns3 =\n  endpoint_url = %s\n",
+            "[default]\nservices = local\n[services local]\nsts =\n  endpoint_url = %s\n"
+    })
+    void startupRejectsAPlaintextEndpointFromTheSharedConfigurationFile(String contents) {
+        writeConfigFile(contents.formatted(PLAINTEXT_ENDPOINT));
+
+        assertStartupRejected(S3ObjectStoreConfig.defaults());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL_STS", "AWS_ENDPOINT_URL"})
+    void startupRejectsAPlaintextEndpointFromTheEnvironment(String variable) throws Exception {
+        var child = startStoreInAChildJvm(Map.of(variable, PLAINTEXT_ENDPOINT), false);
+
+        assertEquals(REJECTED, child.exitCode(), child.output());
+        assertTrue(child.output().contains("allowPlaintextEndpoint"), child.output());
+        assertFalse(child.output().contains(ENDPOINT_HOST), "the endpoint must not reach the startup log");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL_STS", "AWS_ENDPOINT_URL"})
+    void startupAcceptsAnAllowedPlaintextEndpointFromTheEnvironment(String variable) throws Exception {
+        var child = startStoreInAChildJvm(Map.of(variable, PLAINTEXT_ENDPOINT), true);
+
+        assertEquals(ACCEPTED, child.exitCode(), child.output());
+        assertFalse(child.output().contains(ENDPOINT_HOST), "the endpoint must not reach the startup log");
+    }
+
+    @Test
+    void anHttpsEndpointFromTheSdksSettingsNeedsNoOptIn() {
+        System.setProperty("aws.endpointUrlS3", TLS_ENDPOINT);
+        System.setProperty("aws.endpointUrlSts", TLS_ENDPOINT);
+        clients = new S3Clients(S3ObjectStoreConfig.defaults(), PROXY_IDENTITY);
+
+        assertEquals(URI.create(TLS_ENDPOINT), s3EndpointInUse());
+        assertNotNull(clients.credentialsFor(TestTargets.ORDERS));
+    }
+
+    @Test
+    void anAllowedPlaintextS3EndpointIsUsed() {
+        System.setProperty("aws.endpointUrlS3", PLAINTEXT_ENDPOINT);
+        clients = new S3Clients(allowingPlaintext(), PROXY_IDENTITY);
+
+        assertEquals(URI.create(PLAINTEXT_ENDPOINT), s3EndpointInUse());
+    }
+
+    @Test
+    void anAllowedPlaintextStsEndpointIsUsed() throws IOException {
+        var requests = new AtomicInteger();
+        var server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/", exchange -> {
+            requests.incrementAndGet();
+            exchange.sendResponseHeaders(403, -1);
+            exchange.close();
+        });
+        server.start();
+        try {
+            System.setProperty("aws.endpointUrlSts", "http://localhost:" + server.getAddress().getPort());
+            clients = new S3Clients(allowingPlaintext(), PROXY_IDENTITY);
+            var identity = clients.credentialsFor(TestTargets.ORDERS);
+
+            assertThrows(CompletionException.class,
+                    () -> identity.resolveIdentity(ResolveIdentityRequest.builder().build()).join());
+
+            assertTrue(requests.get() > 0, "the assume-role call must reach the allowed endpoint");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void anS3ClientBuiltAfterTheSettingsChangeIsRefused() {
+        clients = new S3Clients(S3ObjectStoreConfig.defaults(), PROXY_IDENTITY);
+        writeConfigFile("[default]\nservices = local\n[services local]\ns3 =\n  endpoint_url = "
+                + PLAINTEXT_ENDPOINT + "\n");
+
+        var failure = assertThrows(IllegalStateException.class, () -> clients.clientFor(TestTargets.ORDERS));
+
+        assertNamesTheOptInAndNotTheEndpoint(failure);
+    }
+
+    @Test
+    void anStsClientBuiltAfterTheSettingsChangeIsRefused() {
+        clients = new S3Clients(S3ObjectStoreConfig.defaults(), PROXY_IDENTITY);
+        writeConfigFile("[default]\nservices = local\n[services local]\nsts =\n  endpoint_url = "
+                + PLAINTEXT_ENDPOINT + "\n");
+
+        var failure = assertThrows(IllegalStateException.class, () -> clients.credentialsFor(TestTargets.ORDERS));
+
+        assertNamesTheOptInAndNotTheEndpoint(failure);
+    }
+
+    @Test
+    void aConfiguredEndpointTakesThePlaceOfTheSdksS3Setting() {
+        System.setProperty("aws.endpointUrlS3", PLAINTEXT_ENDPOINT);
+        clients = new S3Clients(new S3ObjectStoreConfig(TLS_ENDPOINT, false, false), PROXY_IDENTITY);
+
+        assertEquals(URI.create(TLS_ENDPOINT), s3EndpointInUse());
+    }
+
+    @Test
+    void aConfiguredEndpointDoesNotHideThePlaintextStsSettingThatTheCredentialChainReads() {
+        System.setProperty("aws.endpointUrlSts", PLAINTEXT_ENDPOINT);
+
+        assertStartupRejected(new S3ObjectStoreConfig("https://s3.example.com", false, false));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            ENDPOINT_HOST + "/path",
+            "http://" + ENDPOINT_HOST + "/ not a uri",
+            "ftp://" + ENDPOINT_HOST
+    })
+    void startupRejectsAnUnusableEndpointWithoutRepeatingIt(String endpoint) {
+        System.setProperty("aws.endpointUrlS3", endpoint);
+
+        var failure = assertThrows(IllegalStateException.class,
+                () -> new S3ObjectStore().create(S3ObjectStoreConfig.defaults()).close());
+
+        assertFalse(rendered(failure).contains(ENDPOINT_HOST), "the endpoint must not reach the startup log");
+    }
+
+    private static void assertStartupRejected(S3ObjectStoreConfig config) {
+        var failure = assertThrows(IllegalStateException.class,
+                () -> new S3ObjectStore().create(config).close());
+
+        assertNamesTheOptInAndNotTheEndpoint(failure);
+    }
+
+    private static void assertNamesTheOptInAndNotTheEndpoint(Throwable failure) {
+        assertTrue(failure.getMessage().contains("allowPlaintextEndpoint"),
+                "the operator must learn which setting allows local testing");
+        assertFalse(rendered(failure).contains(ENDPOINT_HOST), "the endpoint must not reach a log");
+    }
+
+    private static String rendered(Throwable failure) {
+        var text = new StringWriter();
+        failure.printStackTrace(new PrintWriter(text));
+        return text.toString();
+    }
+
+    private static S3ObjectStoreConfig allowingPlaintext() {
+        return new S3ObjectStoreConfig(null, true, true);
+    }
+
+    private URI s3EndpointInUse() {
+        return clients.clientFor(TestTargets.ORDERS).serviceClientConfiguration().endpointOverride().orElseThrow();
+    }
+
+    private void writeConfigFile(String contents) {
+        try {
+            Files.writeString(configFile, contents);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private Child startStoreInAChildJvm(Map<String, String> awsVariables, boolean allowPlaintext) throws Exception {
+        var output = directory.resolve("child.log");
+        var builder = new ProcessBuilder(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", System.getProperty("java.class.path"),
+                StoreStartup.class.getName(),
+                Boolean.toString(allowPlaintext))
+                .redirectErrorStream(true)
+                .redirectOutput(output.toFile());
+        var environment = builder.environment();
+        environment.keySet().removeIf(name -> name.startsWith("AWS_"));
+        environment.put("AWS_CONFIG_FILE", configFile.toString());
+        environment.put("AWS_SHARED_CREDENTIALS_FILE", directory.resolve("credentials").toString());
+        environment.putAll(awsVariables);
+
+        var process = builder.start();
+        if (!process.waitFor(CHILD_PATIENCE_SECONDS, TimeUnit.SECONDS)) {
+            process.destroyForcibly();
+            throw new AssertionError("the child JVM did not finish");
+        }
+        return new Child(process.exitValue(), Files.readString(output, StandardCharsets.UTF_8));
+    }
+
+    private record Child(int exitCode, String output) {
+    }
+
+    /**
+     * Creates the store the way the filter does at proxy startup, in a JVM whose environment a test
+     * controls.
+     */
+    static final class StoreStartup {
+
+        private StoreStartup() {
+        }
+
+        public static void main(String[] args) {
+            var config = new S3ObjectStoreConfig(null, false, Boolean.parseBoolean(args[0]));
+            try (var store = new S3ObjectStore().create(config)) {
+                System.exit(ACCEPTED);
+            } catch (IllegalStateException e) {
+                e.printStackTrace();
+                System.exit(REJECTED);
+            }
+        }
+    }
+}

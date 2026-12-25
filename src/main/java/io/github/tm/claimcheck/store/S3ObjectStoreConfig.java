@@ -18,14 +18,15 @@ import java.util.Locale;
  * per-topic storage mappings (ADR 0008, ADR 0009). Only endpoint addressing is configurable.
  *
  * <p>A plaintext {@code endpointOverride} is rejected, so that the proxy does not start, unless
- * {@code allowPlaintextEndpoint} is set.
+ * {@code allowPlaintextEndpoint} is set. The same setting governs the S3 and STS endpoints that the
+ * AWS SDK takes from its own settings, which {@link S3Clients} checks.
  *
  * @param endpointOverride       optional HTTP(S) endpoint for MinIO or LocalStack; test and
  *                               development only, and {@code null} in production so the SDK
  *                               resolves the regional AWS endpoint over TLS
  * @param pathStyleAccess        whether to use path-style addressing for that endpoint; test and
  *                               development only, defaulting to {@code false}
- * @param allowPlaintextEndpoint whether {@code endpointOverride} may use plaintext {@code http};
+ * @param allowPlaintextEndpoint whether an S3 or STS endpoint may use plaintext {@code http};
  *                               local testing only, defaulting to {@code false}
  */
 public record S3ObjectStoreConfig(
