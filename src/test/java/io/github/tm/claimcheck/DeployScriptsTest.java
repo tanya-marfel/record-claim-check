@@ -46,12 +46,84 @@ import static org.junit.jupiter.api.Assumptions.assumeFalse;
  */
 class DeployScriptsTest {
 
-    private static final String SUCCESS_LINE = "No class in";
+    private static final String OVERLAP_SUCCESS_LINE = "No class in";
+    private static final String SMOKE_SUCCESS_LINE = "PASS";
     private static final String CLUSTER = "claim-check";
     private static final Pattern MEASUREMENT_ROW = Pattern.compile("(?m)^1 \\d+ \\d+ \\d+ \\d+ \\d+$");
     private static final String PLUGIN = "plugin";
     private static final String PROXY = "proxy";
+    private static final String PRODUCER_REPORTS_A_LATENCY = "reports-a-latency";
+    private static final Map<String, String> STALE_IMAGE_OVERRIDE = Map.of("IMAGE", "stale-override:0");
     private static final Pattern PROXY_IMAGE_IN_MANIFEST = Pattern.compile("image:\\s*(claim-check-proxy:\\S+)");
+
+    private static final String SMOKE_CONSUMER_STUB = """
+            emit() {
+              if [ "$3" -eq 0 ]; then
+                head -c "$1" /dev/zero | tr '\\0' "$2"
+              else
+                head -c $(($3 - 1)) /dev/zero | tr '\\0' "$2"
+                printf '\\0'
+                head -c $(($1 - $3)) /dev/zero | tr '\\0' "$2"
+              fi
+              echo
+            }
+            case " $* " in
+              *" claim-check-proxy:9192 "*)
+                emit "${LENGTH_OF_RECORD_1:-1024}" b "${NUL_IN_RECORD_1:-0}"
+                emit 1025 c "${NUL_IN_RECORD_2:-0}"
+                emit 5000 a "${NUL_IN_RECORD_3:-0}" ;;
+              *)
+                emit 1024 b "${NUL_IN_BROKER_VALUE:-0}"
+                echo "KRC1 stand-in envelope one"
+                echo "KRC1 stand-in envelope two" ;;
+            esac
+            """;
+
+    private static final String SMOKE_BUCKET_CASES = """
+            *awslocal*)
+              rest=${all#*claim-checks/}
+              topic=${rest%%/*}
+              echo "2026-12-22 10:00:00       1025 claim-checks/$topic/aaa"
+              echo "2026-12-22 10:00:00       5000 claim-checks/$topic/bbb" ;;
+            *"env TOPIC="*)
+              topic=${all#*TOPIC=}
+              topic=${topic%% *}
+              echo "1025 claim-checks/$topic/aaa"
+              echo "5000 claim-checks/$topic/bbb" ;;
+            """;
+
+    private static final String MEASUREMENT_CLUSTER_CASES = """
+            *"spec.replicas"*) echo "${PROXY_REPLICAS:-1}" ;;
+            *"get deployment"*) echo 1 ;;
+            *"get pods"*) echo pod/claim-check-proxy-abc ;;
+            *" logs "*) echo "2026-12-22T10:00:00Z Created AWS clients for region=eu-west-1" ;;
+            """;
+
+    private static final String MEASUREMENT_PRODUCER_STUB = """
+            echo "$*" >> "$POD_TMP/producer-args.log"
+            inside_the_window="51 records sent, 50.0 records/sec (0.00 MB/sec), 3.10 ms avg latency, 7.00 ms max latency."
+            outside_the_window="100 records sent, 50.0 records/sec (0.00 MB/sec), 3.20 ms avg latency, 9.00 ms max latency."
+            case " $* " in
+              *" --num-records 1500 "*)
+                case "$PRODUCER_BEHAVIOUR" in
+                  load-reports-nothing) ;;
+                  load-reports-only-inside-the-window) echo "$inside_the_window" ;;
+                  load-reports-only-outside-the-window) sleep 1.5; echo "$outside_the_window" ;;
+                  load-fails-after-reporting)
+                    echo "$inside_the_window"
+                    echo "$outside_the_window"
+                    echo "ERROR: lost the connection to the proxy" >&2
+                    exit 1 ;;
+                  *) echo "$inside_the_window"; sleep 1.5; echo "$outside_the_window" ;;
+                esac ;;
+              *)
+                case "$PRODUCER_BEHAVIOUR" in
+                  exits-with-an-error) echo "ERROR: could not send the record" >&2; exit 1 ;;
+                  reports-no-record) echo "Exception in the send callback" ;;
+                  *) echo "1 records sent, 7.5 records/sec (0.04 MB/sec), 133.00 ms avg latency, 133.00 ms max latency, 133 ms 50th." ;;
+                esac ;;
+            esac
+            """;
 
     private static Path deployDirectory;
 
@@ -60,6 +132,7 @@ class DeployScriptsTest {
 
     private Path stubBin;
     private Path callsLog;
+    private Path podTmp;
 
     @BeforeAll
     static void locateTheDeployDirectory() {
@@ -70,8 +143,9 @@ class DeployScriptsTest {
     }
 
     @BeforeEach
-    void createStubBin() throws IOException {
+    void createTheStubDirectories() throws IOException {
         stubBin = Files.createDirectories(workDirectory.resolve("stub-bin"));
+        podTmp = Files.createDirectories(workDirectory.resolve("pod-tmp"));
         callsLog = workDirectory.resolve("calls.log");
     }
 
@@ -86,10 +160,7 @@ class DeployScriptsTest {
         Path plugin = jarDirectory(PLUGIN, pluginJar, pluginClass);
         installDockerThatSuppliesProxyLibraries(jarDirectory(PROXY, proxyJar, proxyClass));
 
-        Result result = runOverlapCheck(plugin);
-
-        assertEquals(0, result.exitCode(), result.output());
-        assertTrue(result.output().contains(SUCCESS_LINE), result.output());
+        runOverlapCheck(plugin).assertSucceeded().assertOutputContains(OVERLAP_SUCCESS_LINE);
     }
 
     @Test
@@ -97,17 +168,16 @@ class DeployScriptsTest {
         Path plugin = jarDirectory(PLUGIN, "commons-codec-1.17.1.jar", "org/apache/commons/codec/Hex.class");
         installDockerThatSuppliesProxyLibraries(jarDirectory(PROXY, "commons-codec-1.19.0.jar", "org/apache/commons/codec/Hex.class"));
 
-        assertFailedWith(runOverlapCheck(plugin), "shadows or is shadowed by");
+        assertOverlapCheckFailed(runOverlapCheck(plugin), "shadows or is shadowed by");
     }
 
     @ParameterizedTest(name = "in the {0} directory")
     @ValueSource(strings = { PLUGIN, PROXY })
     void overlapCheckFailsWhenAJarCannotBeListed(String directoryHoldingTheCorruptJar) throws Exception {
-        Path plugin = jarDirectory(PLUGIN, "claim-check.jar", "io/github/tm/ClaimCheck.class");
-        installDockerThatSuppliesProxyLibraries(jarDirectory(PROXY, "kroxylicious-runtime.jar", "io/kroxylicious/Proxy.class"));
+        Path plugin = installAPluginAndAProxyWithOneJarEach();
         Files.writeString(workDirectory.resolve(directoryHoldingTheCorruptJar).resolve("corrupt.jar"), "this is not a zip archive");
 
-        assertFailedWith(runOverlapCheck(plugin), "Cannot list the entries of");
+        assertOverlapCheckFailed(runOverlapCheck(plugin), "Cannot list the entries of");
     }
 
     @ParameterizedTest(name = "{0}")
@@ -116,25 +186,23 @@ class DeployScriptsTest {
             the plugin directory holds no JAR   | true
             """)
     void overlapCheckFailsWhenThePluginDirectoryHoldsNoJar(String scenario, boolean directoryExists) throws Exception {
-        installDockerThatSuppliesProxyLibraries(jarDirectory(PROXY, "kroxylicious-runtime.jar", "io/kroxylicious/Proxy.class"));
+        installAPluginAndAProxyWithOneJarEach();
         Path pluginDirectory = workDirectory.resolve("plugin-without-a-jar");
         if (directoryExists) {
             Files.createDirectories(pluginDirectory);
         }
 
-        assertFailedWith(runOverlapCheck(pluginDirectory), "No JAR found");
+        assertOverlapCheckFailed(runOverlapCheck(pluginDirectory), "No JAR found");
     }
 
     @Test
     void upLoadsAndDeploysTheProxyImageThatTheManifestsName() throws Exception {
-        Path repository = copyOfTheDeployDirectoryWithStubbedImageBuild();
-        installStubsForUp();
+        Path repository = repositoryWithStubsForUp();
 
-        Result result = runUp(repository, Map.of("IMAGE", "stale-override:0"));
+        runUp(repository, STALE_IMAGE_OVERRIDE).assertSucceeded();
 
         String proxyImage = proxyImageNamedByTheManifest(repository);
-        List<String> calls = Files.readAllLines(callsLog);
-        assertEquals(0, result.exitCode(), result.output());
+        List<String> calls = calls();
         assertTrue(calls.contains("build-image " + proxyImage), calls.toString());
         assertTrue(calls.contains("kind load docker-image " + proxyImage + " --name " + CLUSTER), calls.toString());
         assertFalse(calls.stream().anyMatch(call -> call.contains("stale-override")), calls.toString());
@@ -142,40 +210,33 @@ class DeployScriptsTest {
 
     @Test
     void upPullsOnlyTheImagesThatTheProxyImageDependsOn() throws Exception {
-        Path repository = copyOfTheDeployDirectoryWithStubbedImageBuild();
-        installStubsForUp();
+        Path repository = repositoryWithStubsForUp();
 
-        Result result = runUp(repository, Map.of("IMAGE", "stale-override:0"));
+        runUp(repository, STALE_IMAGE_OVERRIDE).assertSucceeded();
 
-        List<String> pulls = Files.readAllLines(callsLog).stream().filter(call -> call.startsWith("docker pull ")).toList();
-        assertEquals(0, result.exitCode(), result.output());
-        assertEquals(List.of("docker pull apache/kafka:4.3.1", "docker pull localstack/localstack:4.9"), pulls);
+        assertEquals(List.of("docker pull apache/kafka:4.3.1", "docker pull localstack/localstack:4.9"), callsStartingWith("docker pull "));
     }
 
     @Test
     void upFailsBeforeCreatingAClusterWhenTheManifestsNameNoProxyImage() throws Exception {
-        Path repository = copyOfTheDeployDirectoryWithStubbedImageBuild();
+        Path repository = repositoryWithStubsForUp();
         Path proxyManifest = repository.resolve("deploy/kind/claim-check-proxy.yaml");
         Files.writeString(proxyManifest, Files.readString(proxyManifest).replace("claim-check-proxy:", "example/proxy:"));
-        installStubsForUp();
 
-        Result result = runUp(repository, Map.of());
+        runUp(repository, Map.of()).assertFailedWith("does not reference a claim-check-proxy image");
 
-        assertNotEquals(0, result.exitCode(), result.output());
-        assertTrue(result.output().contains("does not reference a claim-check-proxy image"), result.output());
-        assertFalse(Files.exists(callsLog) && Files.readString(callsLog).contains("kind create"), "no cluster may be created");
+        assertTrue(callsStartingWith("kind create").isEmpty(), "no cluster may be created");
     }
 
     @Test
     void smokeTestPassesWhenTheBucketHoldsTheExpectedObjects() throws Exception {
         installKubectlForSmokeTest(null);
 
-        Result result = runSmokeTest();
+        runSmokeTest(Map.of()).assertSucceeded()
+                .assertOutputContains("ok: three values restored through the proxy")
+                .assertOutputContains(SMOKE_SUCCESS_LINE);
 
-        assertEquals(0, result.exitCode(), result.output());
-        assertTrue(result.output().contains("ok: three values restored through the proxy"), result.output());
-        assertTrue(result.output().contains("PASS"), result.output());
-        List<String> kubectlCalls = Files.readAllLines(callsLog).stream().filter(line -> line.startsWith("kubectl ")).toList();
+        List<String> kubectlCalls = callsStartingWith("kubectl ");
         assertEquals(3, kubectlCalls.size(), kubectlCalls.toString());
         assertTrue(kubectlCalls.stream().allMatch(call -> call.contains("--kubeconfig " + kubeconfig() + " --context kind-" + CLUSTER)),
                 "every kubectl call must name the private kubeconfig and the kind context: " + kubectlCalls);
@@ -191,86 +252,60 @@ class DeployScriptsTest {
             throws Exception {
         installKubectlForSmokeTest(failingArgument);
 
-        Result result = runSmokeTest();
-
-        assertNotEquals(0, result.exitCode(), result.output());
-        assertTrue(result.output().contains(expectedMessage), result.output());
-        assertFalse(result.output().contains("PASS"), result.output());
+        assertSmokeTestFailed(runSmokeTest(Map.of()), expectedMessage);
     }
 
     @ParameterizedTest(name = "{0}")
     @CsvSource(delimiter = '|', textBlock = """
-            the first byte of the first restored value is NUL        | NUL_IN_RECORD_1     | 1    | record 1 restored by the proxy was altered
-            a middle byte of the first restored value is NUL         | NUL_IN_RECORD_1     | 500  | record 1 restored by the proxy was altered
-            a middle byte of the second restored value is NUL        | NUL_IN_RECORD_2     | 600  | record 2 restored by the proxy was altered
-            the last byte of the third restored value is NUL         | NUL_IN_RECORD_3     | 5000 | record 3 restored by the proxy was altered
+            the first byte of the first restored value is NUL           | NUL_IN_RECORD_1     | 1    | record 1 restored by the proxy was altered
+            a middle byte of the first restored value is NUL            | NUL_IN_RECORD_1     | 500  | record 1 restored by the proxy was altered
+            a middle byte of the second restored value is NUL           | NUL_IN_RECORD_2     | 600  | record 2 restored by the proxy was altered
+            the last byte of the third restored value is NUL            | NUL_IN_RECORD_3     | 5000 | record 3 restored by the proxy was altered
             a middle byte of the value left inline on the broker is NUL | NUL_IN_BROKER_VALUE | 500  | the value at the threshold on the broker was altered
+            the first restored value is one byte short                  | LENGTH_OF_RECORD_1  | 1023 | record 1 restored by the proxy has the wrong length
             """)
-    void smokeTestFailsWhenARestoredOrInlineValueHoldsANulByteInPlaceOfAnExpectedOne(String scenario, String variable, String position,
-                                                                                    String expectedMessage)
+    void smokeTestFailsWhenARestoredOrInlineValueIsNotExactlyTheExpectedOne(String scenario, String variable, String value,
+                                                                           String expectedMessage)
             throws Exception {
         installKubectlForSmokeTest(null);
 
-        Result result = runSmokeTest(Map.of(variable, position));
-
-        assertNotEquals(0, result.exitCode(), result.output());
-        assertTrue(result.output().contains(expectedMessage), result.output());
-        assertFalse(result.output().contains("PASS"), result.output());
-    }
-
-    @Test
-    void smokeTestFailsWhenARestoredValueIsOneByteShort() throws Exception {
-        installKubectlForSmokeTest(null);
-
-        Result result = runSmokeTest(Map.of("LENGTH_OF_RECORD_1", "1023"));
-
-        assertNotEquals(0, result.exitCode(), result.output());
-        assertTrue(result.output().contains("record 1 restored by the proxy has the wrong length"), result.output());
-        assertFalse(result.output().contains("PASS"), result.output());
+        assertSmokeTestFailed(runSmokeTest(Map.of(variable, value)), expectedMessage);
     }
 
     @Test
     void measurementPrintsOneRowPerRunWhenEveryStepSucceeds() throws Exception {
         installKubectlForMeasurement(null);
 
-        Result result = runMeasurement("reports-a-latency");
+        Result result = runMeasurement(PRODUCER_REPORTS_A_LATENCY, Map.of()).assertSucceeded();
 
-        assertEquals(0, result.exitCode(), result.output());
         assertTrue(result.output().contains("\n1 133 133 0 9 7\n"),
                 "cold, warm, their difference, the load's median window maximum outside the first use, and its maximum during it: " + result.output());
         assertTrue(MEASUREMENT_ROW.matcher(result.output()).find(), result.output());
-        assertTrue(result.output().contains("Created AWS clients for region=eu-west-1"), result.output());
+        result.assertOutputContains("Created AWS clients for region=eu-west-1");
     }
 
     @ParameterizedTest(name = "{0}")
     @CsvSource(delimiter = '|', textBlock = """
-            the producer exits with an error                  | exits-with-an-error | the producer exited with an error
-            the producer exits without reporting a record     | reports-no-record   | the producer did not report one record sent
-            the background load reports no latency            | load-reports-nothing | the background load reported no latency
-            the background load fails after reporting latency | load-fails-after-reporting | the background load producer exited with status 1
+            the producer exits with an error                            | exits-with-an-error                  | the producer exited with an error
+            the producer exits without reporting a record               | reports-no-record                    | the producer did not report one record sent
+            the background load reports no latency                      | load-reports-nothing                 | the background load reported no latency
+            the background load fails after reporting latency           | load-fails-after-reporting           | the background load producer exited with status 1
             the load reports nothing while the first large produce runs | load-reports-only-outside-the-window | the background load reported no latency while the first large produce ran
             the load reports nothing outside the first large produce    | load-reports-only-inside-the-window  | the background load reported no latency outside the first large produce
             """)
     void measurementFailsInsteadOfReportingAZeroWhenAProducerFails(String scenario, String behaviour, String expectedMessage) throws Exception {
         installKubectlForMeasurement(null);
 
-        Result result = runMeasurement(behaviour);
-
-        assertNotEquals(0, result.exitCode(), result.output());
-        assertTrue(result.output().contains(expectedMessage), result.output());
-        assertFalse(MEASUREMENT_ROW.matcher(result.output()).find(), "a failed run must not print a measurement row: " + result.output());
+        assertMeasurementFailed(runMeasurement(behaviour, Map.of()), expectedMessage);
     }
 
     @Test
     void measurementRefusesAProxyWithSeveralReplicasBeforeRestartingIt() throws Exception {
         installKubectlForMeasurement(null);
 
-        Result result = runMeasurement("reports-a-latency", Map.of("PROXY_REPLICAS", "3"));
+        assertMeasurementFailed(runMeasurement(PRODUCER_REPORTS_A_LATENCY, Map.of("PROXY_REPLICAS", "3")), "has 3 replicas");
 
-        assertNotEquals(0, result.exitCode(), result.output());
-        assertTrue(result.output().contains("has 3 replicas"), result.output());
-        assertFalse(Files.readString(callsLog).contains("rollout restart"), "the proxy must not be restarted: " + Files.readString(callsLog));
-        assertFalse(MEASUREMENT_ROW.matcher(result.output()).find(), result.output());
+        assertTrue(callsContaining("rollout restart").isEmpty(), "the proxy must not be restarted: " + calls());
     }
 
     @ParameterizedTest(name = "{0}={1}")
@@ -286,11 +321,9 @@ class DeployScriptsTest {
     void measurementRejectsASizeOrRunCountThatIsNotAPositiveWholeNumberBeforeTouchingTheCluster(String variable, String value) throws Exception {
         installKubectlForMeasurement(null);
 
-        Result result = runMeasurement("reports-a-latency", Map.of(variable, value));
+        assertMeasurementFailed(runMeasurement(PRODUCER_REPORTS_A_LATENCY, Map.of(variable, value)), variable + " must be a positive whole number");
 
-        assertNotEquals(0, result.exitCode(), result.output());
-        assertTrue(result.output().contains(variable + " must be a positive whole number"), result.output());
-        assertFalse(Files.exists(callsLog) && Files.readString(callsLog).contains("kubectl "), "no cluster call may be made: " + result.output());
+        assertTrue(callsStartingWith("kubectl ").isEmpty(), "no cluster call may be made: " + calls());
     }
 
     @ParameterizedTest(name = "a large value of {0} bytes")
@@ -304,10 +337,9 @@ class DeployScriptsTest {
             throws Exception {
         installKubectlForMeasurement(null);
 
-        Result result = runMeasurement("reports-a-latency", Map.of("LARGE_BYTES", largeBytes));
+        runMeasurement(PRODUCER_REPORTS_A_LATENCY, Map.of("LARGE_BYTES", largeBytes)).assertSucceeded();
 
-        assertEquals(0, result.exitCode(), result.output());
-        List<String> largeProduces = Files.readAllLines(workDirectory.resolve("producer-args.log")).stream()
+        List<String> largeProduces = Files.readAllLines(podTmp.resolve("producer-args.log")).stream()
                 .filter(line -> line.contains("--record-size " + largeBytes + " ")).toList();
         assertEquals(2, largeProduces.size(), "the cold and the warm produce: " + largeProduces);
         for (String produce : largeProduces) {
@@ -316,28 +348,34 @@ class DeployScriptsTest {
         }
     }
 
-    @ParameterizedTest(name = "{0}")
-    @CsvSource(delimiter = '|', textBlock = """
-            the tools pod fails          | exec -i deploy/kafka | stub: kubectl failed
-            the proxy pods cannot be listed | get pods          | could not list the proxy pods
-            the proxy log cannot be read    | logs              | could not read the log of
-            """)
-    void measurementFailsWhenKubectlFails(String scenario, String failingArgument, String expectedMessage) throws Exception {
-        installKubectlForMeasurement(failingArgument);
+    @Test
+    void measurementPrintsNoRowWhenTheToolsPodFails() throws Exception {
+        installKubectlForMeasurement("exec -i deploy/kafka");
 
-        Result result = runMeasurement("reports-a-latency");
-
-        assertNotEquals(0, result.exitCode(), result.output());
-        assertTrue(result.output().contains(expectedMessage), result.output());
-        if (failingArgument.startsWith("exec")) {
-            assertFalse(MEASUREMENT_ROW.matcher(result.output()).find(), "a failed run must not print a measurement row: " + result.output());
-        }
+        assertMeasurementFailed(runMeasurement(PRODUCER_REPORTS_A_LATENCY, Map.of()), "stub: kubectl failed");
     }
 
-    private static void assertFailedWith(Result result, String message) {
-        assertNotEquals(0, result.exitCode(), result.output());
-        assertTrue(result.output().contains(message), result.output());
-        assertFalse(result.output().contains(SUCCESS_LINE), result.output());
+    @ParameterizedTest(name = "{0}")
+    @CsvSource(delimiter = '|', textBlock = """
+            the proxy pods cannot be listed | get pods | could not list the proxy pods
+            the proxy log cannot be read    | logs     | could not read the log of
+            """)
+    void measurementFailsWhenItCannotReadTheProxyAfterTheRuns(String scenario, String failingArgument, String expectedMessage) throws Exception {
+        installKubectlForMeasurement(failingArgument);
+
+        runMeasurement(PRODUCER_REPORTS_A_LATENCY, Map.of()).assertFailedWith(expectedMessage);
+    }
+
+    private static void assertOverlapCheckFailed(Result result, String message) {
+        result.assertFailedWith(message).assertOutputDoesNotContain(OVERLAP_SUCCESS_LINE);
+    }
+
+    private static void assertSmokeTestFailed(Result result, String message) {
+        result.assertFailedWith(message).assertOutputDoesNotContain(SMOKE_SUCCESS_LINE);
+    }
+
+    private static void assertMeasurementFailed(Result result, String message) {
+        result.assertFailedWith(message).assertPrintsNoMeasurementRow();
     }
 
     private Result runOverlapCheck(Path pluginDirectory) throws IOException, InterruptedException {
@@ -345,100 +383,35 @@ class DeployScriptsTest {
     }
 
     private Result runUp(Path repository, Map<String, String> environment) throws IOException, InterruptedException {
-        Map<String, String> withStubbedKubeconfig = new HashMap<>(environment);
-        withStubbedKubeconfig.put("KUBECONFIG_FILE", kubeconfig().toString());
-        return run(withStubbedKubeconfig, repository.resolve("deploy/kind/up.sh").toString());
-    }
-
-    private Result runSmokeTest() throws IOException, InterruptedException {
-        return runSmokeTest(Map.of());
+        return run(withTheStubbedKubeconfig(environment), repository.resolve("deploy/kind/up.sh").toString());
     }
 
     private Result runSmokeTest(Map<String, String> corruption) throws IOException, InterruptedException {
-        Path kafkaBin = Files.createDirectories(workDirectory.resolve("smoke-kafka-bin"));
-        writeExecutable(kafkaBin.resolve("kafka-topics.sh"), "exit 0\n");
-        writeExecutable(kafkaBin.resolve("kafka-console-producer.sh"), "cat >/dev/null\n");
-        writeExecutable(kafkaBin.resolve("kafka-console-consumer.sh"), """
-                emit() {
-                  if [ "$3" -eq 0 ]; then
-                    head -c "$1" /dev/zero | tr '\\0' "$2"
-                  else
-                    head -c $(($3 - 1)) /dev/zero | tr '\\0' "$2"
-                    printf '\\0'
-                    head -c $(($1 - $3)) /dev/zero | tr '\\0' "$2"
-                  fi
-                  echo
-                }
-                case " $* " in
-                  *" claim-check-proxy:9192 "*)
-                    emit "${LENGTH_OF_RECORD_1:-1024}" b "${NUL_IN_RECORD_1:-0}"
-                    emit 1025 c "${NUL_IN_RECORD_2:-0}"
-                    emit 5000 a "${NUL_IN_RECORD_3:-0}" ;;
-                  *)
-                    emit 1024 b "${NUL_IN_BROKER_VALUE:-0}"
-                    echo "KRC1 stand-in envelope one"
-                    echo "KRC1 stand-in envelope two" ;;
-                esac
-                """);
-        Map<String, String> environment = new HashMap<>(corruption);
-        environment.put("KUBECONFIG_FILE", kubeconfig().toString());
-        environment.put("KAFKA_BIN", kafkaBin.toString());
-        environment.put("POD_TMP", Files.createDirectories(workDirectory.resolve("pod-tmp")).toString());
-        return run(environment, deployDirectory.resolve("kind/smoke.sh").toString());
-    }
-
-    private Result runMeasurement(String producerBehaviour) throws IOException, InterruptedException {
-        return runMeasurement(producerBehaviour, Map.of());
+        Path kafkaBin = installKafkaTools(Map.of(
+                "kafka-console-producer.sh", "cat >/dev/null\n",
+                "kafka-console-consumer.sh", SMOKE_CONSUMER_STUB));
+        return runPodScript("smoke.sh", kafkaBin, corruption);
     }
 
     private Result runMeasurement(String producerBehaviour, Map<String, String> extraEnvironment) throws IOException, InterruptedException {
-        Path kafkaBin = Files.createDirectories(workDirectory.resolve("kafka-bin"));
-        writeExecutable(kafkaBin.resolve("kafka-topics.sh"), "exit 0\n");
-        writeExecutable(kafkaBin.resolve("kafka-producer-perf-test.sh"), """
-                echo "$*" >> "$POD_TMP/producer-args.log"
-                inside_the_window="51 records sent, 50.0 records/sec (0.00 MB/sec), 3.10 ms avg latency, 7.00 ms max latency."
-                outside_the_window="100 records sent, 50.0 records/sec (0.00 MB/sec), 3.20 ms avg latency, 9.00 ms max latency."
-                case " $* " in
-                  *" --num-records 1500 "*)
-                    case "$PRODUCER_BEHAVIOUR" in
-                      load-reports-nothing) ;;
-                      load-reports-only-inside-the-window) echo "$inside_the_window" ;;
-                      load-reports-only-outside-the-window) sleep 1.5; echo "$outside_the_window" ;;
-                      load-fails-after-reporting)
-                        echo "$inside_the_window"
-                        echo "$outside_the_window"
-                        echo "ERROR: lost the connection to the proxy" >&2
-                        exit 1 ;;
-                      *) echo "$inside_the_window"; sleep 1.5; echo "$outside_the_window" ;;
-                    esac ;;
-                  *)
-                    case "$PRODUCER_BEHAVIOUR" in
-                      exits-with-an-error) echo "ERROR: could not send the record" >&2; exit 1 ;;
-                      reports-no-record) echo "Exception in the send callback" ;;
-                      *) echo "1 records sent, 7.5 records/sec (0.04 MB/sec), 133.00 ms avg latency, 133.00 ms max latency, 133 ms 50th." ;;
-                    esac ;;
-                esac
-                """);
-        installStub("sleep", """
-                case "$1" in
-                  10) exit 0 ;;
-                  *) exec /bin/sleep "$@" ;;
-                esac
-                """);
-        installStub("date", """
-                if [ "$1" = "+%s%N" ]; then
-                  exec perl -MTime::HiRes=gettimeofday -e '($seconds, $microseconds) = gettimeofday; printf "%d%06d000\\n", $seconds, $microseconds'
-                fi
-                exec /bin/date "$@"
-                """);
-        Map<String, String> environment = new HashMap<>(Map.of(
-                "KUBECONFIG_FILE", kubeconfig().toString(),
-                "RUNS", "1",
-                "KAFKA_BIN", kafkaBin.toString(),
-                "POD_TMP", Files.createDirectories(workDirectory).toString(),
-                "PRODUCER_BEHAVIOUR", producerBehaviour));
+        Path kafkaBin = installKafkaTools(Map.of("kafka-producer-perf-test.sh", MEASUREMENT_PRODUCER_STUB));
+        installMeasurementClock();
+        Map<String, String> environment = new HashMap<>(Map.of("RUNS", "1", "PRODUCER_BEHAVIOUR", producerBehaviour));
         environment.putAll(extraEnvironment);
-        return run(environment, deployDirectory.resolve("kind/measure-first-use.sh").toString());
+        return runPodScript("measure-first-use.sh", kafkaBin, environment);
+    }
+
+    private Result runPodScript(String script, Path kafkaBin, Map<String, String> environment) throws IOException, InterruptedException {
+        Map<String, String> withPodTools = withTheStubbedKubeconfig(environment);
+        withPodTools.put("KAFKA_BIN", kafkaBin.toString());
+        withPodTools.put("POD_TMP", podTmp.toString());
+        return run(withPodTools, deployDirectory.resolve("kind").resolve(script).toString());
+    }
+
+    private Map<String, String> withTheStubbedKubeconfig(Map<String, String> environment) {
+        Map<String, String> withKubeconfig = new HashMap<>(environment);
+        withKubeconfig.put("KUBECONFIG_FILE", kubeconfig().toString());
+        return withKubeconfig;
     }
 
     private Path kubeconfig() {
@@ -462,6 +435,18 @@ class DeployScriptsTest {
         return new Result(process.exitValue(), Files.readString(outputFile));
     }
 
+    private List<String> calls() throws IOException {
+        return Files.exists(callsLog) ? Files.readAllLines(callsLog) : List.of();
+    }
+
+    private List<String> callsStartingWith(String prefix) throws IOException {
+        return calls().stream().filter(call -> call.startsWith(prefix)).toList();
+    }
+
+    private List<String> callsContaining(String text) throws IOException {
+        return calls().stream().filter(call -> call.contains(text)).toList();
+    }
+
     private Path jarDirectory(String name, String jarName, String... entries) throws IOException {
         Path directory = Files.createDirectories(workDirectory.resolve(name));
         writeJar(directory.resolve(jarName), entries);
@@ -478,6 +463,12 @@ class DeployScriptsTest {
         }
     }
 
+    private Path installAPluginAndAProxyWithOneJarEach() throws IOException {
+        Path plugin = jarDirectory(PLUGIN, "claim-check.jar", "io/github/tm/ClaimCheck.class");
+        installDockerThatSuppliesProxyLibraries(jarDirectory(PROXY, "kroxylicious-runtime.jar", "io/kroxylicious/Proxy.class"));
+        return plugin;
+    }
+
     private void installDockerThatSuppliesProxyLibraries(Path proxyLibraries) throws IOException {
         installStub("docker", """
                 case "$1" in
@@ -489,7 +480,7 @@ class DeployScriptsTest {
                 """.formatted(proxyLibraries));
     }
 
-    private Path copyOfTheDeployDirectoryWithStubbedImageBuild() throws IOException {
+    private Path repositoryWithStubsForUp() throws IOException {
         Path repository = Files.createDirectories(workDirectory.resolve("repository"));
         Path kind = Files.createDirectories(repository.resolve("deploy/kind"));
         try (var manifests = Files.list(deployDirectory.resolve("kind"))) {
@@ -499,10 +490,6 @@ class DeployScriptsTest {
         }
         Path docker = Files.createDirectories(repository.resolve("deploy/docker"));
         writeExecutable(docker.resolve("build-image.sh"), "echo \"build-image $*\" >> \"$CALLS_LOG\"\n");
-        return repository;
-    }
-
-    private void installStubsForUp() throws IOException {
         installStub("kind", """
                 echo "kind $*" >> "$CALLS_LOG"
                 if [ "$1 $2" = "get clusters" ]; then echo claim-check; fi
@@ -517,50 +504,55 @@ class DeployScriptsTest {
                 echo "docker $*" >> "$CALLS_LOG"
                 if [ "$1 $2" = "image inspect" ]; then exit 1; fi
                 """);
+        return repository;
+    }
+
+    private Path installKafkaTools(Map<String, String> toolBodies) throws IOException {
+        Path kafkaBin = Files.createDirectories(workDirectory.resolve("kafka-bin"));
+        writeExecutable(kafkaBin.resolve("kafka-topics.sh"), "exit 0\n");
+        for (Map.Entry<String, String> tool : toolBodies.entrySet()) {
+            writeExecutable(kafkaBin.resolve(tool.getKey()), tool.getValue());
+        }
+        return kafkaBin;
+    }
+
+    private void installMeasurementClock() throws IOException {
+        installStub("sleep", """
+                case "$1" in
+                  10) exit 0 ;;
+                  *) exec /bin/sleep "$@" ;;
+                esac
+                """);
+        installStub("date", """
+                if [ "$1" = "+%s%N" ]; then
+                  exec perl -MTime::HiRes=gettimeofday -e '($seconds, $microseconds) = gettimeofday; printf "%d%06d000\\n", $seconds, $microseconds'
+                fi
+                exec /bin/date "$@"
+                """);
     }
 
     private void installKubectlForSmokeTest(String failingArgument) throws IOException {
-        String failure = failingArgument == null ? "" : "*" + failingArgument + "*) echo \"stub: kubectl exec failed\" >&2; exit 1 ;;";
-        installStub("kubectl", """
-                echo "kubectl $*" >> "$CALLS_LOG"
-                all="$*"
-                case "$all" in
-                  FAILURE
-                  *"exec -i deploy/kafka"*)
-                    while [ "$1" != "--" ]; do shift; done
-                    shift
-                    sed -e "s#/tmp/#$POD_TMP/#g" -e "s#/opt/kafka/bin#$KAFKA_BIN#" | "$@" ;;
-                  *awslocal*)
-                    rest=${all#*claim-checks/}
-                    topic=${rest%%/*}
-                    echo "2026-12-22 10:00:00       1025 claim-checks/$topic/aaa"
-                    echo "2026-12-22 10:00:00       5000 claim-checks/$topic/bbb" ;;
-                  *"env TOPIC="*)
-                    topic=${all#*TOPIC=}
-                    topic=${topic%% *}
-                    echo "1025 claim-checks/$topic/aaa"
-                    echo "5000 claim-checks/$topic/bbb" ;;
-                esac
-                """.replace("FAILURE", failure));
+        installKubectlThatRunsPodScriptsLocally(failingArgument, SMOKE_BUCKET_CASES);
     }
 
     private void installKubectlForMeasurement(String failingArgument) throws IOException {
+        installKubectlThatRunsPodScriptsLocally(failingArgument, MEASUREMENT_CLUSTER_CASES);
+    }
+
+    private void installKubectlThatRunsPodScriptsLocally(String failingArgument, String clusterCases) throws IOException {
         String failure = failingArgument == null ? "" : "*\"" + failingArgument + "\"*) echo \"stub: kubectl failed\" >&2; exit 1 ;;";
         installStub("kubectl", """
                 echo "kubectl $*" >> "$CALLS_LOG"
                 all="$*"
                 case "$all" in
-                  FAILURE
+                  %s
                   *"exec -i deploy/kafka"*)
                     while [ "$1" != "--" ]; do shift; done
                     shift
                     sed -e "s#/tmp/#$POD_TMP/#g" -e "s#/opt/kafka/bin#$KAFKA_BIN#" | "$@" ;;
-                  *"spec.replicas"*) echo "${PROXY_REPLICAS:-1}" ;;
-                  *"get deployment"*) echo 1 ;;
-                  *"get pods"*) echo pod/claim-check-proxy-abc ;;
-                  *" logs "*) echo "2026-12-22T10:00:00Z Created AWS clients for region=eu-west-1" ;;
+                  %s
                 esac
-                """.replace("FAILURE", failure));
+                """.formatted(failure, clusterCases));
     }
 
     private void installStub(String name, String body) throws IOException {
@@ -584,5 +576,30 @@ class DeployScriptsTest {
     }
 
     private record Result(int exitCode, String output) {
+
+        Result assertSucceeded() {
+            assertEquals(0, exitCode, output);
+            return this;
+        }
+
+        Result assertFailedWith(String message) {
+            assertNotEquals(0, exitCode, output);
+            return assertOutputContains(message);
+        }
+
+        Result assertOutputContains(String text) {
+            assertTrue(output.contains(text), output);
+            return this;
+        }
+
+        Result assertOutputDoesNotContain(String text) {
+            assertFalse(output.contains(text), "'" + text + "' must not appear: " + output);
+            return this;
+        }
+
+        Result assertPrintsNoMeasurementRow() {
+            assertFalse(MEASUREMENT_ROW.matcher(output).find(), "a failed run must not print a measurement row: " + output);
+            return this;
+        }
     }
 }

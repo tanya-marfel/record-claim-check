@@ -97,11 +97,11 @@ Tests must remain deterministic and must never require production AWS credential
 Docker daemon is reachable, so `./gradlew check` passes with or without Docker. `DeployScriptsTest` runs the scripts
 under `deploy/` (the overlap check, `up.sh`, `smoke.sh`, and `measure-first-use.sh`) against stand-in `docker`, `kind`,
 `kubectl`, and Kafka commands, so it needs neither Docker nor a cluster, only `sh`, `unzip`, `join`, `sed`, `awk`, and
-`perl`. `KindEnvironmentTest` runs the end-to-end harness's port forwarding and LocalStack wait against a stand-in
-`kubectl` in the same way. Both are skipped on Windows, where those POSIX shell scripts do not run. The classes tagged
-`kind-e2e` (`io.github.tm.claimcheck.e2e`) need the kind cluster from `deploy/kind/up.sh`: `check` leaves them out, and
-`./gradlew e2eKind` runs only them with the same Kafka clients, through `kubectl port-forward` and the private
-kubeconfig.
+`perl`. `KindEnvironmentTest` runs the end-to-end harness's port forwarding and its stopping and restoring of LocalStack
+against a stand-in `kubectl` in the same way. Both are skipped on Windows, where those POSIX shell scripts do not run.
+The classes tagged `kind-e2e` (`io.github.tm.claimcheck.e2e`) need the kind cluster from `deploy/kind/up.sh`: `check`
+leaves them out, and `./gradlew e2eKind` runs only them with the same Kafka clients, through `kubectl port-forward` and
+the private kubeconfig.
 
 ## Target Local and Deployment Stack (Planned)
 

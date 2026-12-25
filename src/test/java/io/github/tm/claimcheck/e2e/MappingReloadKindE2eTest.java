@@ -12,11 +12,10 @@ import java.util.Arrays;
 import java.util.concurrent.Callable;
 
 import org.awaitility.Awaitility;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import static io.github.tm.claimcheck.e2e.E2eKafka.utf8;
 import static io.github.tm.claimcheck.e2e.KindEnvironment.BROKER_BOOTSTRAP;
-import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -28,19 +27,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * within its five-second poll, so these scenarios wait minutes, not seconds.
  */
 @KindE2e
-class MappingReloadKindE2eTest {
+class MappingReloadKindE2eTest extends KindClusterTest {
 
     private static final String RELOAD_FAILURE_LOG = "Failed to reload storage mappings; keeping previous snapshot";
     private static final Duration PROJECTION_TIMEOUT = Duration.ofMinutes(5);
     private static final int PROBE_SIZE = 2000;
     private static final int PROBE_SIZE_ABOVE_THE_RAISED_THRESHOLD = 5000;
-
-    private static KindEnvironment cluster;
-
-    @BeforeAll
-    static void connectToTheCluster() throws Exception {
-        cluster = KindEnvironment.shared();
-    }
 
     @Test
     void aChangedMappingFileTakesEffectWithoutARestartAndAnInvalidOneKeepsTheLastGoodMappings() throws Exception {
@@ -78,8 +70,8 @@ class MappingReloadKindE2eTest {
 
     private static boolean isOffloaded(int valueSize) throws Exception {
         String topic = E2eKafka.newTopic("reload");
-        E2eKafka.send(topic, "k".getBytes(UTF_8), E2eKafka.payload(valueSize));
-        byte[] onTheBroker = E2eKafka.read(BROKER_BOOTSTRAP, topic, 1, Duration.ofSeconds(60)).get(0).value();
+        E2eKafka.send(topic, utf8("k"), E2eKafka.payload(valueSize));
+        byte[] onTheBroker = E2eKafka.read(BROKER_BOOTSTRAP, topic, 1, READ_TIMEOUT).get(0).value();
         return onTheBroker.length < valueSize;
     }
 

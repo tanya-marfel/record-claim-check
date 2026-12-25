@@ -19,12 +19,18 @@ in_cluster() {
     kubectl --kubeconfig "$KUBECONFIG" --context "kind-$cluster" --namespace "$namespace" "$@"
 }
 
+in_localstack() {
+    in_cluster exec deploy/localstack -- "$@"
+}
+
 produce_and_read_back() {
     in_cluster exec -i deploy/kafka -- env TOPIC="$topic" sh -s <<'POD_SCRIPT'
 set -eu
 bin=/opt/kafka/bin
 proxy=claim-check-proxy:9192
 broker=kafka:9092
+through_proxy=/tmp/through-proxy.txt
+from_broker=/tmp/from-broker.txt
 
 fail() {
     echo "FAIL: $*" >&2
@@ -44,6 +50,11 @@ record() {
     head -n "$1" "$2" | tail -n 1
 }
 
+read_three_records() {
+    $bin/kafka-console-consumer.sh --bootstrap-server "$1" --topic "$TOPIC" --from-beginning \
+        --max-messages 3 --timeout-ms 40000 >"$2" 2>/dev/null || true
+}
+
 assert_record_is_only() {
     file=$1
     number=$2
@@ -59,27 +70,25 @@ $bin/kafka-topics.sh --bootstrap-server "$broker" --create --topic "$TOPIC" --pa
 { repeated_value 1024 b; repeated_value 1025 c; repeated_value 5000 a; } |
     $bin/kafka-console-producer.sh --bootstrap-server "$proxy" --topic "$TOPIC"
 
-$bin/kafka-console-consumer.sh --bootstrap-server "$proxy" --topic "$TOPIC" --from-beginning \
-    --max-messages 3 --timeout-ms 40000 >/tmp/through-proxy.txt 2>/dev/null || true
-$bin/kafka-console-consumer.sh --bootstrap-server "$broker" --topic "$TOPIC" --from-beginning \
-    --max-messages 3 --timeout-ms 40000 >/tmp/from-broker.txt 2>/dev/null || true
+read_three_records "$proxy" "$through_proxy"
+read_three_records "$broker" "$from_broker"
 
-[ "$(wc -l </tmp/through-proxy.txt | count)" -eq 3 ] || fail "the consumer behind the proxy did not receive 3 records"
-assert_record_is_only /tmp/through-proxy.txt 1 1024 b "record 1 restored by the proxy"
-assert_record_is_only /tmp/through-proxy.txt 2 1025 c "record 2 restored by the proxy"
-assert_record_is_only /tmp/through-proxy.txt 3 5000 a "record 3 restored by the proxy"
-[ "$(grep -a -c KRC1 /tmp/through-proxy.txt || true)" -eq 0 ] || fail "an envelope reached the consumer"
+[ "$(wc -l <"$through_proxy" | count)" -eq 3 ] || fail "the consumer behind the proxy did not receive 3 records"
+assert_record_is_only "$through_proxy" 1 1024 b "record 1 restored by the proxy"
+assert_record_is_only "$through_proxy" 2 1025 c "record 2 restored by the proxy"
+assert_record_is_only "$through_proxy" 3 5000 a "record 3 restored by the proxy"
+[ "$(grep -a -c KRC1 "$through_proxy" || true)" -eq 0 ] || fail "an envelope reached the consumer"
 
-[ "$(grep -a -o KRC1 /tmp/from-broker.txt | wc -l | count)" -eq 2 ] ||
+[ "$(grep -a -o KRC1 "$from_broker" | wc -l | count)" -eq 2 ] ||
     fail "the broker does not hold exactly two envelopes"
-assert_record_is_only /tmp/from-broker.txt 1 1024 b "the value at the threshold on the broker"
+assert_record_is_only "$from_broker" 1 1024 b "the value at the threshold on the broker"
 
 echo "ok: three values restored through the proxy, two envelopes and one inline value on the broker"
 POD_SCRIPT
 }
 
 expected_objects() {
-    listing=$(in_cluster exec deploy/localstack -- env TOPIC="$topic" sh -c '
+    listing=$(in_localstack env TOPIC="$topic" sh -c '
         for spec in "1025 c" "5000 a"; do
             set -- $spec
             digest=$(head -c "$1" /dev/zero | tr "\0" "$2" | sha256sum | cut -d" " -f1)
@@ -89,8 +98,7 @@ expected_objects() {
 }
 
 stored_objects() {
-    listing=$(in_cluster exec deploy/localstack -- \
-        awslocal s3 ls "s3://$bucket/claim-checks/$topic/" --recursive) ||
+    listing=$(in_localstack awslocal s3 ls "s3://$bucket/claim-checks/$topic/" --recursive) ||
         fail "listing the bucket failed or found no object under claim-checks/$topic/"
     printf '%s\n' "$listing" | awk '{ print $3, $4 }' | sort
 }

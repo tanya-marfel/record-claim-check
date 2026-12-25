@@ -16,7 +16,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.UUID;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.AdminClientConfig;
@@ -27,6 +29,7 @@ import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.clients.producer.RecordMetadata;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
@@ -41,6 +44,7 @@ final class E2eKafka {
     static final int MIB = 1024 * 1024;
 
     private static final Duration ADMIN_TIMEOUT = Duration.ofSeconds(60);
+    private static final Duration SEND_TIMEOUT = Duration.ofSeconds(60);
     private static final Duration POLL_INTERVAL = Duration.ofMillis(500);
 
     private E2eKafka() {
@@ -62,6 +66,10 @@ final class E2eKafka {
         return value;
     }
 
+    static byte[] utf8(String text) {
+        return text.getBytes(StandardCharsets.UTF_8);
+    }
+
     static byte[] filled(int size, char character) {
         byte[] value = new byte[size];
         Arrays.fill(value, (byte) character);
@@ -81,8 +89,23 @@ final class E2eKafka {
     }
 
     static void send(String topic, byte[] key, byte[] value) throws Exception {
-        try (KafkaProducer<byte[], byte[]> producer = producer(KindEnvironment.PROXY_BOOTSTRAP, Map.of())) {
-            producer.send(new ProducerRecord<>(topic, key, value)).get(60, TimeUnit.SECONDS);
+        send(KindEnvironment.PROXY_BOOTSTRAP, new ProducerRecord<>(topic, key, value));
+    }
+
+    static void sendToBroker(String topic, byte[] key, byte[] value) throws Exception {
+        send(KindEnvironment.BROKER_BOOTSTRAP, new ProducerRecord<>(topic, key, value));
+    }
+
+    static void send(String bootstrap, ProducerRecord<byte[], byte[]> record) throws Exception {
+        sendAll(bootstrap, List.of(record), SEND_TIMEOUT);
+    }
+
+    static void sendAll(String bootstrap, List<ProducerRecord<byte[], byte[]>> records, Duration timeout) throws Exception {
+        try (KafkaProducer<byte[], byte[]> producer = producer(bootstrap, Map.of())) {
+            List<Future<RecordMetadata>> sends = records.stream().map(producer::send).toList();
+            for (Future<RecordMetadata> send : sends) {
+                send.get(timeout.toSeconds(), TimeUnit.SECONDS);
+            }
         }
     }
 
@@ -113,18 +136,18 @@ final class E2eKafka {
     }
 
     static List<ConsumerRecord<byte[], byte[]>> pollUntil(KafkaConsumer<byte[], byte[]> consumer, int expected, Duration timeout) {
-        List<ConsumerRecord<byte[], byte[]>> records = new ArrayList<>();
-        long deadline = System.nanoTime() + timeout.toNanos();
-        while (records.size() < expected && System.nanoTime() < deadline) {
-            consumer.poll(POLL_INTERVAL).forEach(records::add);
-        }
-        return records;
+        return poll(consumer, timeout, records -> records.size() >= expected);
     }
 
     static List<ConsumerRecord<byte[], byte[]>> pollFor(KafkaConsumer<byte[], byte[]> consumer, Duration window) {
+        return poll(consumer, window, records -> false);
+    }
+
+    private static List<ConsumerRecord<byte[], byte[]>> poll(KafkaConsumer<byte[], byte[]> consumer, Duration timeout,
+                                                             Predicate<List<ConsumerRecord<byte[], byte[]>>> enough) {
         List<ConsumerRecord<byte[], byte[]>> records = new ArrayList<>();
-        long deadline = System.nanoTime() + window.toNanos();
-        while (System.nanoTime() < deadline) {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (!enough.test(records) && System.nanoTime() < deadline) {
             consumer.poll(POLL_INTERVAL).forEach(records::add);
         }
         return records;

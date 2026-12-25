@@ -122,13 +122,9 @@ final class KindEnvironment {
     }
 
     Output kubectl(byte[] standardInput, String... arguments) throws IOException, InterruptedException {
-        List<String> command = new ArrayList<>(baseCommand());
-        command.addAll(Arrays.asList(arguments));
         Path out = Files.createTempFile(workDirectory, "kubectl", ".out");
         Path err = Files.createTempFile(workDirectory, "kubectl", ".err");
-        ProcessBuilder builder = new ProcessBuilder(command).redirectOutput(out.toFile()).redirectError(err.toFile());
-        builder.environment().remove("KUBECONFIG");
-        Process process = builder.start();
+        Process process = kubectlProcess(arguments).redirectOutput(out.toFile()).redirectError(err.toFile()).start();
         try (var stdin = process.getOutputStream()) {
             if (standardInput != null) {
                 stdin.write(standardInput);
@@ -139,6 +135,18 @@ final class KindEnvironment {
             throw new AssertionError("kubectl " + String.join(" ", arguments) + " did not finish within " + COMMAND_TIMEOUT);
         }
         return new Output(process.exitValue(), Files.readAllBytes(out), Files.readString(err));
+    }
+
+    private String successfulOutputOf(String... arguments) throws IOException, InterruptedException {
+        return kubectl(arguments).requireSuccess().text();
+    }
+
+    private ProcessBuilder kubectlProcess(String... arguments) {
+        List<String> command = new ArrayList<>(baseCommand());
+        command.addAll(Arrays.asList(arguments));
+        ProcessBuilder builder = new ProcessBuilder(command);
+        builder.environment().remove("KUBECONFIG");
+        return builder;
     }
 
     private List<String> baseCommand() {
@@ -160,7 +168,7 @@ final class KindEnvironment {
     }
 
     OptionalLong objectSize(String key) throws IOException, InterruptedException {
-        Output head = inLocalstack("awslocal", "s3api", "head-object", "--bucket", BUCKET, "--key", key, "--query", "ContentLength", "--output", "text");
+        Output head = s3api("head-object", "--key", key, "--query", "ContentLength", "--output", "text");
         if (head.exitCode() == 0) {
             return OptionalLong.of(Long.parseLong(head.text().trim()));
         }
@@ -171,19 +179,23 @@ final class KindEnvironment {
     }
 
     List<String> objectKeysFor(String topic) throws IOException, InterruptedException {
-        Output list = inLocalstack("awslocal", "s3api", "list-objects-v2", "--bucket", BUCKET, "--prefix", KEY_PREFIX + topic + "/",
-                "--query", "Contents[].Key", "--output", "text");
-        list.requireSuccess();
-        String text = list.text().trim();
+        String text = s3api("list-objects-v2", "--prefix", KEY_PREFIX + topic + "/", "--query", "Contents[].Key", "--output", "text")
+                .requireSuccess().text().trim();
         return text.isEmpty() || text.equals("None") ? List.of() : Arrays.asList(text.split("\\s+"));
     }
 
     void deleteObject(String key) throws IOException, InterruptedException {
-        inLocalstack("awslocal", "s3api", "delete-object", "--bucket", BUCKET, "--key", key).requireSuccess();
+        s3api("delete-object", "--key", key).requireSuccess();
     }
 
     void putObject(String key, byte[] content) throws IOException, InterruptedException {
         inLocalstack(content, "awslocal", "s3", "cp", "-", "s3://" + BUCKET + "/" + key).requireSuccess();
+    }
+
+    private Output s3api(String operation, String... arguments) throws IOException, InterruptedException {
+        List<String> command = new ArrayList<>(List.of("awslocal", "s3api", operation, "--bucket", BUCKET));
+        command.addAll(Arrays.asList(arguments));
+        return inLocalstack(command.toArray(String[]::new));
     }
 
     static String objectKey(String topic, byte[] value) {
@@ -203,6 +215,16 @@ final class KindEnvironment {
         return HexFormat.of().formatHex(sha256(value));
     }
 
+    void whileLocalstackIsStopped(Scenario scenario) throws Exception {
+        try {
+            scaleLocalstack(0);
+            scenario.run();
+        }
+        finally {
+            scaleLocalstack(1);
+        }
+    }
+
     void scaleLocalstack(int replicas) throws IOException, InterruptedException {
         kubectl("scale", "deployment/localstack", "--replicas=" + replicas).requireSuccess();
         if (replicas == 0) {
@@ -214,9 +236,7 @@ final class KindEnvironment {
     }
 
     String proxyLogs() throws IOException, InterruptedException {
-        Output logs = kubectl("logs", "deployment/claim-check-proxy", "--tail=-1");
-        logs.requireSuccess();
-        return logs.text();
+        return successfulOutputOf("logs", "deployment/claim-check-proxy", "--tail=-1");
     }
 
     void assertProxyLogsDoNotExpose(byte[] value) throws IOException, InterruptedException {
@@ -226,16 +246,12 @@ final class KindEnvironment {
     }
 
     String proxyPodIdentity() throws IOException, InterruptedException {
-        Output pod = kubectl("get", "pods", "--selector=" + PROXY_LABEL, "--output",
+        return successfulOutputOf("get", "pods", "--selector=" + PROXY_LABEL, "--output",
                 "jsonpath={.items[0].metadata.uid}/{.items[0].status.containerStatuses[0].restartCount}");
-        pod.requireSuccess();
-        return pod.text();
     }
 
     String mappingsYaml() throws IOException, InterruptedException {
-        Output mappings = kubectl("get", "configmap", MAPPINGS_CONFIG_MAP, "--output", "jsonpath={.data.mappings\\.yaml}");
-        mappings.requireSuccess();
-        return mappings.text();
+        return successfulOutputOf("get", "configmap", MAPPINGS_CONFIG_MAP, "--output", "jsonpath={.data.mappings\\.yaml}");
     }
 
     void replaceMappings(String yaml) throws IOException, InterruptedException {
@@ -245,13 +261,10 @@ final class KindEnvironment {
     }
 
     private void forward(String service, int... ports) throws IOException, InterruptedException {
-        List<String> command = new ArrayList<>(baseCommand());
-        command.addAll(List.of("port-forward", "service/" + service));
-        Arrays.stream(ports).forEach(port -> command.add(port + ":" + port));
+        List<String> arguments = new ArrayList<>(List.of("port-forward", "service/" + service));
+        Arrays.stream(ports).forEach(port -> arguments.add(port + ":" + port));
         Path log = Files.createTempFile(workDirectory, "port-forward-" + service, ".log");
-        ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile());
-        builder.environment().remove("KUBECONFIG");
-        Process process = builder.start();
+        Process process = kubectlProcess(arguments.toArray(String[]::new)).redirectErrorStream(true).redirectOutput(log.toFile()).start();
         portForwards.add(process);
         Awaitility.await("port forward to " + service)
                 .atMost(Duration.ofSeconds(30))
@@ -276,6 +289,12 @@ final class KindEnvironment {
 
     void stopForwarding() {
         portForwards.forEach(Process::destroy);
+    }
+
+    @FunctionalInterface
+    interface Scenario {
+
+        void run() throws Exception;
     }
 
     record Output(int exitCode, byte[] stdout, String stderr) {

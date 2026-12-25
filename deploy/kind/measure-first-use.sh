@@ -42,6 +42,10 @@ in_cluster() {
     kubectl --kubeconfig "$KUBECONFIG" --context "$context" --namespace "$namespace" "$@"
 }
 
+proxy_deployment_field() {
+    in_cluster get "deployment/$proxy_deployment" -o jsonpath="$1"
+}
+
 in_tools_pod() {
     in_cluster exec -i "deploy/$tools_deployment" -- "$@"
 }
@@ -69,6 +73,14 @@ produce() {
         --command-property acks=all max.request.size="$MAX_REQUEST_SIZE" buffer.memory="$BUFFER_MEMORY" 2>&1
 }
 
+create_topic() {
+    "$bin/kafka-topics.sh" --bootstrap-server "$BROKER" --create --topic "$1" --partitions 1 --replication-factor 1 >/dev/null
+}
+
+delete_topic() {
+    "$bin/kafka-topics.sh" --bootstrap-server "$BROKER" --delete --topic "$1" >/dev/null 2>&1 || true
+}
+
 one_record_latency_ms() {
     output=$(produce "$1" 1 "$LARGE" -1) || fail "the producer exited with an error; its last line was: $(printf '%s\n' "$output" | tail -1)"
     printf '%s\n' "$output" | tail -1 | awk -F, '
@@ -77,8 +89,8 @@ one_record_latency_ms() {
         fail "the producer did not report one record sent; its last line was: $(printf '%s\n' "$output" | tail -1)"
 }
 
-"$bin/kafka-topics.sh" --bootstrap-server "$BROKER" --create --topic "$TOPIC" --partitions 1 --replication-factor 1 >/dev/null
-"$bin/kafka-topics.sh" --bootstrap-server "$BROKER" --create --topic "$TOPIC.load" --partitions 1 --replication-factor 1 >/dev/null
+create_topic "$TOPIC"
+create_topic "$TOPIC.load"
 
 rm -f "$load_status_file"
 { load_status=0; produce "$TOPIC.load" 1500 "$SMALL" 50 || load_status=$?; echo "$load_status" >"$load_status_file"; } |
@@ -95,6 +107,10 @@ load_status=$(cat "$load_status_file" 2>/dev/null) || fail "the background load 
 [ "$load_status" = 0 ] || fail "the background load producer exited with status $load_status, so a stall could not be seen"
 
 awk -v start="$cold_start" -v end="$cold_end" -v cold="$cold" -v warm="$warm" '
+    function die(message) {
+        print "FAIL: " message > "/dev/stderr"
+        exit 1
+    }
     / ms max latency/ {
         match($0, /[0-9.]+ ms max latency/)
         max = substr($0, RSTART, RLENGTH) + 0
@@ -108,18 +124,9 @@ awk -v start="$cold_start" -v end="$cold_end" -v cold="$cold" -v warm="$warm" '
         }
     }
     END {
-        if (reported == 0) {
-            print "FAIL: the background load reported no latency, so a stall could not be seen" > "/dev/stderr"
-            exit 1
-        }
-        if (inside == 0) {
-            print "FAIL: the background load reported no latency while the first large produce ran, so a stall could not be seen" > "/dev/stderr"
-            exit 1
-        }
-        if (n == 0) {
-            print "FAIL: the background load reported no latency outside the first large produce, so there is nothing to compare the first use with" > "/dev/stderr"
-            exit 1
-        }
+        if (reported == 0) die("the background load reported no latency, so a stall could not be seen")
+        if (inside == 0) die("the background load reported no latency while the first large produce ran, so a stall could not be seen")
+        if (n == 0) die("the background load reported no latency outside the first large produce, so there is nothing to compare the first use with")
         for (i = 1; i <= n; i++) {
             for (j = i + 1; j <= n; j++) {
                 if (outside[j] < outside[i]) { t = outside[i]; outside[i] = outside[j]; outside[j] = t }
@@ -128,16 +135,16 @@ awk -v start="$cold_start" -v end="$cold_end" -v cold="$cold" -v warm="$warm" '
         printf "%.0f %.0f %.0f %.0f %.0f\n", cold, warm, cold - warm, outside[int((n + 1) / 2)], during
     }' "$load_file"
 
-"$bin/kafka-topics.sh" --bootstrap-server "$BROKER" --delete --topic "$TOPIC" >/dev/null 2>&1 || true
-"$bin/kafka-topics.sh" --bootstrap-server "$BROKER" --delete --topic "$TOPIC.load" >/dev/null 2>&1 || true
+delete_topic "$TOPIC"
+delete_topic "$TOPIC.load"
 POD_SCRIPT
 }
 
-replicas=$(in_cluster get "deployment/$proxy_deployment" -o jsonpath='{.spec.replicas}') ||
+replicas=$(proxy_deployment_field '{.spec.replicas}') ||
     fail "could not read the replica count of deployment/$proxy_deployment"
 [ "$replicas" = 1 ] ||
     fail "deployment/$proxy_deployment has ${replicas:-no} replicas; the load, the cold produce and the warm produce must reach one pod, so scale it to 1 for the measurement"
-cpu_limit=$(in_cluster get "deployment/$proxy_deployment" -o jsonpath='{.spec.template.spec.containers[0].resources.limits.cpu}')
+cpu_limit=$(proxy_deployment_field '{.spec.template.spec.containers[0].resources.limits.cpu}')
 echo "proxy $context/$namespace/$proxy_deployment, cpu limit ${cpu_limit:-none}, small value $small_bytes bytes, large value $large_bytes bytes, $runs runs"
 echo "each run restarts the proxy, so do not point this at a proxy that serves traffic"
 printf '%s\n' "run cold_large_ms warm_large_ms first_use_ms load_median_max_ms load_max_during_first_use_ms"
