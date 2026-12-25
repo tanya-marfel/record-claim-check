@@ -44,9 +44,9 @@ The filter reads mappings through a `MappingSource` plugin ([ADR 0010](adr/0010-
 
 ### Mapping file
 
-`FileMappingSource` accepts a YAML list of resources, a stream of YAML documents, or a Kubernetes-style object with an `items` list. The file must be a regular file of at most 4 MiB. The source reads it every 5 seconds and reloads when the content changes.
+`FileMappingSource` accepts a YAML list of resources, a stream of YAML documents, or a Kubernetes-style object with an `items` list, such as a `StorageMappingList`. The wrapper's own `kind` is not checked. The file must be a regular file of at most 4 MiB. The source reads it every 5 seconds and reloads when the content changes.
 
-A file is rejected as a whole, and not entry by entry, when it cannot be parsed: malformed YAML, duplicate keys, a `kind` other than `StorageMapping`, or a field of the wrong type, such as a quoted `thresholdBytes`. At startup the proxy then fails to start. On reload it keeps the last good snapshot.
+A file is rejected as a whole, and not entry by entry, when it cannot be parsed: malformed YAML, duplicate keys, an entry whose `kind` is present and is not `StorageMapping`, or a field of the wrong type, such as a quoted `thresholdBytes`. At startup the proxy then fails to start. On reload it keeps the last good snapshot.
 
 ## What is offloaded
 
