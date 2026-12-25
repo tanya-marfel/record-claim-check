@@ -1,6 +1,6 @@
 # Claim-check filter
 
-This document is the reference for the filter's behavior. Tests are written against it. To set the filter up, follow [Set up claim check for a team's topics](guides/set-up-claim-check.md).
+This document is the reference for the filter's behavior. Tests are written against it. To set the filter up, follow [Set up claim check for a team's topics](guides/set-up-claim-check.md). To change its code, also read the [implementation rules](implementation-rules.md).
 
 The filter runs inside a Kroxylicious proxy. Producers and consumers keep their existing clients and serializers. A client that reads the broker directly sees envelopes, not the original values.
 
@@ -8,7 +8,7 @@ Teams own topics. A team that expects large payloads on a topic registers a stor
 
 ## Storage mappings
 
-A storage mapping tells the proxy where the large values of a topic go and which role to use. A team registers it as a `StorageMapping` resource in its own namespace. The filter trusts the namespace that its mapping source reports, so write access to the source must be restricted. The built-in file source takes the namespace from the file.
+A storage mapping tells the proxy where the large values of a topic go and which role to use. It is written as a `StorageMapping` resource that names the namespace of the owning team. No custom resource definition or controller ships, so nothing reads these resources from a Kubernetes cluster. The only mapping source today is the built-in [file source](#mapping-file): to register a mapping, add it to the file that the proxy reads. The filter trusts the namespace that its mapping source reports, so write access to the source must be restricted. The file source takes the namespace from the file.
 
 ```yaml
 apiVersion: claimcheck.example.com/v1alpha1   # placeholder group and version
@@ -163,7 +163,7 @@ A failure covers one partition. The proxy sets the error on it and clears its re
 
 The two codes look different to an application:
 
-- `UNKNOWN_SERVER_ERROR`: the Java consumer logs a warning and fetches again, and the application sees no error. Watch for these in proxy metrics and logs.
+- `UNKNOWN_SERVER_ERROR`: the Java consumer logs a warning and fetches again, and the application sees no error. Watch for these in the proxy logs, where the filter reports each one at `WARN` ([troubleshooting](guides/set-up-claim-check.md#troubleshooting)). No metric shows them: the filter publishes none, and the metrics of Kroxylicious 0.25.0 do not record the error codes in responses.
 - `CORRUPT_MESSAGE`: the Java consumer raises an error to the application.
 
 Never use `INVALID_RECORD`, `REQUEST_TIMED_OUT`, or `KAFKA_STORAGE_ERROR` on fetch. The codes were checked against the Java clients in kafka-clients 4.3.1.
@@ -271,36 +271,6 @@ objectStoreConfig:
   pathStyleAccess: true
   allowPlaintextEndpoint: true
 ```
-
-## Runtime
-
-These rules bind the implementation.
-
-**Interfaces**
-
-- Implement `ProduceRequestFilter` and `FetchResponseFilter`, not the generic request and response interfaces.
-- Rewrite records with `RecordStream` from `kroxylicious-kafka-message-tools`, so batches, headers, control records, and producer fields stay intact.
-- Resolve storage from the mapping snapshot.
-
-**Not blocking**
-
-- Filter methods must not block. Uploads and downloads return `CompletionStage`.
-- Two exceptions are accepted. The first: the first use of a region or topic builds its client or credentials provider on the calling thread. Only callers that need the same region or topic wait for it. The second: if the cleanup executor rejects the close of an evicted resource, the calling thread closes it rather than leak it.
-- Check what an async client does on the calling thread before it reaches its own timed pipeline. Resolve such values first, and bound that wait where the client's timeout does not reach it.
-
-**Resources**
-
-- Create stores and credentials providers on first use and keep them in size-bounded caches.
-- Close them on eviction, away from the filter thread unless the cleanup executor rejects the work, and from `FilterFactory.close`.
-- Group resources whose lifetimes depend on each other, so none is left using a closed one.
-- A cache holds at most its capacity, counting keys still being built. When every slot is being built, refuse a new key retriably.
-- Bound anything that can queue behind a slow dependency, and shed rather than accumulate.
-
-**Logging**
-
-- Log topic, partition, value size, and a short digest prefix.
-- Do not log payloads, full object keys, URLs, credentials, or authorization headers.
-- Redact a failure before handing it back to a dependency that may log it. The AWS SDK logs whatever escapes its background credential refresh, so an assume-role failure is replaced where it is thrown.
 
 ## Filter order
 

@@ -95,19 +95,23 @@ file read by `FileMappingSource`, or a separate optional module implementing
 | `org.apache.kafka:kafka_2.13`                           | `4.3.1`                                           | `testRuntimeOnly`                                                            | Provides the in-VM KRaft Kafka broker for `InVMKafkaCluster` integration tests (`ClaimCheckFilterIntegrationTest`) without Docker                                              |
 | `org.testcontainers:testcontainers`                     | `2.0.5` (transitive via integration test support) | `testImplementation`                                                         | Runs the disposable LocalStack container (`localstack/localstack:4.9`) behind `S3StoreIntegrationTest`; the core module is used directly, with no LocalStack module dependency |
 
-Tests must remain deterministic and must never require production AWS credentials or a personal AWS account. The
-Gradle `test` task removes every `AWS_*` variable from the test environment and points the AWS SDK's
-shared files at a path that does not exist, so a developer's own AWS settings cannot change a result.
-`S3StoreIntegrationTest` targets a disposable LocalStack container with static test credentials and is skipped when no
-Docker daemon is reachable, so `./gradlew check` passes with or without Docker. `DeployScriptsTest` runs the scripts
-under `deploy/` (the overlap check, `up.sh`, `smoke.sh`, and `measure-first-use.sh`) against stand-in `docker`, `kind`,
-`kubectl`, and Kafka commands, so it needs neither Docker nor a cluster, only `sh`, `unzip`, `join`, `sed`, `awk`, and
-`perl`. The longer stand-ins are shell scripts under `src/test/resources/deploy-stubs/`, each checked with `sh -n`; the
-test writes the short ones itself. `KindEnvironmentTest` runs the end-to-end harness's port forwarding and its stopping
-and restoring of LocalStack against a stand-in `kubectl` in the same way. Both are skipped on Windows, where those POSIX
-shell scripts do not run. The classes tagged `kind-e2e` (`io.github.tm.claimcheck.e2e`) need the kind cluster from
-`deploy/kind/up.sh`: `check` leaves them out, and `./gradlew e2eKind` runs only them with the same Kafka clients,
-through `kubectl port-forward` and the private kubeconfig.
+Tests must remain deterministic and must never require production AWS credentials or a personal AWS account.
+
+- **AWS settings:** The Gradle `test` task removes every `AWS_*` variable from the test environment and points the AWS
+  SDK's shared files at a path that does not exist, so a developer's own AWS settings cannot change a result.
+- **LocalStack:** `S3StoreIntegrationTest` targets a disposable LocalStack container with static test credentials and is
+  skipped when no Docker daemon is reachable, so `./gradlew check` passes with or without Docker.
+- **Deploy scripts:** `DeployScriptsTest` runs the scripts under `deploy/` (the overlap check, `up.sh`, `smoke.sh`, and
+  `measure-first-use.sh`) against stand-in `docker`, `kind`, `kubectl`, and Kafka commands, so it needs neither Docker
+  nor a cluster, only `sh`, `unzip`, `join`, `sed`, `awk`, and `perl`. The longer stand-ins are shell scripts under
+  `src/test/resources/deploy-stubs/`, each checked with `sh -n`; the test writes the short ones itself.
+- **End-to-end harness:** `KindEnvironmentTest` runs the harness's port forwarding and its stopping and restoring of
+  LocalStack against a stand-in `kubectl` in the same way.
+- **Windows:** `DeployScriptsTest` and `KindEnvironmentTest` are skipped there, where their POSIX shell scripts do not
+  run.
+- **End-to-end scenarios:** The classes tagged `kind-e2e` (`io.github.tm.claimcheck.e2e`) need the kind cluster from
+  `deploy/kind/up.sh`. `check` leaves them out, and `./gradlew e2eKind` runs only them with the same Kafka clients,
+  through `kubectl port-forward` and the private kubeconfig.
 
 ## Local and Deployment Stack
 

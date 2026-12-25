@@ -39,7 +39,7 @@ nothing. Run it where the proxy will run.
   first; the function refuses to run while one of them is unset or empty.
 
   ```sh
-  k() { kubectl --kubeconfig "${KUBECONFIG_FILE:?set KUBECONFIG_FILE}" --context "${CONTEXT:?set CONTEXT}" --namespace "${NAMESPACE:?set NAMESPACE}" "$@"; }
+  k() { kubectl --kubeconfig "${KUBECONFIG_FILE:?set KUBECONFIG_FILE}" --context "${KUBE_CONTEXT:?set KUBE_CONTEXT}" --namespace "${NAMESPACE:?set NAMESPACE}" "$@"; }
   ```
 - The proxy writes the client-build lines at INFO. Its default logging is WARN for `io.github.tm`, so set
   `KROXYLICIOUS_ROOT_LOG_LEVEL=INFO` on the deployment while you measure, and remove it afterwards:

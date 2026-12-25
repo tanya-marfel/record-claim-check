@@ -4,7 +4,7 @@ Review every pull request against **both** engineering best practices **and** th
 
 ## 1. Requirements and ADR Conformance (Highest Priority)
 
-The authoritative specification is `docs/filter.md` together with `docs/adr/0001` through `docs/adr/0011` and `AGENTS.md`. When flagging a requirement mismatch, cite the specific document or ADR and state the gap between required and implemented behavior.
+The authoritative specification is `docs/filter.md` and `docs/implementation-rules.md` together with `docs/adr/0001` through `docs/adr/0011` and `AGENTS.md`. When flagging a requirement mismatch, cite the specific document or ADR and state the gap between required and implemented behavior.
 
 Check changed code against these non-negotiable requirements:
 

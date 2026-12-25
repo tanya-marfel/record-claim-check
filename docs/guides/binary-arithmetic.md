@@ -140,7 +140,7 @@ character has a code equal to the ID length minus 1 passes the check and loses t
 An array element or a `put` of a single byte needs an explicit cast. The cast keeps the lowest 8 bits:
 
 ```java
-value[ID_LENGTH_OFFSET]=(byte)254;     // stored bits 11111110
+value[ID_LENGTH_OFFSET] = (byte) 254;     // stored bits 11111110
 ```
 
 Use this in tests to write a deliberately bad length byte into an otherwise valid envelope.
@@ -175,15 +175,9 @@ replacement character and gives no error. Use a decoder that reports:
 
 ```java
 StandardCharsets.UTF_8.newDecoder()
-        .
-
-onMalformedInput(CodingErrorAction.REPORT)
-        .
-
-onUnmappableCharacter(CodingErrorAction.REPORT)
-        .
-
-decode(ByteBuffer.wrap(bytes))
+        .onMalformedInput(CodingErrorAction.REPORT)
+        .onUnmappableCharacter(CodingErrorAction.REPORT)
+        .decode(ByteBuffer.wrap(bytes))
 ```
 
 Because the allowed characters (`a-z`, `0-9`, `-`, `.`) are ASCII, the length in characters equals the length in UTF-8
@@ -209,7 +203,7 @@ public ClaimCheckEnvelope {
     sha256 = sha256.clone();           // assigns the parameter; Java stores it in the field
 }
 
-private static void validateSha256(byte[] sha256) { ...}
+private static void validateSha256(byte[] sha256) { ... }
 ```
 
 ## Testing the arithmetic
@@ -229,11 +223,9 @@ Build a bad input by encoding a valid envelope and changing one byte:
 
 ```java
 byte[] value = validEncoded("orders");
-value[ID_LENGTH_OFFSET]=(byte)254;
+value[ID_LENGTH_OFFSET] = (byte) 254;
 
-assertThrows(InvalidEnvelopeException .class, () ->codec.
-
-decode(value));
+assertThrows(InvalidEnvelopeException.class, () -> codec.decode(value));
 ```
 
 Only the changed field can be the cause, and the test follows the layout if it changes.
