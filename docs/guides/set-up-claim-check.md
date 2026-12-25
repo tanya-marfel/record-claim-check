@@ -43,10 +43,12 @@ The proxy's role needs `sts:AssumeRole` and nothing on team buckets. Limit it to
 }
 ```
 
+The `*` in that ARN allows roles in any account. If you know the teams' account IDs, list them instead.
+
 ## 3. Create the team's bucket
 
 1. Create the bucket in the same account as the team's role. The proxy sends that account as the expected bucket owner.
-2. Turn on default encryption. Offloaded values are as confidential as Kafka values, and the filter does not encrypt them.
+2. Block public access, and turn on default encryption. Offloaded values are as confidential as Kafka values, and the filter does not encrypt them. With a customer-managed KMS key, the team's role also needs `kms:GenerateDataKey` and `kms:Decrypt` on that key.
 3. Add a lifecycle rule on the key prefix that expires objects no sooner than the longest retention of the mapped topics. A shorter expiration makes fetch fail for records that are still in the log.
 
 ## 4. Create the team's role
@@ -90,7 +92,9 @@ In the role's trust policy, trust the proxy and require the mapping's external I
 
 ## 5. Register the storage mapping
 
-Add the team's mapping to the file the proxy reads:
+Allow only platform operators, or the controller that admits mappings, to write the file the proxy reads. The file source trusts the `metadata.namespace` written in the file, so `topicOwnership` does not protect against someone who can edit it. Before you add a team's mapping, check that the namespace is the team's own and that the role and bucket belong to that team.
+
+Add the team's mapping to the file:
 
 ```yaml
 - apiVersion: claimcheck.example.com/v1alpha1
@@ -140,7 +144,7 @@ Set the bootstrap address of every producer and consumer that should see origina
 1. Produce a value larger than the threshold (1 MiB by default) through the proxy, and consume it through the proxy. It comes back unchanged. Raise the producer's `max.request.size`, which defaults to 1 MiB, above the size of the value.
 2. List the bucket. It holds one object under `claim-checks/orders.large/`.
 
-If no object appears, search the proxy log for `Rejected storage mapping`. The line gives the reason.
+If no object appears, see [Troubleshooting](#troubleshooting).
 
 ## 9. Review the accepted risks before production
 
@@ -148,3 +152,21 @@ The test suites cannot show what these cost in your deployment ([details](../arc
 
 - **Event-loop stalls:** the first request for a region, or for a role and topic within a region, builds AWS clients on a Netty event loop with no timeout. Measure it under the production CPU limit with the [measurement runbook](measuring-accepted-risks.md).
 - **Client eviction and shutdown:** the proxy caches at most 32 regions and 512 credentials providers per region. Check that this covers your regions and topics, that the pod's termination grace period covers closing the clients, and that every producer and consumer tolerates retriable failures during a restart.
+
+## Troubleshooting
+
+The proxy logs these messages at `WARN`. A store failure logs only its `reason`, not the HTTP status or AWS error code, so use CloudTrail or S3 access logs for those.
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| No object in the bucket, and `Rejected storage mapping` | A field is invalid, the namespace does not own a topic, or the storage ID is used twice | Fix the reason given in the log line |
+| No object in the bucket, and no warning | No `active` mapping covers the topic, or the value is not larger than the threshold | Check `topics`, `state`, and `thresholdBytes`. A large value on an unmapped topic goes to the broker, which applies its own size limit |
+| `Failed to reload storage mappings` | The mapping file is missing or cannot be parsed. The previous mappings stay in use | Fix the [mapping file](../filter.md#mapping-file) |
+| `Conflicting active mappings` | Two `active` mappings cover the topic | Set one to `readOnly` or narrow its topics |
+| `Rejecting produce record exceeding maxValueBytes` | The value is too large | Send smaller values, or raise `maxValueBytes` |
+| `reason=ACCESS_DENIED` | The trust policy, external ID, role permissions, KMS key, or bucket account is wrong. On fetch, also a missing object when the role lacks `s3:ListBucket` | Recheck steps 2 to 4 |
+| `reason=THROTTLED_OR_UNAVAILABLE` or `reason=TIMEOUT` | S3 or STS is throttling, unreachable, or slow, or the proxy's credential queue is full | Check the network path and AWS service health |
+| `reason=NOT_FOUND` | The object was deleted or expired, or the mapping's bucket or `keyPrefix` changed | Check the lifecycle rule and the mapping's history |
+| `Unknown storage id on fetch` | The mapping that wrote the record was removed or renamed | Restore it as `readOnly` |
+| `Storage id does not cover topic on fetch` | The mapping's `topics` changed, or the record was copied from another topic | Restore the topic in the mapping's `topics` |
+| `Downloaded object failed integrity check` or `Malformed claim-check envelope` | The object or the record was altered, or a value that starts with `KRC1` is not an envelope | Inspect the object and who can write to the bucket and topic |

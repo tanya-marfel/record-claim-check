@@ -8,7 +8,7 @@ Teams own topics. A team that expects large payloads on a topic registers a stor
 
 ## Storage mappings
 
-A storage mapping tells the proxy where the large values of a topic go and which role to use. A team registers it as a `StorageMapping` resource in its own namespace.
+A storage mapping tells the proxy where the large values of a topic go and which role to use. A team registers it as a `StorageMapping` resource in its own namespace. The filter trusts the namespace that its mapping source reports, so write access to the source must be restricted. The built-in file source takes the namespace from the file.
 
 ```yaml
 apiVersion: claimcheck.example.com/v1alpha1   # placeholder group and version
@@ -179,7 +179,7 @@ Error messages do not include payloads, object keys, or credentials. The filter 
 
 ## Retention
 
-The filter does not delete objects. The team that owns a mapping's bucket owns its lifecycle rule. Expiration must be at least as long as the longest retention of the mapping's topics, applied to the mapping's `keyPrefix`. Topic compaction and retention delete the envelope from the log and leave the object in place.
+The filter does not delete objects, including those uploaded for a produce request that later failed. The team that owns a mapping's bucket owns its lifecycle rule. Expiration must be at least as long as the longest retention of the mapping's topics, applied to the mapping's `keyPrefix`. Topic compaction and retention delete the envelope from the log and leave the object in place.
 
 Offloaded values have the same confidentiality requirements as Kafka values. Use bucket default encryption. The filter does not encrypt or decrypt payloads itself.
 
