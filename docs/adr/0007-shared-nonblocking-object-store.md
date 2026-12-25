@@ -56,5 +56,6 @@ filter maps to error codes.
 One store serves all targets. It caches AWS clients per region and credentials providers per session, and closes them on
 eviction or shutdown. Removing a mapping closes nothing.
 
-One exception to non-blocking filter methods is accepted: the first use of a region or topic builds its client or
-credentials provider on the calling thread.
+Two exceptions to non-blocking filter methods are accepted. The first use of a region or topic builds its client or
+credentials provider on the calling thread. If the cleanup executor rejects the close of an evicted resource, the calling
+thread closes it.

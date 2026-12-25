@@ -304,8 +304,9 @@ without the other.
   an SDK client closes every closeable value in its configuration.
 - **First use.** The first use of a region or topic builds its client or provider on the calling thread, which reads the
   shared configuration profile from disk and starts an HTTP client. The build runs outside the cache's lock, so only
-  requests for the same key wait, and they share it. Every later request is a cache hit. This is the only place a filter
-  thread can block ([accepted risk](#event-loop-stalls)).
+  requests for the same key wait, and they share it. Every later request is a cache hit. A filter thread can block
+  here ([accepted risk](#event-loop-stalls)) and when the cleanup executor rejects the close of an evicted entry
+  ([accepted risk](#client-eviction-and-shutdown)).
 - **Cache bound.** A cache holds at most its capacity, counting keys still being built. A key being built is never
   evicted. When every slot is being built, a new key is refused retriably.
 - **Call limits.** Each S3 and STS call is limited to 30 s in total, 10 s per attempt, and 3 attempts.
