@@ -13,6 +13,7 @@ import java.io.StringWriter;
 import java.io.UncheckedIOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -23,6 +24,7 @@ import java.util.Map;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -74,7 +76,8 @@ class S3SdkEndpointSettingsTest {
             "aws.endpointUrlSts",
             "aws.webIdentityTokenFile",
             "aws.roleArn",
-            "aws.region");
+            "aws.region",
+            "aws.disableEc2Metadata");
 
     private static final int ACCEPTED = 0;
     private static final int REJECTED = 3;
@@ -185,6 +188,39 @@ class S3SdkEndpointSettingsTest {
                     () -> identity.resolveIdentity(ResolveIdentityRequest.builder().build()).join());
 
             assertTrue(requests.get() > 0, "the assume-role call must reach the allowed endpoint");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void theDefaultCredentialChainRecoversOnceAPlaintextSettingIsCorrected() throws IOException {
+        var plaintextRequests = new AtomicInteger();
+        var tlsConnections = new AtomicInteger();
+        var now = new AtomicLong();
+        var server = stsServerCounting(plaintextRequests);
+        try (var tlsPort = new ServerSocket(0, 8, InetAddress.getLoopbackAddress())) {
+            countConnections(tlsPort, tlsConnections);
+            System.setProperty("aws.webIdentityTokenFile",
+                    Files.writeString(directory.resolve("token"), "example-token").toString());
+            System.setProperty("aws.roleArn", TestTargets.ORDERS_ROLE_ARN);
+            System.setProperty("aws.region", TestTargets.ORDERS_REGION);
+            System.setProperty("aws.disableEc2Metadata", "true");
+            clients = S3Clients.withDefaultChain(
+                    new S3ObjectStoreConfig("https://localhost:1", true, false), now::get);
+            var credentials = clients.credentialsFor(TestTargets.ORDERS);
+            writeStsEndpoint("http://localhost:" + server.getAddress().getPort());
+
+            assertThrows(CompletionException.class,
+                    () -> credentials.resolveIdentity(ResolveIdentityRequest.builder().build()).join());
+            writeStsEndpoint("https://localhost:" + tlsPort.getLocalPort());
+            now.addAndGet(SdkEndpointPolicy.REJECTION_BACKOFF.toNanos());
+            assertThrows(CompletionException.class,
+                    () -> credentials.resolveIdentity(ResolveIdentityRequest.builder().build()).join());
+
+            assertEquals(0, plaintextRequests.get(), "the web identity token must not be sent in plaintext");
+            assertTrue(tlsConnections.get() > 0,
+                    "a client the chain built from the rejected setting must not outlive the correction");
         } finally {
             server.stop(0);
         }
@@ -363,6 +399,25 @@ class S3SdkEndpointSettingsTest {
         var remembered = assertThrows(IllegalStateException.class, () -> clients.clientFor(TestTargets.ORDERS));
 
         assertNamesTheOptInAndNotTheEndpoint(remembered);
+    }
+
+    private void writeStsEndpoint(String endpoint) {
+        writeConfigFile("[default]\nservices = local\n[services local]\nsts =\n  endpoint_url = "
+                + endpoint + "\n");
+    }
+
+    private static void countConnections(ServerSocket socket, AtomicInteger connections) {
+        var acceptor = new Thread(() -> {
+            while (!socket.isClosed()) {
+                try (var accepted = socket.accept()) {
+                    connections.incrementAndGet();
+                } catch (IOException e) {
+                    return;
+                }
+            }
+        });
+        acceptor.setDaemon(true);
+        acceptor.start();
     }
 
     private static HttpServer stsServerCounting(AtomicInteger requests) throws IOException {

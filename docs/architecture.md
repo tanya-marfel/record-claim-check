@@ -238,7 +238,7 @@ objects; the other partitions in the response are still restored.
 | `io.github.tm.claimcheck.envelope` | Big-endian `KRC1` binary envelope encoding, decoding, and structural validation (zero Kafka or S3 dependencies)                                                   | `ClaimCheckEnvelope`, `EnvelopeCodec`, `InvalidEnvelopeException`                                                                                                                                                                                                                              | Implemented and unit tested                                                          |
 | `io.github.tm.claimcheck.spi`      | Kubernetes-free plugin contracts for external extensions, marked unstable                                                                                          | `MappingSourceFactory`, `MappingSource`, `MappingChangeListener`, `RawStorageMapping`, `MappingSourceException`, `ObjectStoreFactory`, `ObjectStore`, `StorageTarget`, `ObjectStoreException` (with `ObjectStoreException.Reason`)                                                             | Implemented and unit tested                                                          |
 | `io.github.tm.claimcheck.mapping`  | Mapping validation, glob matching, topic ownership, immutable snapshots, lock-free resolver, and YAML file plugin                                                 | `StorageMapping`, `MappingState`, `TopicMatcher`, `TopicOwnership`, `MappingSnapshot`, `ProduceResolution`, `FetchResolution`, `StorageResolver`, `FileMappingSource`, `FileMappingSourceConfig`                                                                                               | Implemented and unit tested                                                          |
-| `io.github.tm.claimcheck.store`    | Object store implementations behind `ObjectStoreFactory`, plus the AWS clients, assumed-role credentials, bounded streaming, and failure classification they need | `S3ObjectStore`, `S3ObjectStoreConfig`, plus package-private `S3Store`, `S3ClientSupplier`, `S3Clients`, `SdkEndpointPolicy`, `AsyncCredentialsProvider`, `RedactingStsClient`, `BoundedBytesTransformer`, `BoundedDownload`, `S3Failures`, `BoundedResourceCache`; `ProxyIdentityTransportGuard` (public for the SDK to instantiate); `InMemoryObjectStore`, `InMemoryObjectStoreConfig` (under `src/test` only) | Implemented; unit tested and round-tripped against a disposable LocalStack container |
+| `io.github.tm.claimcheck.store`    | Object store implementations behind `ObjectStoreFactory`, plus the AWS clients, assumed-role credentials, bounded streaming, and failure classification they need | `S3ObjectStore`, `S3ObjectStoreConfig`, plus package-private `S3Store`, `S3ClientSupplier`, `S3Clients`, `SdkEndpointPolicy`, `ProxyIdentity`, `AsyncCredentialsProvider`, `RedactingStsClient`, `BoundedBytesTransformer`, `BoundedDownload`, `S3Failures`, `BoundedResourceCache`; `ProxyIdentityTransportGuard` (public for the SDK to instantiate); `InMemoryObjectStore`, `InMemoryObjectStoreConfig` (under `src/test` only) | Implemented; unit tested and round-tripped against a disposable LocalStack container |
 | `io.github.tm.claimcheck`          | Kroxylicious filter factory, configuration, and non-blocking produce/fetch protocol filter                                                                        | `ClaimCheck` (`FilterFactory`), `ClaimCheckConfig`, `ClaimCheckFilter` (`ProduceRequestFilter`, `FetchResponseFilter`), plus package-private `ProduceOffloader`, `FetchRestorer`, `RecordValueRewriter`, `ClaimCheckSupport`                                                                   | Implemented; unit and in-VM Kafka integration tested                                 |
 
 ## Plugin and Extension Architecture
@@ -303,8 +303,8 @@ without the other.
 
 - **Per-request signing.** Credentials are attached to each request rather than to a client, so another mapping does not
   add a connection pool.
-- **Shared proxy identity.** It is wrapped in a non-closing delegate before it reaches a client builder, because closing
-  an SDK client closes every closeable value in its configuration.
+- **Shared proxy identity.** `ProxyIdentity` wraps it before it reaches a client builder and is not closeable, because
+  closing an SDK client closes every closeable value in its configuration.
 - **First use.** The first use of a region or topic builds its client or provider on the calling thread, which reads the
   shared configuration profile from disk and starts an HTTP client. The build runs outside the cache's lock, so only
   requests for the same key wait, and they share it. Every later request is a cache hit. A filter thread can block
@@ -318,7 +318,9 @@ without the other.
   building a client.
 - **Credential chain.** The default credential chain builds its own clients on first use and does not expose them.
   `ProxyIdentityTransportGuard`, an SDK global `ExecutionInterceptor`, applies the same rule to each request at send
-  time, and only on a thread that is resolving the proxy identity.
+  time, and only on a thread that is resolving the proxy identity. The chain keeps the clients it built, so
+  `ProxyIdentity` replaces a chain that had a request refused once the 30 s have passed, and closes the old one when no
+  resolution is using it.
 
 ### Credential resolution
 

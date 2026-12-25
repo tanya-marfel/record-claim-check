@@ -11,11 +11,12 @@ import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import software.amazon.awssdk.auth.credentials.AwsCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.awscore.client.builder.AwsClientBuilder;
@@ -30,7 +31,6 @@ import software.amazon.awssdk.services.sts.StsClient;
 import software.amazon.awssdk.services.sts.StsClientBuilder;
 import software.amazon.awssdk.services.sts.auth.StsAssumeRoleCredentialsProvider;
 import software.amazon.awssdk.services.sts.model.AssumeRoleRequest;
-import software.amazon.awssdk.utils.SdkAutoCloseable;
 
 import io.github.tm.claimcheck.spi.StorageTarget;
 
@@ -121,21 +121,19 @@ final class S3Clients implements S3ClientSupplier {
 
     private final S3ObjectStoreConfig config;
     private final SdkEndpointPolicy endpoints;
-    private final AwsCredentialsProvider proxyIdentity;
-    private final boolean ownsProxyIdentity;
-    private final AwsCredentialsProvider sharedProxyIdentity;
+    private final ProxyIdentity proxyIdentity;
     private final ExecutorService credentialsExecutor;
     private final ExecutorService cleanupExecutor;
     private final int maxProvidersPerRegion;
     private final BoundedResourceCache<String, RegionResources> regions;
 
     S3Clients(S3ObjectStoreConfig config) {
-        this(config, DefaultCredentialsProvider.builder().build(), true,
+        this(config, S3Clients::defaultChain, true, System::nanoTime,
                 MAX_REGIONS, MAX_CREDENTIALS_PROVIDERS_PER_REGION);
     }
 
     S3Clients(S3ObjectStoreConfig config, AwsCredentialsProvider proxyIdentity) {
-        this(config, proxyIdentity, false, MAX_REGIONS, MAX_CREDENTIALS_PROVIDERS_PER_REGION);
+        this(config, proxyIdentity, MAX_REGIONS, MAX_CREDENTIALS_PROVIDERS_PER_REGION);
     }
 
     /**
@@ -148,21 +146,29 @@ final class S3Clients implements S3ClientSupplier {
             int maxRegions,
             int maxProvidersPerRegion
     ) {
-        this(config, proxyIdentity, false, maxRegions, maxProvidersPerRegion);
+        this(config, supplying(proxyIdentity), false, System::nanoTime, maxRegions, maxProvidersPerRegion);
+    }
+
+    /**
+     * Uses the default credential chain, as production does, and takes the clock so that a test can
+     * watch a rejection's backoff elapse.
+     */
+    static S3Clients withDefaultChain(S3ObjectStoreConfig config, LongSupplier nanoTime) {
+        return new S3Clients(config, S3Clients::defaultChain, true, nanoTime,
+                MAX_REGIONS, MAX_CREDENTIALS_PROVIDERS_PER_REGION);
     }
 
     private S3Clients(
             S3ObjectStoreConfig config,
-            AwsCredentialsProvider proxyIdentity,
-            boolean ownsProxyIdentity,
+            Supplier<AwsCredentialsProvider> identity,
+            boolean ownsIdentity,
+            LongSupplier nanoTime,
             int maxRegions,
             int maxProvidersPerRegion
     ) {
         this.config = Objects.requireNonNull(config, "config");
-        this.proxyIdentity = Objects.requireNonNull(proxyIdentity, "proxyIdentity");
-        this.ownsProxyIdentity = ownsProxyIdentity;
-        this.endpoints = new SdkEndpointPolicy(config.allowPlaintextEndpoint());
-        this.sharedProxyIdentity = new SharedCredentialsProvider(proxyIdentity, endpoints);
+        this.endpoints = new SdkEndpointPolicy(config.allowPlaintextEndpoint(), nanoTime);
+        this.proxyIdentity = new ProxyIdentity(identity, ownsIdentity, endpoints, nanoTime);
         if (verifyEndpointsAtStartup()) {
             LOGGER.warn("S3 or STS traffic uses plaintext HTTP because allowPlaintextEndpoint is true. "
                     + "This is supported for local MinIO or LocalStack only; production requires TLS.");
@@ -199,7 +205,16 @@ final class S3Clients implements S3ClientSupplier {
         regions.close();
         finishQueuedCleanups();
         stopCredentialResolution();
-        closeProxyIdentityIfOwned();
+        proxyIdentity.dispose();
+    }
+
+    private static AwsCredentialsProvider defaultChain() {
+        return DefaultCredentialsProvider.builder().build();
+    }
+
+    private static Supplier<AwsCredentialsProvider> supplying(AwsCredentialsProvider identity) {
+        Objects.requireNonNull(identity, "proxyIdentity");
+        return () -> identity;
     }
 
     /**
@@ -277,7 +292,7 @@ final class S3Clients implements S3ClientSupplier {
      */
     private <B extends AwsClientBuilder<B, ?>> B configured(B builder, String region) {
         return builder.region(Region.of(region))
-                .credentialsProvider(sharedProxyIdentity)
+                .credentialsProvider(proxyIdentity)
                 .overrideConfiguration(overrideConfiguration());
     }
 
@@ -305,12 +320,6 @@ final class S3Clients implements S3ClientSupplier {
     private void stopCredentialResolution() {
         credentialsExecutor.shutdownNow();
         BoundedExecutors.awaitTermination(credentialsExecutor, "Credentials", SHUTDOWN_TIMEOUT);
-    }
-
-    private void closeProxyIdentityIfOwned() {
-        if (ownsProxyIdentity && proxyIdentity instanceof SdkAutoCloseable closeable) {
-            closeable.close();
-        }
     }
 
     /**
@@ -387,33 +396,6 @@ final class S3Clients implements S3ClientSupplier {
         @Override
         public String toString() {
             return "SessionKey[session=" + roleSessionName + "]";
-        }
-    }
-
-    /**
-     * Hands the proxy identity to a client without handing over its lifetime.
-     *
-     * <p>Closing an SDK client closes every closeable value in its configuration, the credentials
-     * provider included. The same provider backs every regional client here, so passing it
-     * directly would let one evicted client close the identity the surviving clients still sign
-     * with, and a workload-identity provider could no longer refresh. This wrapper is not
-     * closeable, so the SDK leaves it alone and {@link S3Clients#close()} closes the real provider
-     * once, after every client that used it has stopped.
-     *
-     * <p>It also resolves under {@link ProxyIdentityTransportGuard}, so that whatever the delegate
-     * sends to obtain the identity follows {@code endpoints}.
-     */
-    private record SharedCredentialsProvider(AwsCredentialsProvider delegate, SdkEndpointPolicy endpoints)
-            implements AwsCredentialsProvider {
-
-        @Override
-        public AwsCredentials resolveCredentials() {
-            return ProxyIdentityTransportGuard.during(endpoints, delegate::resolveCredentials);
-        }
-
-        @Override
-        public String toString() {
-            return "SharedCredentialsProvider";
         }
     }
 }

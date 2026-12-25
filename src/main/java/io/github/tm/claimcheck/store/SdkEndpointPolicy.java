@@ -52,8 +52,8 @@ final class SdkEndpointPolicy {
     private final Consumer<String> reporter;
     private final AtomicReference<Rejection> lastRejection = new AtomicReference<>();
 
-    SdkEndpointPolicy(boolean allowPlaintext) {
-        this(allowPlaintext, System::nanoTime, LOGGER::error);
+    SdkEndpointPolicy(boolean allowPlaintext, LongSupplier nanoTime) {
+        this(allowPlaintext, nanoTime, LOGGER::error);
     }
 
     /** Takes the clock and the report so that a test can watch the backoff elapse. */

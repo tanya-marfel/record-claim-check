@@ -7,6 +7,7 @@
 
 package io.github.tm.claimcheck.store;
 
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import software.amazon.awssdk.core.interceptor.Context;
@@ -26,11 +27,12 @@ import software.amazon.awssdk.core.interceptor.ExecutionInterceptor;
  */
 public final class ProxyIdentityTransportGuard implements ExecutionInterceptor {
 
-    private static final ThreadLocal<SdkEndpointPolicy> RESOLVING = new ThreadLocal<>();
+    private static final ThreadLocal<Consumer<String>> RESOLVING = new ThreadLocal<>();
 
-    static <T> T during(SdkEndpointPolicy policy, Supplier<T> resolution) {
+    /** Runs {@code resolution}, handing {@code protocolCheck} the protocol of each request it sends. */
+    static <T> T during(Consumer<String> protocolCheck, Supplier<T> resolution) {
         var outer = RESOLVING.get();
-        RESOLVING.set(policy);
+        RESOLVING.set(protocolCheck);
         try {
             return resolution.get();
         } finally {
@@ -42,11 +44,16 @@ public final class ProxyIdentityTransportGuard implements ExecutionInterceptor {
         }
     }
 
+    /** Applies the check of the resolution this thread is inside, if it is inside one. */
+    static void check(String protocol) {
+        var protocolCheck = RESOLVING.get();
+        if (protocolCheck != null) {
+            protocolCheck.accept(protocol);
+        }
+    }
+
     @Override
     public void beforeTransmission(Context.BeforeTransmission context, ExecutionAttributes executionAttributes) {
-        var policy = RESOLVING.get();
-        if (policy != null) {
-            policy.requireAllowedRequest(context.httpRequest().protocol());
-        }
+        check(context.httpRequest().protocol());
     }
 }

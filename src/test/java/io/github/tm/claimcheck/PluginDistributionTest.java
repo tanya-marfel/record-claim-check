@@ -75,15 +75,16 @@ class PluginDistributionTest {
 
     @ParameterizedTest
     @ValueSource(strings = {
-            "io.kroxylicious.proxy.filter.FilterFactory",
-            "io.github.tm.claimcheck.spi.MappingSourceFactory",
-            "io.github.tm.claimcheck.spi.ObjectStoreFactory"
+            "META-INF/services/io.kroxylicious.proxy.filter.FilterFactory",
+            "META-INF/services/io.github.tm.claimcheck.spi.MappingSourceFactory",
+            "META-INF/services/io.github.tm.claimcheck.spi.ObjectStoreFactory",
+            "software/amazon/awssdk/global/handlers/execution.interceptors"
     })
-    void everyServiceRegistrationNamesAClassThePluginJarContains(String service) throws IOException {
+    void everyRegistrationNamesAClassThePluginJarContains(String registrationPath) throws IOException {
         try (var jar = new JarFile(directory.resolve(PLUGIN_JAR).toFile())) {
-            var registration = jar.getEntry("META-INF/services/" + service);
-            assertNotNull(registration,
-                    service + " must be registered in the plugin JAR or the proxy cannot discover it");
+            var registration = jar.getEntry(registrationPath);
+            assertNotNull(registration, registrationPath + " must be in the plugin JAR, or the proxy cannot "
+                    + "discover a plugin and the AWS SDK does not load the guard against plaintext requests");
 
             var implementations = new String(jar.getInputStream(registration).readAllBytes(), UTF_8)
                     .lines()
@@ -91,10 +92,10 @@ class PluginDistributionTest {
                     .filter(line -> !line.isEmpty() && !line.startsWith("#"))
                     .toList();
 
-            assertFalse(implementations.isEmpty(), service + " must name at least one implementation");
+            assertFalse(implementations.isEmpty(), registrationPath + " must name at least one implementation");
             for (var implementation : implementations) {
                 assertNotNull(jar.getEntry(implementation.replace('.', '/') + ".class"),
-                        implementation + " is registered for " + service + " but is not in the plugin JAR");
+                        implementation + " is registered in " + registrationPath + " but is not in the plugin JAR");
             }
         }
     }
