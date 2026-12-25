@@ -226,7 +226,7 @@ An unknown implementation name fails proxy startup and lists the known names.
 
 | Field | Required | Default | Purpose |
 | --- | --- | --- | --- |
-| `endpointOverride` | no | | HTTP(S) endpoint for MinIO or LocalStack. Test and development only |
+| `endpointOverride` | no | | HTTP(S) endpoint for MinIO or LocalStack, used for both S3 and STS. Test and development only |
 | `pathStyleAccess` | no | `false` | Path-style addressing for that endpoint. Test and development only |
 | `allowPlaintextEndpoint` | no | `false` | Accept an `http` `endpointOverride`. Local testing only |
 
@@ -247,13 +247,13 @@ Proxy startup fails on:
 
 - The proxy assumes each mapping's role using its own identity, from the default AWS credential chain or a workload identity. It never uses its own identity on team buckets.
 - Production S3 connections require TLS with certificate verification. Proxy startup fails on an `http` `endpointOverride` unless `allowPlaintextEndpoint` is `true`. Set it only for local testing; the proxy then logs a warning.
-- That check covers `endpointOverride` only. With it unset, the AWS SDK still takes an endpoint, including an `http` one, from the `AWS_ENDPOINT_URL_S3` and `AWS_ENDPOINT_URL_STS` environment variables, the `aws.endpointUrlS3` and `aws.endpointUrlSts` system properties, or `endpoint_url` in the shared AWS configuration file. Leave these unset in production.
+- That check covers `endpointOverride` only. With it unset, the AWS SDK still takes an endpoint, including an `http` one, from the `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_S3`, and `AWS_ENDPOINT_URL_STS` environment variables, the `aws.endpointUrl`, `aws.endpointUrlS3`, and `aws.endpointUrlSts` system properties, or `endpoint_url` in the shared AWS configuration file. Leave these unset in production.
 
 ### Upgrading a configuration with an `http` endpoint
 
 Earlier versions accepted an `http` `endpointOverride` and only logged a warning. Such a configuration now fails proxy startup. Before you upgrade:
 
-- In production, use an `https` endpoint, or remove `endpointOverride` to connect to AWS.
+- In production, remove `endpointOverride` to connect to AWS. Do not replace it with an `https` S3 endpoint: the override applies to STS too, so `sts:AssumeRole` requests would go to that endpoint and offloads would fail.
 - For local testing with MinIO or LocalStack over `http`, opt in. Add the setting when you upgrade the plugin, and remove it if you roll back: earlier versions fail to start on a setting they do not know.
 
 ```yaml

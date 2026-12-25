@@ -43,9 +43,9 @@ public record S3ObjectStoreConfig(
         if (endpointOverride != null) {
             validateEndpoint(endpointOverride);
             if (!allowPlaintextEndpoint && isPlaintext(endpointOverride)) {
-                throw new IllegalArgumentException("endpointOverride must use https: "
-                        + "plaintext http is allowed only for local testing, "
-                        + "by setting allowPlaintextEndpoint to true");
+                throw new IllegalArgumentException("endpointOverride must not use plaintext http: "
+                        + "remove it to connect to AWS, or, for local testing only, "
+                        + "set allowPlaintextEndpoint to true");
             }
         }
     }
