@@ -74,39 +74,34 @@ class SdkEndpointPolicyTest {
     }
 
     @Test
-    void aRejectionIsReportedOnceAndRepeatedWithoutBuildingUntilTheBackoffEnds() {
-        var builds = new AtomicInteger();
+    void aRejectionIsReportedOncePerBackoff() {
         var client = new FakeClient(() -> PLAINTEXT);
-        Supplier<FakeClient> build = () -> {
-            builds.incrementAndGet();
-            return client;
-        };
         var first = assertThrows(IllegalStateException.class,
-                () -> policy.build(SdkEndpointPolicy.Service.STS, build));
+                () -> policy.build(SdkEndpointPolicy.Service.STS, () -> client));
         now.addAndGet(SdkEndpointPolicy.REJECTION_BACKOFF.toNanos() - 1);
-
-        var repeated = assertThrows(IllegalStateException.class,
-                () -> policy.build(SdkEndpointPolicy.Service.S3, build));
-
-        assertEquals(1, builds.get());
-        assertEquals(1, client.closes.get());
-        assertEquals(first.getMessage(), repeated.getMessage());
+        assertThrows(IllegalStateException.class,
+                () -> policy.build(SdkEndpointPolicy.Service.STS, () -> client));
         assertEquals(List.of(first.getMessage()), reports);
+        now.addAndGet(1);
+
+        assertThrows(IllegalStateException.class,
+                () -> policy.build(SdkEndpointPolicy.Service.STS, () -> client));
+
+        assertEquals(2, reports.size());
+        assertEquals(3, client.closes.get());
         assertTrue(first.getMessage().contains("AWS_ENDPOINT_URL_STS"), "the operator must learn where to look");
         assertFalse(first.getMessage().contains("example.invalid"), "the endpoint must not reach a log");
     }
 
     @Test
-    void correctedSettingsAreUsedOnceTheBackoffEnds() {
-        assertThrows(IllegalStateException.class,
-                () -> policy.build(SdkEndpointPolicy.Service.S3, () -> new FakeClient(() -> PLAINTEXT)));
-        now.addAndGet(SdkEndpointPolicy.REJECTION_BACKOFF.toNanos());
-        var corrected = new FakeClient(() -> TLS);
+    void aBuildIsJudgedByItsOwnEndpointHoweverRecentTheLastRejection() {
+        assertThrows(IllegalStateException.class, () -> policy.requireAllowedRequest("http"));
+        var usable = new FakeClient(() -> TLS);
 
-        var built = policy.build(SdkEndpointPolicy.Service.S3, () -> corrected);
+        var built = policy.build(SdkEndpointPolicy.Service.S3, () -> usable);
 
-        assertSame(corrected, built);
-        assertEquals(0, corrected.closes.get());
+        assertSame(usable, built);
+        assertEquals(0, usable.closes.get());
     }
 
     @Test

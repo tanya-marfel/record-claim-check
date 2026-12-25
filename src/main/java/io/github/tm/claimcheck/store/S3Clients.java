@@ -24,6 +24,7 @@ import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration;
 import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
 import software.amazon.awssdk.identity.spi.AwsCredentialsIdentity;
 import software.amazon.awssdk.identity.spi.IdentityProvider;
+import software.amazon.awssdk.profiles.ProfileFile;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.S3Configuration;
@@ -31,6 +32,7 @@ import software.amazon.awssdk.services.sts.StsClient;
 import software.amazon.awssdk.services.sts.StsClientBuilder;
 import software.amazon.awssdk.services.sts.auth.StsAssumeRoleCredentialsProvider;
 import software.amazon.awssdk.services.sts.model.AssumeRoleRequest;
+import software.amazon.awssdk.utils.Lazy;
 
 import io.github.tm.claimcheck.spi.StorageTarget;
 
@@ -120,6 +122,7 @@ final class S3Clients implements S3ClientSupplier {
     private static final char SESSION_NAME_REPLACEMENT = '-';
 
     private final S3ObjectStoreConfig config;
+    private final Lazy<ProfileFile> startupProfile = new Lazy<>(ProfileFile::defaultProfileFile);
     private final SdkEndpointPolicy endpoints;
     private final ProxyIdentity proxyIdentity;
     private final ExecutorService credentialsExecutor;
@@ -235,16 +238,7 @@ final class S3Clients implements S3ClientSupplier {
     }
 
     private RegionResources regionFor(StorageTarget target) {
-        return regions.get(target.region(), this::buildRegion, this::requireBuildableClients);
-    }
-
-    /**
-     * Builds and discards the clients of {@code region}, so that a region whose endpoints are
-     * refused is refused before another region's clients are evicted to make room for it.
-     */
-    private void requireBuildableClients(String region) {
-        buildS3Client(region).close();
-        buildStsClient(region).close();
+        return regions.get(target.region(), this::buildRegion);
     }
 
     private RegionResources buildRegion(String region) {
@@ -296,8 +290,9 @@ final class S3Clients implements S3ClientSupplier {
     }
 
     /**
-     * Applies what every client here shares: the region, the proxy identity, and the timeouts and
-     * retry limit.
+     * Applies what every client here shares: the region, the proxy identity, the timeouts and retry
+     * limit, and the shared AWS files as the startup check read them, so that editing them cannot
+     * give a later region an endpoint that was never checked.
      */
     private <B extends AwsClientBuilder<B, ?>> B configured(B builder, String region) {
         return builder.region(Region.of(region))
@@ -315,6 +310,7 @@ final class S3Clients implements S3ClientSupplier {
 
     private ClientOverrideConfiguration overrideConfiguration() {
         return ClientOverrideConfiguration.builder()
+                .defaultProfileFileSupplier(startupProfile::getValue)
                 .apiCallTimeout(API_CALL_TIMEOUT)
                 .apiCallAttemptTimeout(API_CALL_ATTEMPT_TIMEOUT)
                 .retryStrategy(retry -> retry.maxAttempts(MAX_ATTEMPTS))

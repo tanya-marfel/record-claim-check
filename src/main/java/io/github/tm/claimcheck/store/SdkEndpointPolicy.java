@@ -24,18 +24,16 @@ import software.amazon.awssdk.awscore.AwsClient;
  * client, so it includes the ones the SDK takes from environment variables, system properties, and
  * the shared configuration file.
  *
- * <p>A rejection is remembered for {@link #REJECTION_BACKOFF} and repeated without building
- * anything, because building reads the shared configuration file and starts an HTTP client, on a
- * filter thread for the first use of a region. One rejection stands for both services: a region
- * needs both clients. Corrected settings are picked up by the first build after the backoff.
- * Failures that arrive together are reported once.
+ * <p>A rejection is reported at most once in each {@link #REJECTION_BACKOFF}, so that requests
+ * which keep failing do not flood the log. It does not stop later builds, each of which is judged
+ * by the endpoint resolved for it.
  *
  * <p>Neither the failure nor the report repeats the endpoint or attaches the SDK's exception,
  * which quotes an endpoint it cannot parse.
  */
 final class SdkEndpointPolicy {
 
-    /** How long a rejection is repeated before the settings are read again. */
+    /** How long one report stands, and how long a refused credential chain is kept. */
     static final Duration REJECTION_BACKOFF = Duration.ofSeconds(30);
 
     private static final Logger LOGGER = LoggerFactory.getLogger(SdkEndpointPolicy.class);
@@ -50,7 +48,7 @@ final class SdkEndpointPolicy {
     private final boolean allowPlaintext;
     private final LongSupplier nanoTime;
     private final Consumer<String> reporter;
-    private final AtomicReference<Rejection> lastRejection = new AtomicReference<>();
+    private final AtomicReference<Report> lastReport = new AtomicReference<>();
 
     SdkEndpointPolicy(boolean allowPlaintext, LongSupplier nanoTime) {
         this(allowPlaintext, nanoTime, LOGGER::error);
@@ -66,14 +64,9 @@ final class SdkEndpointPolicy {
     /**
      * Returns the client that {@code build} creates, if the endpoint resolved for it may be used.
      *
-     * @throws IllegalStateException if it may not, if the client cannot be built, or if a build was
-     *                               rejected within the last {@link #REJECTION_BACKOFF}
+     * @throws IllegalStateException if it may not, or if the client cannot be built
      */
     <C extends AwsClient> C build(Service service, Supplier<C> build) {
-        var recent = lastRejection.get();
-        if (recent != null && recent.standsAt(nanoTime.getAsLong())) {
-            throw new IllegalStateException(recent.reason());
-        }
         C client = null;
         String reason;
         try {
@@ -106,8 +99,8 @@ final class SdkEndpointPolicy {
     }
 
     private IllegalStateException rejected(String reason) {
-        var fresh = new Rejection(reason, nanoTime.getAsLong());
-        var standing = lastRejection.updateAndGet(
+        var fresh = new Report(nanoTime.getAsLong());
+        var standing = lastReport.updateAndGet(
                 previous -> previous != null && previous.standsAt(fresh.atNanos()) ? previous : fresh);
         if (standing == fresh) {
             reporter.accept(reason);
@@ -172,7 +165,7 @@ final class SdkEndpointPolicy {
         }
     }
 
-    private record Rejection(String reason, long atNanos) {
+    private record Report(long atNanos) {
 
         private boolean standsAt(long nowNanos) {
             return nowNanos - atNanos < REJECTION_BACKOFF.toNanos();

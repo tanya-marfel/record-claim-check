@@ -305,18 +305,17 @@ without the other.
   add a connection pool.
 - **Shared proxy identity.** `ProxyIdentity` wraps it before it reaches a client builder and is not closeable, because
   closing an SDK client closes every closeable value in its configuration.
-- **First use.** The first use of a region or topic builds its client or provider on the calling thread, which reads the
-  shared configuration profile from disk and starts an HTTP client. The build runs outside the cache's lock, so only
-  requests for the same key wait, and they share it. Every later request is a cache hit. A filter thread can block
+- **First use.** The first use of a region or topic builds its client or provider on the calling thread, which starts an
+  HTTP client. The build runs outside the cache's lock, so only requests for the same key wait, and they share it. Every later request is a cache hit. A filter thread can block
   here ([accepted risk](#event-loop-stalls)) and when the cleanup executor rejects the close of an evicted entry
   ([accepted risk](#client-eviction-and-shutdown)).
 - **Cache bound.** A cache holds at most its capacity, counting keys still being built. A key being built is never
-  evicted. When every slot is being built, a new key is refused retriably. Before a new region evicts another, its
-  clients are built once and discarded, so a region whose endpoints are refused evicts nothing.
+  evicted. When every slot is being built, a new key is refused retriably.
 - **Call limits.** Each S3 and STS call is limited to 30 s in total, 10 s per attempt, and 3 attempts.
 - **Transport.** `SdkEndpointPolicy` reads the endpoint that the SDK resolved for each client and keeps no client with
-  a plaintext one unless `allowPlaintextEndpoint` is set. A rejection is logged once and repeated for 30 s without
-  building a client.
+  a plaintext one unless `allowPlaintextEndpoint` is set. Every client is given the shared AWS files as the startup
+  check read them, so a new region cannot resolve an endpoint that was not checked, and no region evicts another only
+  to be refused.
 - **Credential chain.** The default credential chain builds its own clients on first use and does not expose them.
   `ProxyIdentityTransportGuard`, an SDK global `ExecutionInterceptor`, applies the same rule to each request at send
   time, and only on a thread that is resolving the proxy identity. The chain keeps the clients it built, so
