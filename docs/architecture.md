@@ -375,7 +375,8 @@ boundary, which [ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md
 4. closes the proxy identity it created.
 
 Closing the identity last does not guarantee that every client that signed with it is closed. When a wait times out, the
-store logs a warning and continues, so evicted entries may still be closing. A region still being built is closed only
+store logs a warning and continues, so evicted entries may still be closing. A credential resolution that reaches the
+closed identity after that is refused. A region still being built is closed only
 when its build finishes, which can be after `close` returns.
 
 An operation still in flight over an evicted or closed client fails retriably rather than returning wrong data.
