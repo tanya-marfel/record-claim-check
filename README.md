@@ -7,8 +7,8 @@ delivering records to consumers.
 ## Status
 
 The core filter, plugin SPIs, mapping resolver, production S3 store, plugin distribution, proxy image, a local
-Kubernetes environment with a smoke test, and test suites are implemented; failure scenarios in that environment and
-operational hardening are next.
+Kubernetes environment with a smoke test and end-to-end scenarios, and test suites are implemented; measuring the
+accepted risks under a deployment's limits and operational hardening are next.
 
 Implemented and tested:
 
@@ -38,16 +38,21 @@ Implemented and tested:
   ([ADR 0011](docs/adr/0011-plugin-distribution-layout.md)). `PluginDistributionTest` checks the layout, the service
   registrations, and the bundled libraries. `deploy/docker` builds a proxy image from it, and `deploy/kind` holds
   manifests for a local kind cluster ([deploy/README.md](deploy/README.md)). In the local kind cluster, a smoke test
-  produces values through the proxy and reads them back, and the bucket holds the offloaded ones.
+  produces values through the proxy and reads them back, and `./gradlew e2eKind` runs end-to-end scenarios with real
+  Kafka clients: round trips, the threshold boundary, an unavailable store, a missing or altered object, untrusted
+  references, and a mapping reload.
 - **Automated unit and in-VM integration tests**: verified with a test-only `InMemoryObjectStore` plugin (`src/test`),
   an in-VM KRaft Kafka 4.3.1 broker with real Java `KafkaProducer` and `KafkaConsumer` clients, and a disposable
   LocalStack container exercising the real S3 and STS calls.
 
 Still planned:
 
-- **Failure and measurement scenarios in the kind environment.** The smoke test covers a successful produce and fetch
-  only. Store failures, a missing object, mapping reload, and start-up cost under the CPU limit are not yet exercised
-  there. [ADR 0011](docs/adr/0011-plugin-distribution-layout.md) lists what remains unverified.
+- **Measurements of start-up and shutdown cost in a deployment.** The kind scenarios assert behavior, not
+  cost. [The measurement runbook](docs/guides/measuring-accepted-risks.md) and `deploy/kind/measure-first-use.sh` say
+  how to capture how long the first use of a region takes under the proxy's CPU limit, what other connections wait
+  meanwhile, and how long shutdown takes. A rehearsal in the kind environment produced one sample from one laptop, which
+  bounds nothing for a deployment. [ADR 0011](docs/adr/0011-plugin-distribution-layout.md) lists what remains
+  unverified.
 - **Deployment-specific review of accepted risks.** Event-loop stalls on first use of a client and the risks of client
   eviction and shutdown are accepted, and the local-emulator and loopback tests cannot establish their production
   impact, so a person who knows the deployment must review them before production traffic.

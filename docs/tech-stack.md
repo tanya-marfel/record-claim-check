@@ -95,14 +95,21 @@ file read by `FileMappingSource`, or a separate optional module implementing
 Tests must remain deterministic and must never require production AWS credentials or a personal AWS account.
 `S3StoreIntegrationTest` targets a disposable LocalStack container with static test credentials and is skipped when no
 Docker daemon is reachable, so `./gradlew check` passes with or without Docker. `DeployScriptsTest` runs the scripts
-under `deploy/` against stand-in `docker`, `kind`, and `kubectl` commands, so it needs neither Docker nor a cluster,
-only `sh`, `unzip`, `join`, and `awk`, and is skipped on Windows, where those POSIX shell scripts do not run.
+under `deploy/` (the overlap check, `up.sh`, `smoke.sh`, and `measure-first-use.sh`) against stand-in `docker`, `kind`,
+`kubectl`, and Kafka commands, so it needs neither Docker nor a cluster, only `sh`, `unzip`, `join`, `sed`, `awk`, and
+`perl`. The longer stand-ins are shell scripts under `src/test/resources/deploy-stubs/`, each checked with `sh -n`; the
+test writes the short ones itself. `KindEnvironmentTest` runs the end-to-end harness's port forwarding and its stopping
+and restoring of LocalStack against a stand-in `kubectl` in the same way. Both are skipped on Windows, where those POSIX
+shell scripts do not run. The classes tagged `kind-e2e` (`io.github.tm.claimcheck.e2e`) need the kind cluster from
+`deploy/kind/up.sh`: `check` leaves them out, and `./gradlew e2eKind` runs only them with the same Kafka clients,
+through `kubectl port-forward` and the private kubeconfig.
 
 ## Target Local and Deployment Stack (Planned)
 
-- **Local end-to-end cluster (smoke-tested on arm64):** `kind` (Kubernetes in Docker) with one combined KRaft node,
-  LocalStack for S3 and STS with a lifecycle expiration rule, and the proxy image from `deploy/docker` with
-  ConfigMap-mounted proxy configuration and mappings file. See [deploy/README.md](../deploy/README.md).
+- **Local end-to-end cluster (smoke test and `e2eKind` scenarios pass on arm64):** `kind` (Kubernetes in Docker) with
+  one combined KRaft node, LocalStack for S3 and STS with a lifecycle expiration rule, and the proxy image from
+  `deploy/docker` with ConfigMap-mounted proxy configuration and mappings file.
+  See [deploy/README.md](../deploy/README.md).
 
 | Image                        | Version                             | Role                                                                                     |
 |------------------------------|-------------------------------------|------------------------------------------------------------------------------------------|

@@ -273,8 +273,10 @@ libraries the proxy does not supply. Every plugin shares the proxy's classpath, 
 left out, and the Netty modules the AWS client needs beyond what the proxy supplies are bundled at the proxy's Netty
 version ([ADR 0011](adr/0011-plugin-distribution-layout.md)). `./gradlew pluginZip` builds it and
 `PluginDistributionTest` checks it. `deploy/docker` layers it onto the Kroxylicious 0.25.0 proxy image. In the kind
-environment in `deploy/kind`, a produce and fetch through that real proxy offloads and restores values
-([deploy/README.md](../deploy/README.md)). Failure behavior has not yet been exercised there.
+environment in `deploy/kind`, `./gradlew e2eKind` drives that real proxy with Java producers and consumers: round trips,
+the threshold boundary, an unavailable store, a missing or altered object, untrusted references, and a mapping reload
+([deploy/README.md](../deploy/README.md)). The task is not part of `check`. The cost of first use and of shutdown under
+a CPU limit is not asserted there; [the measurement runbook](guides/measuring-accepted-risks.md) says how to capture it.
 
 ## Concurrency, Reloading, and Lifecycle
 
@@ -358,7 +360,8 @@ nor can make it.
 - **The reviewer decides:** whether a stall of that kind is tolerable on this deployment's event loops, or whether the
   clients must be built off the filter thread or before the proxy takes traffic. Evidence to gather: first-use build
   time under the production CPU limit after a cold start, how many distinct regions and topics are first used at once
-  after a restart, and how long the event loops are blocked during that window.
+  after a restart, and how long the event loops are blocked during that
+  window. [The measurement runbook](guides/measuring-accepted-risks.md) gives the procedure.
 
 ### Client eviction and shutdown
 
