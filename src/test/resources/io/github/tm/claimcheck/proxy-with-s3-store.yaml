@@ -1,0 +1,22 @@
+virtualClusters:
+  - name: demo
+    targetCluster:
+      bootstrapServers: localhost:9092
+    gateways:
+      - name: default
+        portIdentifiesNode:
+          bootstrapAddress: localhost:9192
+filterDefinitions:
+  - name: claim-check
+    type: ClaimCheck
+    config:
+      mappingSource: FileMappingSource
+      mappingSourceConfig:
+        path: /etc/claim-check/mappings.yaml
+      objectStore: S3ObjectStore
+      objectStoreConfig: ${objectStoreConfig}
+      topicOwnership:
+        - namespace: team-orders
+          topics: ["orders.*"]
+defaultFilters:
+  - claim-check

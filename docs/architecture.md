@@ -288,8 +288,9 @@ a CPU limit is not asserted there; [the measurement runbook](guides/measuring-ac
 
 `FilterFactory.initialize` creates the shared components (`StorageResolver`, `ObjectStore`, caches).
 `StorageResolver` runs `MappingSource.load()` synchronously, so a missing or unparseable mapping source fails proxy
-startup. If initialization fails at any stage, the source is closed immediately. `S3ObjectStore` validates its endpoint
-configuration here, so a malformed endpoint fails startup rather than the first produce.
+startup. If initialization fails at any stage, the source is closed immediately. `S3ObjectStoreConfig` validates the
+endpoint while the proxy parses its configuration, so a malformed endpoint, or a plaintext one that is not allowed, fails
+startup rather than the first produce.
 
 ### S3 clients and credentials
 
@@ -426,10 +427,12 @@ nor can make it.
   being read.
 - **Least-privilege IAM and retention:** The proxy identity holds only `sts:AssumeRole` and never accesses team buckets
   directly ([ADR 0009](adr/0009-assume-one-role-per-storage-mapping.md)). Each S3 call assumes the mapping's role, sends
-  the `roleArn` account ID as expected bucket owner, and must use TLS with certificate verification in production;
-  a plaintext `endpointOverride` is accepted with a warning, so only the deployment can enforce this. The
-  filter never deletes S3 objects; bucket lifecycle expiration covers topic retention
-  ([ADR 0005](adr/0005-retain-objects-with-topic-retention.md)).
+  the `roleArn` account ID as expected bucket owner, and must use TLS with certificate verification in production.
+  `S3ObjectStoreConfig` rejects a plaintext `endpointOverride`, which fails proxy startup, unless
+  `allowPlaintextEndpoint` is set for local testing. It does not check the endpoint settings that the AWS SDK reads
+  from its environment, so the deployment must keep those unset
+  ([Credentials and transport](filter.md#credentials-and-transport)). The filter never deletes S3 objects; bucket
+  lifecycle expiration covers topic retention ([ADR 0005](adr/0005-retain-objects-with-topic-retention.md)).
 - **Data redaction:** Logs, `toString()` methods, and exception chains omit payloads, full object keys, URLs,
   credentials, `externalId`, configured file paths, and raw YAML snippets. An AWS SDK failure is never attached to a
   reported `ObjectStoreException`: SDK messages quote what the SDK was given, so `S3Failures` replaces the failure with

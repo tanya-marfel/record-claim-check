@@ -132,7 +132,9 @@ Clients inside the cluster use `claim-check-proxy:9192` as the bootstrap address
 
 - The proxy reads `test` and `test` as its AWS credentials from the `localstack-test-credentials` Secret. They are
   LocalStack's placeholder values and work nowhere else. Do not put real credentials in this Secret.
-- The S3 endpoint is plain HTTP (`http://localstack:4566`) through `endpointOverride`, which the store permits for test
-  and development only. The proxy logs a warning about it.
+- The S3 endpoint is plain HTTP (`http://localstack:4566`) through `endpointOverride`. The proxy starts with it only
+  because `claim-check-proxy.yaml` sets `allowPlaintextEndpoint: true`, and it logs a warning about it. Do not copy
+  that setting into a production configuration. A manifest of your own that points at an `http` store needs it too
+  ([upgrading](../docs/filter.md#upgrading-a-configuration-with-an-http-endpoint)).
 - The proxy and Kafka listeners are plaintext, nothing is persisted, and every deployment has one replica.
 - The mapping uses LocalStack's account `000000000000` so that the expected-bucket-owner check passes.

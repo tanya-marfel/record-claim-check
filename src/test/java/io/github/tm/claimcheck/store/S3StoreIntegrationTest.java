@@ -112,7 +112,7 @@ class S3StoreIntegrationTest {
     @BeforeEach
     void createStore() {
         store = new S3Store(new S3Clients(
-                new S3ObjectStoreConfig(endpoint.toString(), true),
+                new S3ObjectStoreConfig(endpoint.toString(), true, true),
                 PROXY_IDENTITY));
     }
 

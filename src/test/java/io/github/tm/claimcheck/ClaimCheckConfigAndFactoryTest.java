@@ -8,11 +8,14 @@
 package io.github.tm.claimcheck;
 
 import java.io.IOException;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -48,6 +51,7 @@ import io.github.tm.claimcheck.spi.RawStorageMapping;
 import io.github.tm.claimcheck.spi.StorageTarget;
 import io.github.tm.claimcheck.store.InMemoryObjectStore;
 import io.github.tm.claimcheck.store.InMemoryObjectStoreConfig;
+import io.github.tm.claimcheck.store.S3ObjectStoreConfig;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -60,6 +64,13 @@ class ClaimCheckConfigAndFactoryTest {
 
     private static final List<TopicOwnership> ORDERS_OWNERSHIP =
             List.of(new TopicOwnership("team-orders", List.of("orders.*")));
+
+    private static final String ENDPOINT_HOST = "minio.internal.example.com";
+    private static final String ENDPOINT_SECRET = "should-not-appear";
+    private static final String PLAINTEXT_ENDPOINT_WITH_SECRET =
+            "http://" + ENDPOINT_HOST + ":9000/?token=" + ENDPOINT_SECRET;
+
+    private static final String S3_STORE_PROXY_YAML = "proxy-with-s3-store.yaml";
 
     private static final String VALID_MAPPINGS_YAML = """
             - apiVersion: claimcheck.example.com/v1alpha1
@@ -194,6 +205,46 @@ class ClaimCheckConfigAndFactoryTest {
             factory.close(resources);
         }
         assertTrue(((InMemoryObjectStore.Handle) resources.objectStore()).isClosed());
+    }
+
+    @Test
+    void aPlaintextS3EndpointFailsProxyConfigurationWithoutRepeatingTheEndpoint() throws IOException {
+        var proxyYaml = proxyYamlWithS3Store("endpointOverride: '" + PLAINTEXT_ENDPOINT_WITH_SECRET + "'");
+        var parser = new ConfigParser();
+
+        var failure = assertThrows(RuntimeException.class, () -> parser.parseConfiguration(proxyYaml));
+
+        var rendered = rendered(failure);
+        assertTrue(rendered.contains("allowPlaintextEndpoint"), "startup must fail for the plaintext endpoint");
+        assertFalse(rendered.contains(ENDPOINT_HOST), "the endpoint must not reach the startup log");
+        assertFalse(rendered.contains(ENDPOINT_SECRET), "a credential in the endpoint must not reach the startup log");
+    }
+
+    @Test
+    void proxyConfigurationAcceptsAPlaintextS3EndpointThatIsExplicitlyAllowed() throws IOException {
+        var proxyYaml = proxyYamlWithS3Store("endpointOverride: '" + PLAINTEXT_ENDPOINT_WITH_SECRET
+                + "', allowPlaintextEndpoint: true");
+
+        var configuration = new ConfigParser().parseConfiguration(proxyYaml);
+
+        var parsedConfig = assertInstanceOf(ClaimCheckConfig.class,
+                configuration.filterDefinitions().getFirst().config());
+        var storeConfig = assertInstanceOf(S3ObjectStoreConfig.class, parsedConfig.objectStoreConfig());
+        assertTrue(storeConfig.usesPlaintextEndpoint());
+    }
+
+    private static String proxyYamlWithS3Store(String storeSettings) throws IOException {
+        try (var fixture = ClaimCheckConfigAndFactoryTest.class.getResourceAsStream(S3_STORE_PROXY_YAML)) {
+            var template = new String(
+                    Objects.requireNonNull(fixture, S3_STORE_PROXY_YAML).readAllBytes(), StandardCharsets.UTF_8);
+            return template.replace("${objectStoreConfig}", "{ " + storeSettings + " }");
+        }
+    }
+
+    private static String rendered(Throwable failure) {
+        var text = new StringWriter();
+        failure.printStackTrace(new PrintWriter(text));
+        return text.toString();
     }
 
     @Test

@@ -59,7 +59,7 @@ class S3ObjectStoreTest {
 
     @Test
     void createsAStoreForTheGivenConfiguration() {
-        try (var store = new S3ObjectStore().create(new S3ObjectStoreConfig("https://s3.example.com", true))) {
+        try (var store = new S3ObjectStore().create(new S3ObjectStoreConfig("https://s3.example.com", true, false))) {
             assertInstanceOf(S3Store.class, store);
         }
     }

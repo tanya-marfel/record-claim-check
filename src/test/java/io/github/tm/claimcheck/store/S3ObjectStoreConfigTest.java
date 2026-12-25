@@ -7,6 +7,8 @@
 
 package io.github.tm.claimcheck.store;
 
+import java.net.URI;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -27,7 +29,7 @@ class S3ObjectStoreConfigTest {
         var endpoint = "https://minio.example:9000/ bucket?token=" + SECRET_MARKER;
 
         var failure = assertThrows(IllegalArgumentException.class,
-                () -> new S3ObjectStoreConfig(endpoint, true));
+                () -> new S3ObjectStoreConfig(endpoint, true, true));
 
         for (var current = (Throwable) failure; current != null; current = current.getCause()) {
             assertFalse(String.valueOf(current.getMessage()).contains(SECRET_MARKER),
@@ -46,19 +48,21 @@ class S3ObjectStoreConfigTest {
         assertNull(config.endpointOverride());
         assertNull(config.endpointUri());
         assertFalse(config.pathStyleAccess());
+        assertFalse(config.allowPlaintextEndpoint());
         assertFalse(config.usesPlaintextEndpoint());
     }
 
     @Test
-    void absentPathStyleAccessDefaultsToFalse() {
-        var config = new S3ObjectStoreConfig(null, null);
+    void absentFlagsDefaultToFalse() {
+        var config = new S3ObjectStoreConfig(null, null, null);
 
         assertFalse(config.pathStyleAccess());
+        assertFalse(config.allowPlaintextEndpoint());
     }
 
     @Test
     void acceptsHttpsEndpointWithoutFlaggingPlaintext() {
-        var config = new S3ObjectStoreConfig("https://s3.example.com:9000", true);
+        var config = new S3ObjectStoreConfig("https://s3.example.com:9000", true, false);
 
         assertEquals("https://s3.example.com:9000", config.endpointOverride());
         assertEquals("s3.example.com", config.endpointUri().getHost());
@@ -67,10 +71,34 @@ class S3ObjectStoreConfigTest {
     }
 
     @Test
-    void acceptsPlaintextEndpointForLocalDevelopmentAndReportsIt() {
-        var config = new S3ObjectStoreConfig("http://localhost:4566", true);
+    void acceptsAnExplicitlyAllowedPlaintextEndpointAndReportsIt() {
+        var config = new S3ObjectStoreConfig("http://localhost:4566", true, true);
 
         assertTrue(config.usesPlaintextEndpoint());
+    }
+
+    @ParameterizedTest
+    @CsvSource(nullValues = "unset", value = {
+            "http://localhost:4566, unset",
+            "http://localhost:4566, false",
+            "HTTP://localhost:4566, unset",
+            "http://127.0.0.1:4566, unset",
+            "http://s3.example.com, false"
+    })
+    void rejectsAPlaintextEndpointThatIsNotExplicitlyAllowed(String endpoint, Boolean allowPlaintextEndpoint) {
+        var failure = assertThrows(IllegalArgumentException.class,
+                () -> new S3ObjectStoreConfig(endpoint, true, allowPlaintextEndpoint));
+
+        assertTrue(failure.getMessage().contains("allowPlaintextEndpoint"),
+                "the operator must learn which setting allows local testing");
+        assertFalse(failure.getMessage().contains(URI.create(endpoint).getAuthority()),
+                "the endpoint must not reach the startup log");
+    }
+
+    @Test
+    void allowingPlaintextDoesNotAllowOtherSchemes() {
+        assertThrows(IllegalArgumentException.class,
+                () -> new S3ObjectStoreConfig("ftp://s3.example.com", false, true));
     }
 
     @ParameterizedTest
@@ -81,7 +109,7 @@ class S3ObjectStoreConfigTest {
             "Https://s3.example.com, false"
     })
     void treatsSchemeCaseInsensitively(String endpoint, boolean plaintext) {
-        assertEquals(plaintext, new S3ObjectStoreConfig(endpoint, false).usesPlaintextEndpoint());
+        assertEquals(plaintext, new S3ObjectStoreConfig(endpoint, false, true).usesPlaintextEndpoint());
     }
 
     @ParameterizedTest
@@ -96,7 +124,7 @@ class S3ObjectStoreConfigTest {
             "http://[not a uri]"
     })
     void rejectsEndpointThatIsNotAnAbsoluteHttpUri(String endpoint) {
-        assertThrows(IllegalArgumentException.class, () -> new S3ObjectStoreConfig(endpoint, false));
+        assertThrows(IllegalArgumentException.class, () -> new S3ObjectStoreConfig(endpoint, false, true));
     }
 
     @Test
@@ -104,14 +132,14 @@ class S3ObjectStoreConfigTest {
         var secretish = "https://bucket-name.internal.example.com/with/a/path?token=" + SECRET_MARKER;
 
         var error = assertThrows(IllegalArgumentException.class,
-                () -> new S3ObjectStoreConfig("ftp://" + secretish, false));
+                () -> new S3ObjectStoreConfig("ftp://" + secretish, false, true));
 
         assertFalse(String.valueOf(error.getMessage()).contains(SECRET_MARKER));
     }
 
     @Test
     void toStringRedactsConfiguration() {
-        var rendered = new S3ObjectStoreConfig("https://s3.internal.example.com", true).toString();
+        var rendered = new S3ObjectStoreConfig("https://s3.internal.example.com", true, false).toString();
 
         assertEquals("S3ObjectStoreConfig[redacted]", rendered);
         assertFalse(rendered.contains("s3.internal.example.com"));

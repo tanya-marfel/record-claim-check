@@ -129,8 +129,8 @@ class S3ClientsTest {
     }
 
     @Test
-    void acceptsAPlaintextEndpointForLocalDevelopment() {
-        clients = new S3Clients(new S3ObjectStoreConfig("http://localhost:4566", true), PROXY_IDENTITY);
+    void buildsClientsForAPlaintextEndpointThatIsExplicitlyAllowed() {
+        clients = new S3Clients(new S3ObjectStoreConfig("http://localhost:4566", true, true), PROXY_IDENTITY);
 
         assertNotNull(clients.clientFor(ordersIn(OTHER_REGION)));
     }
@@ -229,7 +229,7 @@ class S3ClientsTest {
      */
     @Test
     void aFailedAssumeRoleIsRedactedBeforeItLeavesTheStsCall() {
-        clients = new S3Clients(new S3ObjectStoreConfig(UNREACHABLE_ENDPOINT, true), PROXY_IDENTITY);
+        clients = new S3Clients(new S3ObjectStoreConfig(UNREACHABLE_ENDPOINT, true, true), PROXY_IDENTITY);
         var identity = clients.credentialsFor(ordersIn(ORDERS_REGION));
 
         var thrown = assertThrows(CompletionException.class,
