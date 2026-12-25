@@ -50,3 +50,11 @@ object key, so tests can cover more than one target.
 ([ADR 0010](0010-pluggable-mapping-source-and-object-store.md)). The S3 implementation and the in-memory test
 implementation are the two that this project ships. Store failures are reported as a fixed set of outcomes that the
 filter maps to error codes.
+
+## Amendment 2026-12-25
+
+One store serves all targets. It caches AWS clients per region and credentials providers per session, and closes them on
+eviction or shutdown. Removing a mapping closes nothing.
+
+One exception to non-blocking filter methods is accepted: the first use of a region or topic builds its client or
+credentials provider on the calling thread.

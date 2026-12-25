@@ -80,13 +80,9 @@ The mask width always matches the read width:
 The named methods do the same thing and show intent:
 
 ```java
-Byte.toUnsignedInt(buf.get())            // same as buf.get() & 0xFF
-        Short.
-
-toUnsignedInt(buf.getShort())      // same as buf.getShort() & 0xFFFF
-        Integer.
-
-toUnsignedLong(buf.getInt())     // same as buf.getInt() & 0xFFFFFFFFL
+Byte.toUnsignedInt(buf.get())          // same as buf.get() & 0xFF
+Short.toUnsignedInt(buf.getShort())    // same as buf.getShort() & 0xFFFF
+Integer.toUnsignedLong(buf.getInt())   // same as buf.getInt() & 0xFFFFFFFFL
 ```
 
 A mask is needed only where the format defines a field as unsigned and Java would read it as signed. The size field is a
@@ -136,7 +132,8 @@ getShort()  reads 06 6F  = 0x066F = 1647
 1647 & 0xFF = 0x6F       = 111       the letter 'o', not the length
 ```
 
-The length check `111 != remaining` then rejects every valid envelope.
+The length check `111 != remaining` then rejects this envelope, and almost every other one. An envelope whose first ID
+character has a code equal to the ID length minus 1 passes the check and loses that character.
 
 ## Casting an int to a byte
 

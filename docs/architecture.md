@@ -67,6 +67,9 @@ plaintext) and fetch restores ciphertext before decryption (see [Filter order](f
    (`REQUEST_TIMED_OUT`) when `acks != 0`, or close the connection when `acks == 0`
    ([ADR 0004](adr/0004-fail-closed-on-storage-errors.md)).
 
+Every produce failure in these steps rejects the whole request: partitions without an error of their own report
+`REQUEST_TIMED_OUT`, and with `acks == 0` the connection is closed instead.
+
 ### Fetch Path
 
 1. Inspect each non-control record value with a zero-copy `KRC1` magic prefix check followed by `EnvelopeCodec.decode`.
@@ -152,7 +155,7 @@ flowchart TB
     Provider -->|" delegates to "| SdkProvider
     SdkProvider -->|" AssumeRole through "| Redacting
     Redacting -->|" delegates to "| StsClient
-    S3Client -->|" asks for credentials per request "| Provider
+    Store -->|" resolveIdentity, before each call "| Provider
     CredentialsExecutor["Credentials executor<br/>small, bounded queue"]
     CleanupExecutor["Cleanup executor<br/>single thread, bounded queue"]
     ProxyIdentity["Proxy identity<br/>default credential chain,<br/>wrapped so no client can close it"]
@@ -162,6 +165,7 @@ flowchart TB
     StsClient -->|" signs AssumeRole with "| ProxyIdentity
     Bucket[("Team S3 bucket")]
     AwsSts[("AWS STS")]
+    Store -->|" request with the resolved identity "| S3Client
     S3Client -->|" PutObject, GetObject<br/>signed with the assumed role "| Bucket
     StsClient -->|" AssumeRole "| AwsSts
 ```
@@ -232,9 +236,9 @@ objects; the other partitions in the response are still restored.
 | Package                            | Responsibility                                                                                                                                                    | Key Types                                                                                                                                                                                                                                                                                      | Status                                                                               |
 |------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------|
 | `io.github.tm.claimcheck.envelope` | Big-endian `KRC1` binary envelope encoding, decoding, and structural validation (zero Kafka or S3 dependencies)                                                   | `ClaimCheckEnvelope`, `EnvelopeCodec`, `InvalidEnvelopeException`                                                                                                                                                                                                                              | Implemented and unit tested                                                          |
-| `io.github.tm.claimcheck.spi`      | Small, Kubernetes-free Kroxylicious plugin contracts for external extensions                                                                                      | `MappingSourceFactory`, `MappingSource`, `MappingChangeListener`, `RawStorageMapping`, `MappingSourceException`, `ObjectStoreFactory`, `ObjectStore`, `StorageTarget`, `ObjectStoreException` (with `ObjectStoreException.Reason`)                                                             | Implemented and unit tested                                                          |
+| `io.github.tm.claimcheck.spi`      | Kubernetes-free plugin contracts for external extensions, marked unstable                                                                                          | `MappingSourceFactory`, `MappingSource`, `MappingChangeListener`, `RawStorageMapping`, `MappingSourceException`, `ObjectStoreFactory`, `ObjectStore`, `StorageTarget`, `ObjectStoreException` (with `ObjectStoreException.Reason`)                                                             | Implemented and unit tested                                                          |
 | `io.github.tm.claimcheck.mapping`  | Mapping validation, glob matching, topic ownership, immutable snapshots, lock-free resolver, and YAML file plugin                                                 | `StorageMapping`, `MappingState`, `TopicMatcher`, `TopicOwnership`, `MappingSnapshot`, `ProduceResolution`, `FetchResolution`, `StorageResolver`, `FileMappingSource`, `FileMappingSourceConfig`                                                                                               | Implemented and unit tested                                                          |
-| `io.github.tm.claimcheck.store`    | Object store implementations behind `ObjectStoreFactory`, plus the AWS clients, assumed-role credentials, bounded streaming, and failure classification they need | `S3ObjectStore`, `S3ObjectStoreConfig`, plus package-private `S3Store`, `S3ClientSupplier`, `S3Clients`, `AsyncCredentialsProvider`, `RedactingStsClient`, `BoundedDownload`, `S3Failures`, `BoundedResourceCache`; `InMemoryObjectStore`, `InMemoryObjectStoreConfig` (under `src/test` only) | Implemented; unit tested and round-tripped against a disposable LocalStack container |
+| `io.github.tm.claimcheck.store`    | Object store implementations behind `ObjectStoreFactory`, plus the AWS clients, assumed-role credentials, bounded streaming, and failure classification they need | `S3ObjectStore`, `S3ObjectStoreConfig`, plus package-private `S3Store`, `S3ClientSupplier`, `S3Clients`, `AsyncCredentialsProvider`, `RedactingStsClient`, `BoundedBytesTransformer`, `BoundedDownload`, `S3Failures`, `BoundedResourceCache`; `InMemoryObjectStore`, `InMemoryObjectStoreConfig` (under `src/test` only) | Implemented; unit tested and round-tripped against a disposable LocalStack container |
 | `io.github.tm.claimcheck`          | Kroxylicious filter factory, configuration, and non-blocking produce/fetch protocol filter                                                                        | `ClaimCheck` (`FilterFactory`), `ClaimCheckConfig`, `ClaimCheckFilter` (`ProduceRequestFilter`, `FetchResponseFilter`), plus package-private `ProduceOffloader`, `FetchRestorer`, `RecordValueRewriter`, `ClaimCheckSupport`                                                                   | Implemented; unit and in-VM Kafka integration tested                                 |
 
 ## Plugin and Extension Architecture
@@ -280,65 +284,85 @@ a CPU limit is not asserted there; [the measurement runbook](guides/measuring-ac
 
 ## Concurrency, Reloading, and Lifecycle
 
-- **Startup:** `FilterFactory.initialize` creates shared components (`StorageResolver`, `ObjectStore`, caches).
-  `StorageResolver` runs `MappingSource.load()` synchronously so missing or unparseable mapping sources fail proxy
-  startup fast; if initialization fails at any stage, the source is closed immediately. `S3ObjectStore` validates its
-  endpoint configuration at this point, so a malformed endpoint fails startup rather than the first produce.
-- **S3 clients and credentials:** `S3Clients` holds one entry per region in a `BoundedResourceCache`, each owning that
-  region's `S3AsyncClient`, its `StsClient`, and one assumed-role credentials provider per role, external id, and
-  `claim-check-{topic}` session name. The three are grouped because their lifetimes are entangled: a provider refreshes
-  through the STS client it was built from, so neither may be evicted without the other. Signing credentials are
-  attached per request rather than per client, so an added mapping does not add a connection pool. The proxy's own
-  identity is wrapped in a non-closing delegate before it reaches any client builder, because closing an SDK client
-  closes every closeable value in its configuration and would otherwise take the shared identity with it. A first use
-  for a region or topic builds its clients and credentials provider on the calling thread, outside the cache's lock, so
-  only requests for that same region or topic wait for the build, and they share it. The build reads the shared
-  configuration profile from disk and starts an HTTP client; every later request is a cache hit. Once a region's client
-  is cached, this build is the only place a filter thread can block; signing no longer is, as the next bullet describes.
-  Building the clients was measured at roughly 240 ms for the very first region in a JVM and 1.3–2.2 ms for each region
-  after it, with a credentials provider under 1 ms after the first and a warm lookup around 0.02 ms: the first region
-  pays the SDK's one-time class loading, which any first use in the process pays, and a later region pays little. Those
-  are single samples from one idle developer machine with a warm page cache, so they indicate the shape of the stall and
-  bound nothing: a proxy under a container CPU limit, starting on a cold page cache, or competing with a busy event loop
-  can be slower, and no timeout or cap applies to a build. Bounding it means moving the build off the filter thread,
-  which is left for later. The default credential chain is not part of this cost; it is built once in the constructor
-  and resolved when a request is signed, on the credentials executor rather than on an event loop. Each cache holds at
-  most its capacity at every moment, counting the keys still being built. A key being built is never the one evicted,
-  since its builder would hand its caller a resource the cache had already closed, so a cache whose every slot is being
-  built refuses a new key retriably instead of growing past the bound and keeping clients and refreshing providers alive
-  beyond it.
-- **Download deadline:** A `GetObject` body is collected by `BoundedBytesTransformer`, which completes the future the
-  SDK hands it only once the body has arrived. `AsyncResponseTransformer.toPublisher()` completes that future at the
-  response headers, which stops `apiCallTimeout` and `apiCallAttemptTimeout` before the transfer and lets a trickling
-  body hold a fetch and its buffer open for as long as the connection lasts. Completing the result from outside, which
-  is what the SDK does when it abandons a call, also cancels the subscription so nothing goes on buffering.
-- **Bounded queues off the hot path:** Credentials resolve on a small dedicated executor, never on a Netty event loop,
-  because the SDK's assume-role provider blocks the thread that refreshes it. Keeping the resolution off the event loop
-  takes more than attaching the provider to the request: the SDK joins the identity future on the calling thread while
-  it builds the execution context, before the request reaches its timed asynchronous pipeline, so a cached client handed
-  an unresolved provider still stalls that thread for as long as the resolution is queued or refreshing. It joins in
-  more than one place — deriving the signer's credentials attribute and reading the provider's name into the user agent
-  both do it — so the stall does not depend on which runs first. `S3Store` therefore resolves the identity first and
-  hands the client one that is already there, and bounds that wait at 10 s, after which the operation fails retriably:
-  the SDK's own call timeout starts after this point and so never covered it. That executor and the cleanup executor
-  both have bounded queues. A rejected credential resolution becomes a retriable `THROTTLED_OR_UNAVAILABLE` failure
-  rather than a backlog; a rejected cleanup closes on the calling thread rather than leaking the resource. Evicting a
-  cached resource hands its close to the cleanup executor, since tearing down an AWS client's connection pool blocks.
-  Closing a client with a download in flight was measured at about 2.3 s on one developer machine, which is what that
-  close would cost an event loop were it not handed over. Closing a credentials provider, on eviction or at shutdown,
-  fails the resolutions still outstanding on it: the credentials executor is stopped with `shutdownNow`, which discards
-  queued work, so an untracked resolution would leave its produce or fetch waiting forever instead of failing retriably
-  ([ADR 0004](adr/0004-fail-closed-on-storage-errors.md)). These caches are not invalidated by a mapping reload; a
-  mapping that is removed or re-pointed leaves its client and provider cached, and the provider's scheduled STS refresh
-  running, until eviction or shutdown.
-- **Atomic snapshot reload:** `MappingSource.watch(...)` runs on a background daemon thread and delivers updates via
-  `MappingChangeListener`. `StorageResolver` builds a new immutable `MappingSnapshot` off the filter thread and swaps it
-  into an `AtomicReference`. On reload failure, the previous snapshot remains active and the error is logged.
-- **Shutdown:** `FilterFactory.close` closes `StorageResolver` (which closes `MappingSource` and stops background
-  watchers) as well as the `ObjectStore`. The store closes each region's providers, then its STS client, then its S3
-  client, on the calling thread so shutdown is deterministic; it then drains the cleanup executor, stops the credentials
-  executor, and finally closes the proxy identity it created, after every client that signed with it has stopped. An
-  operation still in flight over an evicted or closed client fails retriably rather than returning wrong data.
+### Startup
+
+`FilterFactory.initialize` creates the shared components (`StorageResolver`, `ObjectStore`, caches).
+`StorageResolver` runs `MappingSource.load()` synchronously, so a missing or unparseable mapping source fails proxy
+startup. If initialization fails at any stage, the source is closed immediately. `S3ObjectStore` validates its endpoint
+configuration here, so a malformed endpoint fails startup rather than the first produce.
+
+### S3 clients and credentials
+
+`S3Clients` holds one entry per region in a `BoundedResourceCache`. Each entry owns the region's `S3AsyncClient`, its
+`StsClient`, and one assumed-role credentials provider per role, external ID, and `claim-check-{topic}` session name.
+They are grouped because a provider refreshes through the STS client it was built from, so neither may be evicted
+without the other.
+
+- **Per-request signing.** Credentials are attached to each request rather than to a client, so another mapping does not
+  add a connection pool.
+- **Shared proxy identity.** It is wrapped in a non-closing delegate before it reaches a client builder, because closing
+  an SDK client closes every closeable value in its configuration.
+- **First use.** The first use of a region or topic builds its client or provider on the calling thread, which reads the
+  shared configuration profile from disk and starts an HTTP client. The build runs outside the cache's lock, so only
+  requests for the same key wait, and they share it. Every later request is a cache hit. This is the only place a filter
+  thread can block ([accepted risk](#event-loop-stalls)).
+- **Cache bound.** A cache holds at most its capacity, counting keys still being built. A key being built is never
+  evicted. When every slot is being built, a new key is refused retriably.
+- **Call limits.** Each S3 and STS call is limited to 30 s in total, 10 s per attempt, and 3 attempts.
+
+### Credential resolution
+
+The SDK's assume-role provider blocks the thread that resolves or refreshes it, so resolution stays off Netty event
+loops.
+
+- First and stale resolutions run on a small dedicated credentials executor. Background prefetch runs on the SDK's own
+  refresh thread.
+- Attaching an unresolved provider to a request is not enough: the SDK joins the identity future on the calling thread
+  before the request reaches its timed asynchronous pipeline. `S3Store` therefore resolves the identity first and hands
+  the client a resolved one.
+- That wait is bounded at 10 s, because the SDK's call timeout starts later and does not cover it. The operation then
+  fails retriably.
+
+### Downloads
+
+`BoundedBytesTransformer` collects a `GetObject` body and completes its future only when the body has arrived.
+`AsyncResponseTransformer.toPublisher()` would complete it at the response headers, which stops the call timeouts before
+the transfer and lets a trickling body hold a fetch open. If the SDK abandons the call, the transformer cancels the
+subscription so nothing goes on buffering.
+
+### Executors and eviction
+
+The credentials and cleanup executors have bounded queues.
+
+- A rejected credential resolution fails retriably (`THROTTLED_OR_UNAVAILABLE`) instead of queueing.
+- An evicted entry is closed on the cleanup executor, because tearing down a connection pool blocks. A rejected cleanup
+  closes on the calling thread instead of leaking the resource.
+- Closing a credentials provider fails the resolutions still outstanding on it. The credentials executor is stopped with
+  `shutdownNow`, which would otherwise leave their produce or fetch waiting forever
+  ([ADR 0004](adr/0004-fail-closed-on-storage-errors.md)).
+
+### Mapping reload
+
+`MappingSource.watch(...)` runs on a background daemon thread and delivers updates through `MappingChangeListener`. The
+built-in file source polls every 5 s. `StorageResolver` builds a new immutable `MappingSnapshot` off the filter thread
+and swaps it into an `AtomicReference`. If a reload fails, the previous snapshot stays active and the error is logged.
+
+A reload does not invalidate the object store's caches. A removed or re-pointed mapping leaves its client and provider
+cached, and the provider keeps refreshing its STS session, until eviction or shutdown. Nothing uses those credentials,
+but the refreshes still appear in CloudTrail. Invalidation would need a notification across the object-store plugin
+boundary, which [ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md) does not define.
+
+### Shutdown
+
+`FilterFactory.close` closes the `StorageResolver`, which closes the `MappingSource` and stops its watcher, and then the
+`ObjectStore`. The store:
+
+1. closes each region's providers, STS client, and S3 client on the calling thread,
+2. drains the cleanup executor,
+3. stops the credentials executor, and
+4. closes the proxy identity it created, after every client that signed with it.
+
+An operation still in flight over an evicted or closed client fails retriably rather than returning wrong data.
 
 ## Accepted Risks Requiring Deployment Review
 
@@ -354,9 +378,10 @@ nor can make it.
 - **Accepted:** the first use of a region, or of a role and topic within a region, builds its clients and credentials
   provider on the thread that asked, which is a Netty event loop. No timeout or cap applies to the build. That request
   waits for it, and so does any request for the same key that arrives meanwhile; requests for other keys do not.
-- **What the evidence is:** single samples from one idle developer machine with a warm page cache, roughly 240 ms for
-  the first region in a JVM and 1.3–2.2 ms for each later one. They indicate the shape of the stall and bound nothing,
-  as the [S3 clients and credentials](#concurrency-reloading-and-lifecycle) note says.
+- **What the evidence is:** single samples from one idle developer machine with a warm page cache. Building the clients
+  took roughly 240 ms for the first region in a JVM and 1.3–2.2 ms for each later one, a credentials provider under 1 ms
+  after the first, and a warm lookup about 0.02 ms. The first region pays the SDK's one-time class loading. These samples
+  show the shape of the stall and bound nothing: a CPU limit, a cold page cache, or a busy event loop can make it slower.
 - **The reviewer decides:** whether a stall of that kind is tolerable on this deployment's event loops, or whether the
   clients must be built off the filter thread or before the proxy takes traffic. Evidence to gather: first-use build
   time under the production CPU limit after a cold start, how many distinct regions and topics are first used at once
@@ -395,7 +420,8 @@ nor can make it.
   being read.
 - **Least-privilege IAM and retention:** The proxy identity holds only `sts:AssumeRole` and never accesses team buckets
   directly ([ADR 0009](adr/0009-assume-one-role-per-storage-mapping.md)). Each S3 call assumes the mapping's role, sends
-  the `roleArn` account ID as expected bucket owner, and uses TLS with certificate verification in production. The
+  the `roleArn` account ID as expected bucket owner, and must use TLS with certificate verification in production;
+  a plaintext `endpointOverride` is accepted with a warning. The
   filter never deletes S3 objects; bucket lifecycle expiration covers topic retention
   ([ADR 0005](adr/0005-retain-objects-with-topic-retention.md)).
 - **Data redaction:** Logs, `toString()` methods, and exception chains omit payloads, full object keys, URLs,
@@ -413,7 +439,8 @@ nor can make it.
 
 ## Related Documents
 
-- [Target behavior and operator notes](filter.md)
+- [Filter behavior reference](filter.md)
+- [Set up claim check for a team's topics](guides/set-up-claim-check.md)
 - [Technology stack and dependencies](tech-stack.md)
 - [Architecture Decision Records (0001-0011)](adr)
 - [Binary arithmetic guide for the envelope codec](guides/binary-arithmetic.md)

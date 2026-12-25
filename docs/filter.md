@@ -1,6 +1,6 @@
 # Claim-check filter
 
-This document defines the filter's behavior. Tests are written against it.
+This document is the reference for the filter's behavior. Tests are written against it. To set the filter up, follow [Set up claim check for a team's topics](guides/set-up-claim-check.md).
 
 The filter runs inside a Kroxylicious proxy. Producers and consumers keep their existing clients and serializers. A client that reads the broker directly sees envelopes, not the original values.
 
@@ -8,7 +8,7 @@ Teams own topics. A team that expects large payloads on a topic registers a stor
 
 ## Storage mappings
 
-A storage mapping tells the proxy where the large values of a topic go and which role to use. A team registers it as a `StorageMapping` resource in its own namespace. The resource name is the storage ID that goes into the envelope.
+A storage mapping tells the proxy where the large values of a topic go and which role to use. A team registers it as a `StorageMapping` resource in its own namespace.
 
 ```yaml
 apiVersion: claimcheck.example.com/v1alpha1   # placeholder group and version
@@ -27,26 +27,63 @@ spec:
   state: active
 ```
 
-Rules:
+### Mapping fields
 
-- At most one `active` mapping may cover a topic. New uploads use it.
-- A `readOnly` mapping is used only to restore records written earlier. To move a topic to another bucket, add a new `active` mapping and mark the old one `readOnly`.
-- `bucketName`, `region`, `roleArn`, and `keyPrefix` of a mapping that has been used must not change. Create a new mapping instead.
+| Field | Required | Default | Value |
+| --- | --- | --- | --- |
+| `metadata.name` | yes | | The storage ID written into envelopes: 1 to 253 lowercase letters, digits, `-`, and `.` |
+| `metadata.namespace` | yes | | The owning namespace |
+| `spec.topics` | yes | | One or more topic names or glob patterns |
+| `spec.bucketName` | yes | | A valid S3 bucket name |
+| `spec.region` | yes | | An AWS region known to the SDK |
+| `spec.roleArn` | yes | | `arn:aws:iam::{12-digit account}:role/{path and name}` |
+| `spec.externalId` | no | | Sent when assuming the role: 2 to 1224 letters, digits, and `_+=,.@:/-`. The platform should require it |
+| `spec.keyPrefix` | no | empty | Prefix of every object key: at most 512 UTF-8 bytes, with no leading `/`, `..`, `\`, whitespace, or control characters |
+| `spec.thresholdBytes` | no | filter-wide value | Positive. Values strictly larger than this are offloaded |
+| `spec.state` | no | `active` | `active` or `readOnly` |
+
+A topic pattern has at most 249 characters: letters, digits, `.`, `_`, `-`, `*` (any run of characters, including none), and `?` (exactly one character).
+
+### Which mapping applies
+
+- New uploads use the `active` mapping that covers the topic. At most one may cover it. If two do, produce to that topic fails until the conflict is removed.
+- A `readOnly` mapping only restores records written earlier.
+- A topic with no `active` mapping is not offloaded. Produce passes it through unchanged.
+- A namespace may register only topics it owns. It may register a pattern only if one of its `topicOwnership` patterns matches every topic the pattern matches.
+
+### Rejected mappings
+
+A rejected mapping is ignored and reported, and the other mappings still load. A mapping is rejected when:
+
+- a field breaks the rules above,
+- its namespace does not own one of its topics, or
+- its storage ID is used by another otherwise valid mapping, in any namespace. All mappings that share the ID are rejected.
+
+### Changing a mapping
+
+- To move a topic to another bucket, add a new `active` mapping and mark the old one `readOnly`.
+- Do not change `bucketName`, `region`, `roleArn`, or `keyPrefix` of a mapping that has been used. Create a new mapping instead.
 - Do not delete a mapping, its bucket, or its role while records that reference it are within topic retention.
-- A namespace may register only topics it owns. A mapping for a topic outside the namespace's allowed patterns is ignored and reported.
-- If two `active` mappings cover one topic, produce to that topic fails until the conflict is removed.
-- A topic with no mapping is not offloaded. Produce passes it through unchanged.
-- A storage ID must be unique across all namespaces. If two or more otherwise valid mappings share one, all of them are rejected.
 
-A topic entry is a topic name or a glob pattern of at most 249 characters: letters, digits, `.`, `_`, `-`, `*` (any run of characters, including none), and `?` (exactly one character). A namespace may register a pattern only if one of its ownership patterns matches every topic the registered pattern matches.
+### Mapping source
 
-The filter reads mappings through a `MappingSource` plugin ([ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md)). The `FileMappingSource` that ships with the filter reads a mounted YAML file that contains a list of these resources. A source that reads Kubernetes resources, or a controller that writes the file, can replace it without changing the filter, and the filter has no Kubernetes dependency. The ownership, uniqueness, and validation rules apply to every source. The proxy keeps an immutable snapshot and swaps it atomically on reload. Filter methods read only the snapshot. If the source cannot be read at startup, the proxy fails to start. If a reload fails, the proxy keeps the last good snapshot and reports the failure.
+The filter reads mappings through a `MappingSource` plugin ([ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md)). A source that reads Kubernetes resources, or a controller that writes the file, can replace the built-in one without changing the filter, which has no Kubernetes dependency. The rules above apply to every source.
+
+The proxy keeps an immutable snapshot of the mappings and swaps it atomically on reload. Filter methods read only the snapshot. If the source cannot be read at startup, the proxy fails to start. If a reload fails, the proxy keeps the last good snapshot and reports the failure.
 
 ### Mapping file
 
-`FileMappingSource` accepts a YAML list of resources, a stream of YAML documents, or a Kubernetes-style object with an `items` list, such as a `StorageMappingList`. The wrapper's own `kind` is not checked. The file must be a regular file of at most 4 MiB. The source reads it every 5 seconds and reloads when the content changes.
+The built-in `FileMappingSource` reads a mounted YAML file:
 
-A file is rejected as a whole, and not entry by entry, when it cannot be parsed: malformed YAML, duplicate keys, an entry whose `kind` is present and is not `StorageMapping`, or a field of the wrong type, such as a quoted `thresholdBytes`. At startup the proxy then fails to start. On reload it keeps the last good snapshot.
+- The file holds a list of resources, a stream of YAML documents, or a Kubernetes-style object with an `items` list, such as a `StorageMappingList`. The wrapper's own `kind` is not checked.
+- It must be a regular file of at most 4 MiB.
+- The source reads it every 5 seconds and reloads when the content changes.
+
+The whole file is rejected, not single entries, when it cannot be parsed:
+
+- malformed YAML or duplicate keys
+- an entry whose `kind` is present and is not `StorageMapping`
+- a field of the wrong type, such as a quoted `thresholdBytes`
 
 ## What is offloaded
 
@@ -91,32 +128,54 @@ The proxy derives the key. A record never supplies one. On fetch the storage ID 
 
 ## Failures
 
-A failed upload fails the produce. The proxy does not send the original value or an envelope to the broker.
+The filter fails closed: it never stores the original value on the broker after a failed upload, and never returns an envelope after a failed download ([ADR 0004](adr/0004-fail-closed-on-storage-errors.md)).
 
-- When `acks` is not 0, return a short-circuit `ProduceResponse` with a per-partition error.
-- When `acks` is 0, close the connection. That produce has no response.
+### Produce
+
+| Situation | Error code |
+| --- | --- |
+| The store is unavailable, times out, throttles, or denies access | `REQUEST_TIMED_OUT` |
+| Two `active` mappings cover the topic | `REQUEST_TIMED_OUT` |
+| The topic name cannot be resolved from its topic ID | `REQUEST_TIMED_OUT` |
+| A value is larger than `maxValueBytes` | `MESSAGE_TOO_LARGE` |
+
+`REQUEST_TIMED_OUT` is retriable and does not make clients refresh metadata.
 
 A failure covers the whole produce request. Nothing in it reaches the broker, including partitions that succeeded and topics with no mapping. A partition with no error of its own gets `REQUEST_TIMED_OUT`.
 
-A failed download fails the fetch. The proxy does not return the envelope as the record value. A download is bounded by the size the envelope declares: an object larger than that is refused while it arrives, so the proxy never buffers it whole and never restores it. It is bounded in time as well: the client's call timeout covers the body, not only the response headers, so a body that stops arriving ends the fetch on that budget instead of holding it open.
+- When `acks` is not 0, the proxy answers with a `ProduceResponse` that carries an error for each partition.
+- When `acks` is 0, the proxy closes the connection, because that produce has no response.
 
-- Set the error on the affected partition and clear that partition's records.
-- Other partitions in the same fetch may succeed.
+### Fetch
 
-The error codes differ between produce and fetch. They were checked against the Java clients in kafka-clients 4.3.1; see [ADR 0004](adr/0004-fail-closed-on-storage-errors.md).
+| Situation | Error code |
+| --- | --- |
+| The store is unavailable, times out, throttles, or denies access | `UNKNOWN_SERVER_ERROR` |
+| No mapping has the envelope's storage ID | `UNKNOWN_SERVER_ERROR` |
+| The topic name cannot be resolved from its topic ID | `UNKNOWN_SERVER_ERROR` |
+| The object is larger than the envelope declares | `UNKNOWN_SERVER_ERROR` |
+| The envelope is malformed, or declares more than `maxValueBytes` | `CORRUPT_MESSAGE` |
+| The object is missing | `CORRUPT_MESSAGE` |
+| The downloaded size or digest does not match | `CORRUPT_MESSAGE` |
+| The storage ID names a mapping that does not cover the topic | `CORRUPT_MESSAGE` |
 
-On produce:
+A failure covers one partition. The proxy sets the error on it and clears its records. Other partitions in the same fetch may succeed.
 
-- `REQUEST_TIMED_OUT` when the store is unavailable, times out, throttles, or denies access, or when the topic's mapping is in conflict. It is retriable and does not make clients refresh metadata.
-- `MESSAGE_TOO_LARGE` when the value is larger than `maxValueBytes`.
+The two codes look different to an application:
 
-On fetch:
+- `UNKNOWN_SERVER_ERROR`: the Java consumer logs a warning and fetches again, and the application sees no error. Watch for these in proxy metrics and logs.
+- `CORRUPT_MESSAGE`: the Java consumer raises an error to the application.
 
-- `UNKNOWN_SERVER_ERROR` when the store is unavailable, times out, throttles, or denies access, or when no mapping with the envelope's storage ID is known. The consumer logs a warning and fetches again, and the application sees no error. Report these through proxy metrics and logs.
-- `CORRUPT_MESSAGE` when the envelope is malformed, the digest or size does not match, the object is missing, or the storage ID names a mapping that does not cover the topic. The Java consumer raises an error to the application.
-- Never use `INVALID_RECORD`, `REQUEST_TIMED_OUT`, or `KAFKA_STORAGE_ERROR` on fetch.
+Never use `INVALID_RECORD`, `REQUEST_TIMED_OUT`, or `KAFKA_STORAGE_ERROR` on fetch. The codes were checked against the Java clients in kafka-clients 4.3.1.
 
-Error messages do not include payloads, object keys, or credentials. Do not complete the filter stage exceptionally unless the message cannot be rewritten. An exceptional stage closes the connection.
+### Download bounds
+
+- An object larger than the envelope declares is refused while it arrives, so the proxy never buffers it whole.
+- The client's call timeout covers the body, not only the response headers. A body that stops arriving ends the fetch.
+
+### What failures reveal
+
+Error messages do not include payloads, object keys, or credentials. The filter completes a filter stage exceptionally only when the message cannot be rewritten, because that closes the connection.
 
 ## Retention
 
@@ -170,32 +229,52 @@ An unknown implementation name fails proxy startup and lists the known names.
 | `endpointOverride` | no | | HTTP(S) endpoint for MinIO or LocalStack. Test and development only |
 | `pathStyleAccess` | no | `false` | Path-style addressing for that endpoint. Test and development only |
 
-The envelope, object keys, ownership rule, error codes, size limits, and the rule that the filter never deletes are fixed by the filter. No implementation can change them. A store reports failures as not found, access denied, throttled or unavailable, timeout, or other, and the filter chooses the error code ([ADR 0004](adr/0004-fail-closed-on-storage-errors.md)).
+The envelope, object keys, ownership rule, error codes, size limits, and the rule that the filter never deletes are fixed. No plugin can change them. A store reports a failure as not found, access denied, throttled or unavailable, timeout, or other, and the filter chooses the error code.
 
-Mapping fields:
+### Invalid configuration
 
-| Field | Required | Default | Purpose |
-| --- | --- | --- | --- |
-| `topics` | yes | | Topic names or glob patterns the mapping covers |
-| `bucketName` | yes | | Bucket for uploads and downloads |
-| `region` | yes | | AWS region of the bucket |
-| `roleArn` | yes | | Role the proxy assumes for this mapping |
-| `externalId` | no | | External ID sent when assuming the role. The platform should require it |
-| `keyPrefix` | no | empty | Prefix for every object key |
-| `thresholdBytes` | no | filter-wide value | Offload values strictly larger than this |
-| `state` | no | `active` | `active` or `readOnly` |
+Proxy startup fails on:
 
-Invalid configuration fails proxy startup: an unknown plugin name, a missing or unreadable mapping file, `thresholdBytes <= 0`, `maxValueBytes < thresholdBytes`, `maxValueBytes` above 2147483647, or an invalid `topicOwnership` pattern. A mapping that is invalid is rejected and reported, and it does not stop other mappings from loading. A mapping is invalid when `bucketName`, `region`, or `roleArn` is blank or malformed, or when its `topics` are empty. `roleArn` must look like `arn:aws:iam::{12-digit account}:role/{path and name}`. It is also invalid when `region` is not an AWS region known to the SDK, when `externalId` is not 2 to 1224 characters from letters, digits, and `_+=,.@:/-`, or when `keyPrefix` is longer than 512 UTF-8 bytes, starts with `/`, or contains `..`, `\`, whitespace, or control characters.
+- an unknown plugin name
+- a missing or unreadable mapping file
+- `thresholdBytes <= 0`
+- `maxValueBytes < thresholdBytes`, or `maxValueBytes` above 2147483647
+- an invalid `topicOwnership` pattern
 
-The proxy assumes each mapping's role using its own identity from the default AWS credential chain or a workload identity. It does not use its own identity for team buckets. Production S3 connections require TLS with certificate verification. `endpointOverride` may use HTTP only in test and development configuration.
+### Credentials and transport
+
+- The proxy assumes each mapping's role using its own identity, from the default AWS credential chain or a workload identity. It never uses its own identity on team buckets.
+- Production S3 connections require TLS with certificate verification. `endpointOverride` may use HTTP only in test and development.
 
 ## Runtime
 
-Implement `ProduceRequestFilter` and `FetchResponseFilter`, not the generic request and response interfaces. Rewrite records with `RecordStream` from `kroxylicious-kafka-message-tools` so batches, headers, control records, and producer fields stay intact.
+These rules bind the implementation.
 
-Resolve storage from the mapping snapshot. Create stores and credentials providers on first use, keep them in size-bounded caches, and close them when evicted and from `FilterFactory.close`. Close an evicted resource away from the filter thread: tearing down a client's connection pool blocks. Group resources whose lifetimes depend on each other, so none is left using a closed one. Filter methods must not block, with one known exception: the first use of a region or topic builds its client or credentials provider on the calling thread, and only callers that need that same region or topic wait for it. Uploads and downloads return `CompletionStage`. Bound anything that can queue behind a slow dependency, and shed rather than accumulate. A cache holds at most its capacity at every moment, counting the keys still being built; when every slot is being built, refuse a new key retriably rather than letting the cache grow past its bound. Handing an async client work that still has to resolve is not the same as not blocking: check what the client does on the calling thread before it reaches its own timed pipeline, resolve such values first, and bound that wait yourself where the client's timeout does not reach it.
+**Interfaces**
 
-Log topic, partition, value size, and a short digest prefix. Do not log payloads, full object keys, URLs, credentials, or authorization headers. Redact a failure a dependency may log itself before handing it back to that dependency: the AWS SDK logs whatever escapes its background credential refresh, so an assume-role failure is replaced where it is thrown rather than where the filter reports it.
+- Implement `ProduceRequestFilter` and `FetchResponseFilter`, not the generic request and response interfaces.
+- Rewrite records with `RecordStream` from `kroxylicious-kafka-message-tools`, so batches, headers, control records, and producer fields stay intact.
+- Resolve storage from the mapping snapshot.
+
+**Not blocking**
+
+- Filter methods must not block. Uploads and downloads return `CompletionStage`.
+- One exception is accepted: the first use of a region or topic builds its client or credentials provider on the calling thread. Only callers that need the same region or topic wait for it.
+- Check what an async client does on the calling thread before it reaches its own timed pipeline. Resolve such values first, and bound that wait where the client's timeout does not reach it.
+
+**Resources**
+
+- Create stores and credentials providers on first use and keep them in size-bounded caches.
+- Close them on eviction, away from the filter thread, and from `FilterFactory.close`.
+- Group resources whose lifetimes depend on each other, so none is left using a closed one.
+- A cache holds at most its capacity, counting keys still being built. When every slot is being built, refuse a new key retriably.
+- Bound anything that can queue behind a slow dependency, and shed rather than accumulate.
+
+**Logging**
+
+- Log topic, partition, value size, and a short digest prefix.
+- Do not log payloads, full object keys, URLs, credentials, or authorization headers.
+- Redact a failure before handing it back to a dependency that may log it. The AWS SDK logs whatever escapes its background credential refresh, so an assume-role failure is replaced where it is thrown.
 
 ## Filter order
 
@@ -215,73 +294,6 @@ defaultFilters:
 - The threshold and `maxValueBytes` apply to the value as the claim-check filter sees it, which is the ciphertext when encryption runs before it.
 
 Broker-side checks see the envelope too. A topic with broker-side schema validation, such as Confluent Schema Validation, rejects the envelope. Do not map such a topic.
-
-## Operator notes
-
-Install the plugin by unzipping `record-claim-check-plugin.zip`, built by `./gradlew pluginZip`, into the proxy's `classpath-plugins/` directory. That adds `classpath-plugins/claim-check/`. Alternatively build an image with `deploy/docker/build-image.sh`. Kroxylicious 0.25.0 marks loading plugins from that directory as an Alpha feature that may change or be removed without warning ([ADR 0011](adr/0011-plugin-distribution-layout.md)).
-
-The proxy's own role needs `sts:AssumeRole` and nothing on team buckets. Limit it to roles under a dedicated path:
-
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Action": "sts:AssumeRole",
-      "Resource": "arn:aws:iam::*:role/claim-check/*"
-    }
-  ]
-}
-```
-
-Each team creates a role for its mapping. Its permission policy grants `s3:PutObject` and `s3:GetObject` on the bucket and prefix. It does not grant `s3:DeleteObject`. Add `s3:ListBucket` on the bucket, limited to the prefix, so a missing object returns 404 and not 403:
-
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Action": ["s3:PutObject", "s3:GetObject"],
-      "Resource": "arn:aws:s3:::example-claim-checks-orders/claim-checks/*"
-    },
-    {
-      "Effect": "Allow",
-      "Action": "s3:ListBucket",
-      "Resource": "arn:aws:s3:::example-claim-checks-orders",
-      "Condition": { "StringLike": { "s3:prefix": "claim-checks/*" } }
-    }
-  ]
-}
-```
-
-Its trust policy trusts the proxy and requires the mapping's external ID:
-
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Principal": { "AWS": "arn:aws:iam::111122223333:role/claim-check-proxy" },
-      "Action": "sts:AssumeRole",
-      "Condition": { "StringEquals": { "sts:ExternalId": "example-external-id-change-me" } }
-    }
-  ]
-}
-```
-
-All account ids, role names, bucket names, and external IDs above are placeholders.
-
-Set the bucket lifecycle expiration to at least the longest retention of the mapping's topics. A shorter expiration makes fetch fail for records that are still in the log.
-
-Clients that bypass the proxy see envelopes. Point every producer and consumer that should observe original values at the proxy bootstrap.
-
-Before the proxy takes production traffic, review two accepted risks against your own deployment. The test suites run against fakes and a loopback LocalStack container, so they cannot show what these cost in production. The reasoning is in [Accepted Risks Requiring Deployment Review](architecture.md#accepted-risks-requiring-deployment-review).
-
-- **Event-loop stalls:** the first request for a region, or for a role and topic within a region, builds its AWS clients on a Netty event loop, with no timeout. Measure that first use under the production CPU limit after a cold start ([measurement runbook](guides/measuring-accepted-risks.md)), and decide whether the stall is acceptable or the clients must be built before traffic arrives.
-- **Client eviction and shutdown:** the caches hold at most 32 regions and 512 credentials providers per region, and these limits are fixed. Check that they cover your regions and topics, that the pod's termination grace period covers closing the clients, and that every producer and consumer tolerates the retriable failures that in-flight requests get during a restart.
 
 ## Decisions
 
