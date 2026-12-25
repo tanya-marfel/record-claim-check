@@ -422,7 +422,7 @@ nor can make it.
 - **Least-privilege IAM and retention:** The proxy identity holds only `sts:AssumeRole` and never accesses team buckets
   directly ([ADR 0009](adr/0009-assume-one-role-per-storage-mapping.md)). Each S3 call assumes the mapping's role, sends
   the `roleArn` account ID as expected bucket owner, and must use TLS with certificate verification in production;
-  a plaintext `endpointOverride` is accepted with a warning. The
+  a plaintext `endpointOverride` is accepted with a warning, so only the deployment can enforce this. The
   filter never deletes S3 objects; bucket lifecycle expiration covers topic retention
   ([ADR 0005](adr/0005-retain-objects-with-topic-retention.md)).
 - **Data redaction:** Logs, `toString()` methods, and exception chains omit payloads, full object keys, URLs,

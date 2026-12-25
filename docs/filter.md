@@ -87,7 +87,7 @@ The whole file is rejected, not single entries, when it cannot be parsed:
 
 ## What is offloaded
 
-On produce, a record value larger than the mapping's `thresholdBytes` is uploaded to the mapping's bucket and replaced with an envelope. The default threshold is 1 MiB (`1048576`). A value of exactly `thresholdBytes` stays in the record. A value larger than `maxValueBytes` fails the produce.
+On produce, a record value larger than the mapping's `thresholdBytes` is uploaded to the mapping's bucket and replaced with an envelope. The default threshold is 1 MiB (`1048576`). A value of exactly `thresholdBytes` stays in the record. On a topic with an `active` mapping, a value larger than `maxValueBytes` fails the produce. On other topics the limit does not apply, and the broker applies its own ([ADR 0008](adr/0008-team-owned-storage-mappings.md)).
 
 These stay in the Kafka record:
 
@@ -137,7 +137,7 @@ The filter fails closed: it never stores the original value on the broker after 
 | The store is unavailable, times out, throttles, or denies access | `REQUEST_TIMED_OUT` |
 | Two `active` mappings cover the topic | `REQUEST_TIMED_OUT` |
 | The topic name cannot be resolved from its topic ID | `REQUEST_TIMED_OUT` |
-| A value is larger than `maxValueBytes` | `MESSAGE_TOO_LARGE` |
+| A value on a mapped topic is larger than `maxValueBytes` | `MESSAGE_TOO_LARGE` |
 
 `REQUEST_TIMED_OUT` is retriable and does not make clients refresh metadata.
 
@@ -212,7 +212,7 @@ defaultFilters:
 | `objectStoreConfig` | per store | | Configuration of that implementation |
 | `topicOwnership` | yes | | List of `namespace` and `topics` patterns that say which topics each namespace may register |
 | `thresholdBytes` | no | `1048576` | Threshold for mappings that do not set their own |
-| `maxValueBytes` | no | `16777216` | Reject values larger than this (16 MiB). A mapping cannot raise it |
+| `maxValueBytes` | no | `16777216` | Reject values on mapped topics larger than this (16 MiB). A mapping cannot raise it |
 
 An unknown implementation name fails proxy startup and lists the known names.
 
@@ -244,7 +244,7 @@ Proxy startup fails on:
 ### Credentials and transport
 
 - The proxy assumes each mapping's role using its own identity, from the default AWS credential chain or a workload identity. It never uses its own identity on team buckets.
-- Production S3 connections require TLS with certificate verification. `endpointOverride` may use HTTP only in test and development.
+- Production S3 connections require TLS with certificate verification. `endpointOverride` may use HTTP only in test and development. The filter does not enforce this: it accepts an HTTP endpoint in any environment and logs a warning, so the deployment must enforce it.
 
 ## Runtime
 

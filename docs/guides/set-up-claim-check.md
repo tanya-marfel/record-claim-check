@@ -28,7 +28,7 @@ Kroxylicious 0.25.0 marks loading plugins from that directory as an Alpha featur
 
 ## 2. Limit the proxy's own role
 
-The proxy's role needs `sts:AssumeRole` and nothing on team buckets. Limit it to roles under a dedicated path:
+The proxy's role needs `sts:AssumeRole` and nothing on team buckets. Limit it to roles under a dedicated path in the teams' accounts, with one entry for each account:
 
 ```json
 {
@@ -37,13 +37,16 @@ The proxy's role needs `sts:AssumeRole` and nothing on team buckets. Limit it to
     {
       "Effect": "Allow",
       "Action": "sts:AssumeRole",
-      "Resource": "arn:aws:iam::*:role/claim-check/*"
+      "Resource": [
+        "arn:aws:iam::111122223333:role/claim-check/*",
+        "arn:aws:iam::444455556666:role/claim-check/*"
+      ]
     }
   ]
 }
 ```
 
-The `*` in that ARN allows roles in any account. If you know the teams' account IDs, list them instead.
+A `*` in place of the account ID lets the proxy assume a `claim-check/` role in any account that trusts it. Use it only if you cannot list the accounts and have accepted that reach.
 
 ## 3. Create the team's bucket
 
@@ -133,6 +136,8 @@ defaultFilters:
 
 If you run other filters, place `claim-check` last ([filter order](../filter.md#filter-order)).
 
+In production, leave `endpointOverride` unset, so that the proxy connects to AWS over TLS. The filter does not reject an `http` endpoint: it only logs `S3 endpoint override uses plaintext HTTP` at startup. Block it in your deployment checks.
+
 Restart the proxy. Later changes to the mapping file apply without a restart.
 
 ## 7. Point clients at the proxy
@@ -160,7 +165,7 @@ The proxy logs these messages at `WARN`. A store failure logs only its `reason`,
 | What you see | Likely cause | What to do |
 | --- | --- | --- |
 | No object in the bucket, and `Rejected storage mapping` | A field is invalid, the namespace does not own a topic, or the storage ID is used twice | Fix the reason given in the log line |
-| No object in the bucket, and no warning | No `active` mapping covers the topic, or the value is not larger than the threshold | Check `topics`, `state`, and `thresholdBytes`. A large value on an unmapped topic goes to the broker, which applies its own size limit |
+| No object in the bucket, and no warning | No `active` mapping covers the topic, or the value is not larger than the threshold | Check `topics`, `state`, and `thresholdBytes`. A large value on an unmapped topic goes to the broker, which applies its own size limit; `maxValueBytes` does not apply to it |
 | `Failed to reload storage mappings` | The mapping file is missing or cannot be parsed. The previous mappings stay in use | Fix the [mapping file](../filter.md#mapping-file) |
 | `Conflicting active mappings` | Two `active` mappings cover the topic | Set one to `readOnly` or narrow its topics |
 | `Rejecting produce record exceeding maxValueBytes` | The value is too large | Send smaller values, or raise `maxValueBytes` |
