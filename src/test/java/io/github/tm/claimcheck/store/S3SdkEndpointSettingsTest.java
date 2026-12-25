@@ -51,6 +51,7 @@ import software.amazon.awssdk.services.sts.model.StsException;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -399,6 +400,19 @@ class S3SdkEndpointSettingsTest {
         var remembered = assertThrows(IllegalStateException.class, () -> clients.clientFor(TestTargets.ORDERS));
 
         assertNamesTheOptInAndNotTheEndpoint(remembered);
+    }
+
+    @Test
+    void aRefusedRegionDoesNotEvictTheClientsAFullCacheAlreadyHolds() {
+        clients = new S3Clients(S3ObjectStoreConfig.defaults(), PROXY_IDENTITY, 1, 1);
+        var cached = clients.clientFor(TestTargets.ORDERS);
+        writeConfigFile("[default]\nendpoint_url = " + PLAINTEXT_ENDPOINT + "\n");
+
+        assertThrows(IllegalStateException.class, () -> clients.clientFor(TestTargets.PAYMENTS));
+        assertThrows(IllegalStateException.class, () -> clients.clientFor(TestTargets.PAYMENTS));
+
+        assertSame(cached, clients.clientFor(TestTargets.ORDERS),
+                "the usable clients must not make room for ones that cannot be built");
     }
 
     private void writeStsEndpoint(String endpoint) {

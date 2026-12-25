@@ -62,6 +62,32 @@ class BoundedResourceCacheTest {
     }
 
     @Test
+    void asksBeforeEvictingOnlyWhenANewKeyWouldEvict() {
+        var asked = new ArrayList<String>();
+        try (var cache = cacheOf(ONE_ENTRY)) {
+            cache.get("a", Resource::new, asked::add);
+            cache.get("a", Resource::new, asked::add);
+            cache.get("b", Resource::new, asked::add);
+
+            assertEquals(List.of("b"), asked);
+        }
+    }
+
+    @Test
+    void keepsEveryEntryWhenTheQuestionBeforeEvictionFails() {
+        try (var cache = cacheOf(ONE_ENTRY)) {
+            var a = cache.get("a", Resource::new);
+
+            assertThrows(IllegalStateException.class, () -> cache.get("b", Resource::new, key -> {
+                throw new IllegalStateException("cannot be built");
+            }));
+
+            assertFalse(a.closed, "a refused key must not cost a cached resource");
+            assertSame(a, cache.get("a", Resource::new));
+        }
+    }
+
+    @Test
     void evictsLeastRecentlyUsedAtCapacityAndClosesIt() {
         try (var cache = cacheOf(TWO_ENTRIES)) {
             var a = cache.get("a", Resource::new);

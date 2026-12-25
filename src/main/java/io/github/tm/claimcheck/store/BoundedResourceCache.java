@@ -16,6 +16,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 import org.slf4j.Logger;
@@ -120,6 +121,26 @@ final class BoundedResourceCache<K, V extends AutoCloseable> implements AutoClos
             closeAsync(evicted);
         }
         return builds ? build(key, slot, factory) : awaitBuild(slot);
+    }
+
+    /**
+     * As {@link #get(Object, Function)}, but runs {@code beforeEviction} first when adding
+     * {@code key} would evict an entry, so that a key which cannot be built costs nothing already
+     * cached. It runs on the calling thread and outside the critical section, so no other lookup
+     * waits for it.
+     *
+     * @throws RuntimeException whatever {@code beforeEviction} threw, with the cache unchanged
+     */
+    V get(K key, Function<K, V> factory, Consumer<K> beforeEviction) {
+        Objects.requireNonNull(key, "key");
+        if (wouldEvict(key)) {
+            beforeEviction.accept(key);
+        }
+        return get(key, factory);
+    }
+
+    private synchronized boolean wouldEvict(K key) {
+        return !closed && !entries.containsKey(key) && entries.size() >= capacity;
     }
 
     private V build(K key, CompletableFuture<V> slot, Function<K, V> factory) {

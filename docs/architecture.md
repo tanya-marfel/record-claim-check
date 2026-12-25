@@ -311,7 +311,8 @@ without the other.
   here ([accepted risk](#event-loop-stalls)) and when the cleanup executor rejects the close of an evicted entry
   ([accepted risk](#client-eviction-and-shutdown)).
 - **Cache bound.** A cache holds at most its capacity, counting keys still being built. A key being built is never
-  evicted. When every slot is being built, a new key is refused retriably.
+  evicted. When every slot is being built, a new key is refused retriably. Before a new region evicts another, its
+  clients are built once and discarded, so a region whose endpoints are refused evicts nothing.
 - **Call limits.** Each S3 and STS call is limited to 30 s in total, 10 s per attempt, and 3 attempts.
 - **Transport.** `SdkEndpointPolicy` reads the endpoint that the SDK resolved for each client and keeps no client with
   a plaintext one unless `allowPlaintextEndpoint` is set. A rejection is logged once and repeated for 30 s without

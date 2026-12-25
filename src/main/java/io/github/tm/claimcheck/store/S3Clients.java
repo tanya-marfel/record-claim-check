@@ -235,7 +235,16 @@ final class S3Clients implements S3ClientSupplier {
     }
 
     private RegionResources regionFor(StorageTarget target) {
-        return regions.get(target.region(), this::buildRegion);
+        return regions.get(target.region(), this::buildRegion, this::requireBuildableClients);
+    }
+
+    /**
+     * Builds and discards the clients of {@code region}, so that a region whose endpoints are
+     * refused is refused before another region's clients are evicted to make room for it.
+     */
+    private void requireBuildableClients(String region) {
+        buildS3Client(region).close();
+        buildStsClient(region).close();
     }
 
     private RegionResources buildRegion(String region) {
