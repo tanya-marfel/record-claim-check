@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -27,15 +28,19 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
+import static org.junit.jupiter.params.provider.Arguments.arguments;
 
 /**
  * Runs the scripts under {@code deploy/} against stand-ins for {@code docker}, {@code kind}, and
@@ -54,87 +59,7 @@ class DeployScriptsTest {
     private static final String PRODUCER_REPORTS_A_LATENCY = "reports-a-latency";
     private static final Map<String, String> STALE_IMAGE_OVERRIDE = Map.of("IMAGE", "stale-override:0");
     private static final Pattern PROXY_IMAGE_IN_MANIFEST = Pattern.compile("image:\\s*(claim-check-proxy:\\S+)");
-
-    private static final String SMOKE_CONSUMER_STUB = """
-            emit() {
-              if [ "$3" -eq 0 ]; then
-                head -c "$1" /dev/zero | tr '\\0' "$2"
-              else
-                head -c $(($3 - 1)) /dev/zero | tr '\\0' "$2"
-                printf '\\0'
-                head -c $(($1 - $3)) /dev/zero | tr '\\0' "$2"
-              fi
-              echo
-            }
-            case " $* " in
-              *" claim-check-proxy:9192 "*)
-                emit "${LENGTH_OF_RECORD_1:-1024}" b "${NUL_IN_RECORD_1:-0}"
-                emit 1025 c "${NUL_IN_RECORD_2:-0}"
-                emit 5000 a "${NUL_IN_RECORD_3:-0}" ;;
-              *)
-                emit 1024 b "${NUL_IN_BROKER_VALUE:-0}"
-                echo "KRC1 stand-in envelope one"
-                echo "KRC1 stand-in envelope two" ;;
-            esac
-            """;
-
-    private static final String SMOKE_BUCKET_CASES = """
-            *awslocal*)
-              rest=${all#*claim-checks/}
-              topic=${rest%%/*}
-              echo "2026-12-22 10:00:00       1025 claim-checks/$topic/aaa"
-              echo "2026-12-22 10:00:00       5000 claim-checks/$topic/bbb" ;;
-            *"env TOPIC="*)
-              topic=${all#*TOPIC=}
-              topic=${topic%% *}
-              echo "1025 claim-checks/$topic/aaa"
-              echo "5000 claim-checks/$topic/bbb" ;;
-            """;
-
-    private static final String MEASUREMENT_CLUSTER_CASES = """
-            *"spec.replicas"*) echo "${PROXY_REPLICAS:-1}" ;;
-            *"get deployment"*) echo 1 ;;
-            *"get pods"*) echo pod/claim-check-proxy-abc ;;
-            *" logs "*) echo "2026-12-22T10:00:00Z Created AWS clients for region=eu-west-1" ;;
-            """;
-
-    private static final String MEASUREMENT_PRODUCER_STUB = """
-            echo "$*" >> "$POD_TMP/producer-args.log"
-            inside_the_window="51 records sent, 50.0 records/sec (0.00 MB/sec), 3.10 ms avg latency, 7.00 ms max latency."
-            outside_the_window="100 records sent, 50.0 records/sec (0.00 MB/sec), 3.20 ms avg latency, 9.00 ms max latency."
-            total_of_all="1500 records sent, 49.8 records/sec (0.04 MB/sec), 3.15 ms avg latency, 585.00 ms max latency, 3 ms 50th, 4 ms 95th, 6 ms 99th, 8 ms 99.9th."
-            total_of_all_but_one="1499 records sent, 49.8 records/sec (0.04 MB/sec), 3.15 ms avg latency, 585.00 ms max latency, 3 ms 50th, 4 ms 95th, 6 ms 99th, 8 ms 99.9th."
-            case " $* " in
-              *" --num-records 1500 "*)
-                case "$PRODUCER_BEHAVIOUR" in
-                  load-reports-nothing) ;;
-                  load-reports-only-inside-the-window) echo "$inside_the_window" ;;
-                  load-reports-only-outside-the-window) sleep 1.5; echo "$outside_the_window" ;;
-                  load-fails-after-reporting)
-                    echo "$inside_the_window"
-                    echo "$outside_the_window"
-                    echo "ERROR: lost the connection to the proxy" >&2
-                    exit 1 ;;
-                  load-loses-a-record-but-exits-normally)
-                    echo "$inside_the_window"; sleep 1.5; echo "$outside_the_window"
-                    echo "java.util.concurrent.TimeoutException: Expiring 1 record(s)" >&2
-                    echo "$total_of_all_but_one" ;;
-                  produce-fails-while-the-load-runs)
-                    echo $$ > "$POD_TMP/load.pid"
-                    while :; do /bin/sleep 0.1; done ;;
-                  *) echo "$inside_the_window"; sleep 1.5; echo "$outside_the_window"; echo "$total_of_all" ;;
-                esac ;;
-              *)
-                case "$PRODUCER_BEHAVIOUR" in
-                  produce-fails-while-the-load-runs)
-                    while [ ! -s "$POD_TMP/load.pid" ]; do /bin/sleep 0.05; done
-                    echo "ERROR: could not send the record" >&2; exit 1 ;;
-                  exits-with-an-error) echo "ERROR: could not send the record" >&2; exit 1 ;;
-                  reports-no-record) echo "Exception in the send callback" ;;
-                  *) echo "1 records sent, 7.5 records/sec (0.04 MB/sec), 133.00 ms avg latency, 133.00 ms max latency, 133 ms 50th." ;;
-                esac ;;
-            esac
-            """;
+    private static final String STUB_SCRIPTS = "/deploy-stubs/";
 
     private static final List<String> INHERITED_ENVIRONMENT = List.of("TMPDIR", "LANG", "LC_ALL");
 
@@ -160,6 +85,20 @@ class DeployScriptsTest {
         stubBin = Files.createDirectories(workDirectory.resolve("stub-bin"));
         podTmp = Files.createDirectories(workDirectory.resolve("pod-tmp"));
         callsLog = workDirectory.resolve("calls.log");
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("stubScripts")
+    void everyStubScriptIsValidShell(String name, Path script) throws Exception {
+        checkSyntaxOf(script).assertSucceeded();
+    }
+
+    static Stream<Arguments> stubScripts() throws Exception {
+        try (var scripts = Files.list(Path.of(DeployScriptsTest.class.getResource(STUB_SCRIPTS).toURI()))) {
+            var found = scripts.sorted().map(script -> arguments(script.getFileName().toString(), script)).toList();
+            assertFalse(found.isEmpty(), "no stub scripts found under " + STUB_SCRIPTS);
+            return found.stream();
+        }
     }
 
     @ParameterizedTest(name = "{0}")
@@ -454,12 +393,12 @@ class DeployScriptsTest {
     private Result runSmokeTest(Map<String, String> corruption) throws IOException, InterruptedException {
         Path kafkaBin = installKafkaTools(Map.of(
                 "kafka-console-producer.sh", "cat >/dev/null\n",
-                "kafka-console-consumer.sh", SMOKE_CONSUMER_STUB));
+                "kafka-console-consumer.sh", stubScript("smoke-consumer.sh")));
         return runPodScript("smoke.sh", kafkaBin, corruption);
     }
 
     private Result runMeasurement(String producerBehaviour, Map<String, String> extraEnvironment) throws IOException, InterruptedException {
-        Path kafkaBin = installKafkaTools(Map.of("kafka-producer-perf-test.sh", MEASUREMENT_PRODUCER_STUB));
+        Path kafkaBin = installKafkaTools(Map.of("kafka-producer-perf-test.sh", stubScript("measurement-producer.sh")));
         installMeasurementClock();
         Map<String, String> environment = new HashMap<>(Map.of("RUNS", "1", "PRODUCER_BEHAVIOUR", producerBehaviour));
         environment.putAll(extraEnvironment);
@@ -481,6 +420,12 @@ class DeployScriptsTest {
 
     private Path kubeconfig() {
         return workDirectory.resolve("kubeconfig/config");
+    }
+
+    private static Result checkSyntaxOf(Path script) throws IOException, InterruptedException {
+        var process = new ProcessBuilder("sh", "-n", script.toString()).redirectErrorStream(true).start();
+        var output = new String(process.getInputStream().readAllBytes(), UTF_8);
+        return new Result(process.waitFor(), output);
     }
 
     private Result run(Map<String, String> environment, String script, String... arguments) throws IOException, InterruptedException {
@@ -548,14 +493,7 @@ class DeployScriptsTest {
     }
 
     private void installDockerThatSuppliesProxyLibraries(Path proxyLibraries) throws IOException {
-        installStub("docker", """
-                case "$1" in
-                  create) echo stub-container ;;
-                  cp) mkdir -p "$3" && cp -R "%s/." "$3" ;;
-                  rm) ;;
-                  *) echo "unexpected docker $*" >&2; exit 2 ;;
-                esac
-                """.formatted(proxyLibraries));
+        installStubFromScripts("docker", Map.of("PROXY_LIBRARIES", proxyLibraries.toString()), "docker-supplying-proxy-libraries.sh");
     }
 
     private Path repositoryWithStubsForUp() throws IOException {
@@ -610,27 +548,36 @@ class DeployScriptsTest {
     }
 
     private void installKubectlForSmokeTest(String failingArgument) throws IOException {
-        installKubectlThatRunsPodScriptsLocally(failingArgument, SMOKE_BUCKET_CASES);
+        installKubectlThatRunsPodScriptsLocally(failingArgument, "cluster-queries-of-the-smoke-test.sh");
     }
 
     private void installKubectlForMeasurement(String failingArgument) throws IOException {
-        installKubectlThatRunsPodScriptsLocally(failingArgument, MEASUREMENT_CLUSTER_CASES);
+        installKubectlThatRunsPodScriptsLocally(failingArgument, "cluster-queries-of-the-measurement.sh");
     }
 
-    private void installKubectlThatRunsPodScriptsLocally(String failingArgument, String clusterCases) throws IOException {
-        String failure = failingArgument == null ? "" : "*\"" + failingArgument + "\"*) echo \"stub: kubectl failed\" >&2; exit 1 ;;";
-        installStub("kubectl", """
-                echo "kubectl $*" >> "$CALLS_LOG"
-                all="$*"
-                case "$all" in
-                  %s
-                  *"exec -i deploy/kafka"*)
-                    while [ "$1" != "--" ]; do shift; done
-                    shift
-                    sed -e "s#/tmp/#$POD_TMP/#g" -e "s#/opt/kafka/bin#$KAFKA_BIN#" | "$@" ;;
-                  %s
-                esac
-                """.formatted(failure, clusterCases));
+    private void installKubectlThatRunsPodScriptsLocally(String failingArgument, String clusterQueries) throws IOException {
+        installStubFromScripts("kubectl", Map.of("FAILING_ARGUMENT", failingArgument == null ? "" : failingArgument),
+                clusterQueries, "kubectl-running-pod-scripts-locally.sh");
+    }
+
+    private void installStubFromScripts(String name, Map<String, String> variables, String... scripts) throws IOException {
+        var stub = new StringBuilder();
+        variables.forEach((variable, value) -> stub.append(variable).append('=').append(shellQuoted(value)).append('\n'));
+        for (String script : scripts) {
+            stub.append(stubScript(script));
+        }
+        installStub(name, stub.toString());
+    }
+
+    private static String shellQuoted(String value) {
+        return "'" + value.replace("'", "'\\''") + "'";
+    }
+
+    private static String stubScript(String name) throws IOException {
+        try (var script = DeployScriptsTest.class.getResourceAsStream(STUB_SCRIPTS + name)) {
+            assertNotNull(script, "missing stub script " + STUB_SCRIPTS + name);
+            return new String(script.readAllBytes(), UTF_8);
+        }
     }
 
     private void installStub(String name, String body) throws IOException {
