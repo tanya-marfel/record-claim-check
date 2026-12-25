@@ -103,6 +103,8 @@ class DeployScriptsTest {
             echo "$*" >> "$POD_TMP/producer-args.log"
             inside_the_window="51 records sent, 50.0 records/sec (0.00 MB/sec), 3.10 ms avg latency, 7.00 ms max latency."
             outside_the_window="100 records sent, 50.0 records/sec (0.00 MB/sec), 3.20 ms avg latency, 9.00 ms max latency."
+            total_of_all="1500 records sent, 49.8 records/sec (0.04 MB/sec), 3.15 ms avg latency, 585.00 ms max latency, 3 ms 50th, 4 ms 95th, 6 ms 99th, 8 ms 99.9th."
+            total_of_all_but_one="1499 records sent, 49.8 records/sec (0.04 MB/sec), 3.15 ms avg latency, 585.00 ms max latency, 3 ms 50th, 4 ms 95th, 6 ms 99th, 8 ms 99.9th."
             case " $* " in
               *" --num-records 1500 "*)
                 case "$PRODUCER_BEHAVIOUR" in
@@ -114,16 +116,28 @@ class DeployScriptsTest {
                     echo "$outside_the_window"
                     echo "ERROR: lost the connection to the proxy" >&2
                     exit 1 ;;
-                  *) echo "$inside_the_window"; sleep 1.5; echo "$outside_the_window" ;;
+                  load-loses-a-record-but-exits-normally)
+                    echo "$inside_the_window"; sleep 1.5; echo "$outside_the_window"
+                    echo "java.util.concurrent.TimeoutException: Expiring 1 record(s)" >&2
+                    echo "$total_of_all_but_one" ;;
+                  produce-fails-while-the-load-runs)
+                    echo $$ > "$POD_TMP/load.pid"
+                    while :; do /bin/sleep 0.1; done ;;
+                  *) echo "$inside_the_window"; sleep 1.5; echo "$outside_the_window"; echo "$total_of_all" ;;
                 esac ;;
               *)
                 case "$PRODUCER_BEHAVIOUR" in
+                  produce-fails-while-the-load-runs)
+                    while [ ! -s "$POD_TMP/load.pid" ]; do /bin/sleep 0.05; done
+                    echo "ERROR: could not send the record" >&2; exit 1 ;;
                   exits-with-an-error) echo "ERROR: could not send the record" >&2; exit 1 ;;
                   reports-no-record) echo "Exception in the send callback" ;;
                   *) echo "1 records sent, 7.5 records/sec (0.04 MB/sec), 133.00 ms avg latency, 133.00 ms max latency, 133 ms 50th." ;;
                 esac ;;
             esac
             """;
+
+    private static final List<String> INHERITED_ENVIRONMENT = List.of("TMPDIR", "LANG", "LC_ALL");
 
     private static Path deployDirectory;
 
@@ -193,6 +207,21 @@ class DeployScriptsTest {
         }
 
         assertOverlapCheckFailed(runOverlapCheck(pluginDirectory), "No JAR found");
+    }
+
+    @Test
+    void aScriptSeesOnlyTheSettingsTheTestGivesItAndNotTheCallersEnvironment() {
+        Map<String, String> callersEnvironment = Map.of(
+                "SMALL_BYTES", "0",
+                "LARGE_BYTES", "abc",
+                "RUNS", "0",
+                "KUBE_CONTEXT", "some-other-cluster",
+                "KUBECONFIG", "/home/someone/.kube/config",
+                "TMPDIR", "/var/tmp");
+
+        Map<String, String> environment = environmentOfAScript(callersEnvironment, Map.of("RUNS", "1"));
+
+        assertEquals(Map.of("RUNS", "1", "TMPDIR", "/var/tmp"), environment);
     }
 
     @Test
@@ -282,6 +311,7 @@ class DeployScriptsTest {
                 "cold, warm, their difference, the load's median window maximum outside the first use, and its maximum during it: " + result.output());
         assertTrue(MEASUREMENT_ROW.matcher(result.output()).find(), result.output());
         result.assertOutputContains("Created AWS clients for region=eu-west-1");
+        assertEveryCreatedTopicWasDeleted();
     }
 
     @ParameterizedTest(name = "{0}")
@@ -292,6 +322,7 @@ class DeployScriptsTest {
             the background load fails after reporting latency           | load-fails-after-reporting           | the background load producer exited with status 1
             the load reports nothing while the first large produce runs | load-reports-only-outside-the-window | the background load reported no latency while the first large produce ran
             the load reports nothing outside the first large produce    | load-reports-only-inside-the-window  | the background load reported no latency outside the first large produce
+            a background send fails but the load still exits normally   | load-loses-a-record-but-exits-normally | the background load did not report all 1500 records sent
             """)
     void measurementFailsInsteadOfReportingAZeroWhenAProducerFails(String scenario, String behaviour, String expectedMessage) throws Exception {
         installKubectlForMeasurement(null);
@@ -306,6 +337,26 @@ class DeployScriptsTest {
         assertMeasurementFailed(runMeasurement(PRODUCER_REPORTS_A_LATENCY, Map.of("PROXY_REPLICAS", "3")), "has 3 replicas");
 
         assertTrue(callsContaining("rollout restart").isEmpty(), "the proxy must not be restarted: " + calls());
+    }
+
+    @Test
+    void measurementStopsTheBackgroundLoadAndDeletesWhatItCreatedWhenAProduceFails() throws Exception {
+        installKubectlForMeasurement(null);
+
+        Result result = runMeasurement("produce-fails-while-the-load-runs", Map.of());
+
+        assertMeasurementFailed(result, "the producer exited with an error");
+        long loadProducer = Long.parseLong(Files.readString(podTmp.resolve("load.pid")).trim());
+        try {
+            assertFalse(ProcessHandle.of(loadProducer).map(ProcessHandle::isAlive).orElse(false),
+                    "the background load must not keep running after the measurement failed");
+        }
+        finally {
+            ProcessHandle.of(loadProducer).ifPresent(ProcessHandle::destroyForcibly);
+        }
+        assertFalse(Files.exists(podTmp.resolve("first-use-load.txt")), "the load's samples must not survive into the next run");
+        assertFalse(Files.exists(podTmp.resolve("first-use-load.status")), "the load's exit status must not survive into the next run");
+        assertEveryCreatedTopicWasDeleted();
     }
 
     @ParameterizedTest(name = "{0}={1}")
@@ -366,6 +417,21 @@ class DeployScriptsTest {
         runMeasurement(PRODUCER_REPORTS_A_LATENCY, Map.of()).assertFailedWith(expectedMessage);
     }
 
+    private void assertEveryCreatedTopicWasDeleted() throws IOException {
+        List<String> topicCommands = Files.readAllLines(podTmp.resolve("topics.log"));
+        List<String> created = topicsNamedBy(topicCommands, "--create");
+        List<String> deleted = topicsNamedBy(topicCommands, "--delete");
+        assertEquals(2, created.size(), "the topic and the topic of the background load: " + topicCommands);
+        assertEquals(created.stream().sorted().toList(), deleted.stream().sorted().toList(), "every topic the run created must be deleted: " + topicCommands);
+    }
+
+    private static List<String> topicsNamedBy(List<String> topicCommands, String operation) {
+        return topicCommands.stream()
+                .filter(command -> command.contains(operation + " "))
+                .map(command -> command.replaceFirst(".*--topic (\\S+).*", "$1"))
+                .toList();
+    }
+
     private static void assertOverlapCheckFailed(Result result, String message) {
         result.assertFailedWith(message).assertOutputDoesNotContain(OVERLAP_SUCCESS_LINE);
     }
@@ -423,16 +489,29 @@ class DeployScriptsTest {
         List<String> command = new ArrayList<>(List.of("sh", script));
         command.addAll(List.of(arguments));
         ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(outputFile.toFile());
-        builder.environment().put("CLUSTER_NAME", CLUSTER);
-        builder.environment().putAll(environment);
-        builder.environment().put("PATH", stubBin + File.pathSeparator + System.getenv("PATH"));
-        builder.environment().put("CALLS_LOG", callsLog.toString());
+        Map<String, String> scriptEnvironment = environmentOfAScript(System.getenv(), environment);
+        scriptEnvironment.put("CLUSTER_NAME", CLUSTER);
+        scriptEnvironment.put("PATH", stubBin + File.pathSeparator + System.getenv("PATH"));
+        scriptEnvironment.put("CALLS_LOG", callsLog.toString());
+        builder.environment().clear();
+        builder.environment().putAll(scriptEnvironment);
         Process process = builder.start();
         if (!process.waitFor(60, TimeUnit.SECONDS)) {
             process.destroyForcibly();
             throw new AssertionError("the script did not finish within 60 seconds: " + Files.readString(outputFile));
         }
         return new Result(process.exitValue(), Files.readString(outputFile));
+    }
+
+    static Map<String, String> environmentOfAScript(Map<String, String> callersEnvironment, Map<String, String> settings) {
+        Map<String, String> environment = new HashMap<>();
+        for (String inherited : INHERITED_ENVIRONMENT) {
+            if (callersEnvironment.containsKey(inherited)) {
+                environment.put(inherited, callersEnvironment.get(inherited));
+            }
+        }
+        environment.putAll(settings);
+        return environment;
     }
 
     private List<String> calls() throws IOException {
@@ -509,7 +588,7 @@ class DeployScriptsTest {
 
     private Path installKafkaTools(Map<String, String> toolBodies) throws IOException {
         Path kafkaBin = Files.createDirectories(workDirectory.resolve("kafka-bin"));
-        writeExecutable(kafkaBin.resolve("kafka-topics.sh"), "exit 0\n");
+        writeExecutable(kafkaBin.resolve("kafka-topics.sh"), "echo \"$*\" >> \"$POD_TMP/topics.log\"\n");
         for (Map.Entry<String, String> tool : toolBodies.entrySet()) {
             writeExecutable(kafkaBin.resolve(tool.getKey()), tool.getValue());
         }

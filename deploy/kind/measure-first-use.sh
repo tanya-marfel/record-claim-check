@@ -57,6 +57,8 @@ set -eu
 bin=/opt/kafka/bin
 load_file=/tmp/first-use-load.txt
 load_status_file=/tmp/first-use-load.status
+load_records=1500
+load_pid=
 
 fail() {
     echo "FAIL: $*" >&2
@@ -81,6 +83,14 @@ delete_topic() {
     "$bin/kafka-topics.sh" --bootstrap-server "$BROKER" --delete --topic "$1" >/dev/null 2>&1 || true
 }
 
+stop_the_load_and_remove_what_this_run_created() {
+    pkill -f -- "--topic $TOPIC.load" 2>/dev/null || true
+    [ -z "$load_pid" ] || wait "$load_pid" 2>/dev/null || true
+    rm -f "$load_file" "$load_status_file"
+    delete_topic "$TOPIC"
+    delete_topic "$TOPIC.load"
+}
+
 one_record_latency_ms() {
     output=$(produce "$1" 1 "$LARGE" -1) || fail "the producer exited with an error; its last line was: $(printf '%s\n' "$output" | tail -1)"
     printf '%s\n' "$output" | tail -1 | awk -F, '
@@ -89,11 +99,14 @@ one_record_latency_ms() {
         fail "the producer did not report one record sent; its last line was: $(printf '%s\n' "$output" | tail -1)"
 }
 
+trap stop_the_load_and_remove_what_this_run_created EXIT
+trap 'exit 1' HUP INT TERM
+
 create_topic "$TOPIC"
 create_topic "$TOPIC.load"
 
 rm -f "$load_status_file"
-{ load_status=0; produce "$TOPIC.load" 1500 "$SMALL" 50 || load_status=$?; echo "$load_status" >"$load_status_file"; } |
+{ load_status=0; produce "$TOPIC.load" "$load_records" "$SMALL" 50 || load_status=$?; echo "$load_status" >"$load_status_file"; } |
     while IFS= read -r line; do printf '%s %s\n' "$(now_ms)" "$line"; done >"$load_file" &
 load_pid=$!
 sleep 10
@@ -106,10 +119,14 @@ wait "$load_pid"
 load_status=$(cat "$load_status_file" 2>/dev/null) || fail "the background load did not record how its producer ended"
 [ "$load_status" = 0 ] || fail "the background load producer exited with status $load_status, so a stall could not be seen"
 
-awk -v start="$cold_start" -v end="$cold_end" -v cold="$cold" -v warm="$warm" '
+awk -v start="$cold_start" -v end="$cold_end" -v cold="$cold" -v warm="$warm" -v load_records="$load_records" '
     function die(message) {
         print "FAIL: " message > "/dev/stderr"
         exit 1
+    }
+    / ms 50th/ {
+        if ($2 == load_records) complete = 1
+        next
     }
     / ms max latency/ {
         match($0, /[0-9.]+ ms max latency/)
@@ -127,6 +144,7 @@ awk -v start="$cold_start" -v end="$cold_end" -v cold="$cold" -v warm="$warm" '
         if (reported == 0) die("the background load reported no latency, so a stall could not be seen")
         if (inside == 0) die("the background load reported no latency while the first large produce ran, so a stall could not be seen")
         if (n == 0) die("the background load reported no latency outside the first large produce, so there is nothing to compare the first use with")
+        if (!complete) die("the background load did not report all " load_records " records sent, so a send failed or it ended early, and its latencies cannot be trusted")
         for (i = 1; i <= n; i++) {
             for (j = i + 1; j <= n; j++) {
                 if (outside[j] < outside[i]) { t = outside[i]; outside[i] = outside[j]; outside[j] = t }
@@ -134,9 +152,6 @@ awk -v start="$cold_start" -v end="$cold_end" -v cold="$cold" -v warm="$warm" '
         }
         printf "%.0f %.0f %.0f %.0f %.0f\n", cold, warm, cold - warm, outside[int((n + 1) / 2)], during
     }' "$load_file"
-
-delete_topic "$TOPIC"
-delete_topic "$TOPIC.load"
 POD_SCRIPT
 }
 

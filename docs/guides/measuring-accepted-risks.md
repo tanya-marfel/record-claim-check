@@ -64,9 +64,11 @@ nothing. Run it where the proxy will run.
    maximum latency in the window around the cold produce.
 
 The script stops with a `FAIL:` message and a non-zero status instead of printing a row when a producer exits with an
-error or reports no record sent, when the load's producer exits with an error, when the load reports no latency during
-the first large produce or none outside it, or when a `kubectl` call fails. A zero in a row is therefore a measurement,
-not a failed step.
+error or reports no record sent, when the load's producer exits with an error or does not report all 1,500 of its
+records sent (Kafka's performance tool only prints a send that fails after it was accepted, and counts it out of the
+total, so the total is the only sign), when the load reports no latency during the first large produce or none outside
+it, or when a `kubectl` call fails. A run that stops also stops the load and deletes both of its topics, so the next run
+starts clean. A zero in a row is therefore a measurement, not a failed step.
 
 Run it against the kind environment with its defaults, or point it at another deployment:
 
