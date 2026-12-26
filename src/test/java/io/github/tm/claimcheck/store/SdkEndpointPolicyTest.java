@@ -72,6 +72,15 @@ class SdkEndpointPolicyTest {
     }
 
     @Test
+    void aRefusedCredentialRequestIsNotBlamedOnTheStsSettingsAlone() {
+        var failure = assertThrows(IllegalStateException.class, () -> policy.requireAllowedRequest("http"));
+
+        assertTrue(failure.getMessage().contains("AWS_ENDPOINT_URL_STS"), "STS is what the chain usually calls");
+        assertTrue(failure.getMessage().contains("another AWS service"),
+                "the operator must not be sent to look at STS only: " + failure.getMessage());
+    }
+
+    @Test
     void aFailingCloseDoesNotReplaceTheRedactedFailure() {
         var client = new FakeClient(() -> PLAINTEXT) {
             @Override
