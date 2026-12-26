@@ -58,10 +58,11 @@ import io.github.tm.claimcheck.spi.StorageTarget;
  * construction, which is at proxy startup, and for every client built later. The clients that the
  * default credential chain builds for itself are covered by {@link ProxyIdentityTransportGuard}.
  *
- * <p>The first use of a region or topic builds its resources on the calling thread. Building an
- * AWS client reads the shared configuration profile from disk and starts an HTTP client, so this
- * is the one place a filter thread can block (ADR 0007). Only requests that need that same region
- * or topic wait for it, and they share one build; every other request is answered from the cache.
+ * <p>Construction builds one S3 and one STS client to check their endpoints, sends nothing, and
+ * closes them. Clients that serve requests are still built on the first use of their region or
+ * topic, on the calling thread. Building one starts an HTTP client, so this is where a filter
+ * thread can block (ADR 0007). Only requests that need that same region or topic wait for it, and
+ * they share one build; every other request is answered from the cache.
  */
 final class S3Clients implements S3ClientSupplier {
 

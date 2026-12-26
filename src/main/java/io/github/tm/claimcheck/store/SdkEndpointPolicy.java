@@ -80,7 +80,9 @@ final class SdkEndpointPolicy {
                     + service.endpointSettings();
         } catch (RuntimeException e) {
             reason = "The AWS SDK could not build the " + service + " client ("
-                    + e.getClass().getSimpleName() + "). Check " + service.endpointSettings();
+                    + e.getClass().getSimpleName() + "). Any AWS SDK setting can cause this, in the environment, "
+                    + "system properties, or shared AWS files, including the endpoint: check "
+                    + service.endpointSettings();
         }
         closeRejected(client);
         throw rejected(reason);

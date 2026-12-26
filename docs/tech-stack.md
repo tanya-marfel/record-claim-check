@@ -97,9 +97,10 @@ file read by `FileMappingSource`, or a separate optional module implementing
 
 Tests must remain deterministic and must never require production AWS credentials or a personal AWS account.
 
-- **AWS settings:** The Gradle `test` task removes every `AWS_*` variable from the test environment, and any of
-  `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`, and `_JAVA_OPTIONS` that sets an `aws.*` system property. It also points the
-  AWS SDK's shared files at a path that does not exist, so a developer's own AWS settings cannot change a result.
+- **AWS settings:** The Gradle `test` task removes every `AWS_*` variable from the test environment, along with
+  `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`, and `_JAVA_OPTIONS`, which can set `aws.*` system properties directly or
+  through an options file. It also points the AWS SDK's shared files at a path that does not exist, so a developer's own
+  AWS settings cannot change a result.
 - **LocalStack:** `S3StoreIntegrationTest` targets a disposable LocalStack container with static test credentials and is
   skipped when no Docker daemon is reachable, so `./gradlew check` passes with or without Docker.
 - **Deploy scripts:** `DeployScriptsTest` runs the scripts under `deploy/` (the overlap check, `up.sh`, `smoke.sh`, and

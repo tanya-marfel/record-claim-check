@@ -417,8 +417,10 @@ nor can make it.
   waits for it, and so does any request for the same key that arrives meanwhile; requests for other keys do not.
 - **What the evidence is:** single samples from one idle developer machine with a warm page cache. Building the clients
   took roughly 240 ms for the first region in a JVM and 1.3–2.2 ms for each later one, a credentials provider under 1 ms
-  after the first, and a warm lookup about 0.02 ms. The first region pays the SDK's one-time class loading. These samples
-  show the shape of the stall and bound nothing: a CPU limit, a cold page cache, or a busy event loop can make it slower.
+  after the first, and a warm lookup about 0.02 ms. The first region paid the SDK's one-time class loading. The samples
+  were taken before startup built an S3 and an STS client to check endpoints, which may move part of that cost to
+  startup; this has not been measured again. They show the shape of the stall and bound nothing: a CPU limit, a cold page
+  cache, or a busy event loop can make it slower.
 - **The reviewer decides:** whether a stall of that kind is tolerable on this deployment's event loops, or whether the
   clients must be built off the filter thread or before the proxy takes traffic. Evidence to gather: first-use build
   time under the production CPU limit after a cold start, how many distinct regions and topics are first used at once

@@ -128,9 +128,7 @@ tasks.named<Test>("test") {
     }
     dependsOn(assemblePluginDirectory, pluginZip)
     val jvmOptionVariables = setOf("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS")
-    environment.keys.removeIf {
-        it.startsWith("AWS_") || it in jvmOptionVariables && "-Daws." in environment[it].toString()
-    }
+    environment.keys.removeIf { it.startsWith("AWS_") || it in jvmOptionVariables }
     val absentAwsFile = layout.buildDirectory.file("no-aws-settings").get().asFile.path
     environment("AWS_CONFIG_FILE", absentAwsFile)
     environment("AWS_SHARED_CREDENTIALS_FILE", absentAwsFile)
