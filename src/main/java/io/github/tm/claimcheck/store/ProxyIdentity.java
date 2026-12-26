@@ -31,6 +31,9 @@ import software.amazon.awssdk.utils.SdkAutoCloseable;
  * chain keeps the clients it built, with the endpoint they were built with, so correcting the
  * setting would otherwise not reach it until the proxy restarted. The replaced provider is closed
  * when the last resolution using it has returned.
+ *
+ * <p>Once disposed it resolves nothing: a resolution can arrive after {@link S3Clients#close()} has
+ * stopped waiting for it, and the provider it would use is closed.
  */
 final class ProxyIdentity implements AwsCredentialsProvider {
 
@@ -100,7 +103,10 @@ final class ProxyIdentity implements AwsCredentialsProvider {
     }
 
     private synchronized Source acquire() {
-        if (!disposed && isDueForReplacement(current)) {
+        if (disposed) {
+            throw new IllegalStateException("The proxy identity is disposed");
+        }
+        if (isDueForReplacement(current)) {
             var replaced = current;
             current = new Source(factory.get());
             retire(replaced);

@@ -9,6 +9,7 @@ package io.github.tm.claimcheck.store;
 
 import java.net.URI;
 import java.time.Duration;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
@@ -24,18 +25,16 @@ import software.amazon.awssdk.awscore.AwsClient;
  * client, so it includes the ones the SDK takes from environment variables, system properties, and
  * the shared configuration file.
  *
- * <p>A rejection is remembered for {@link #REJECTION_BACKOFF} and repeated without building
- * anything, because building reads the shared configuration file and starts an HTTP client, on a
- * filter thread for the first use of a region. One rejection stands for both services: a region
- * needs both clients. Corrected settings are picked up by the first build after the backoff.
- * Failures that arrive together are reported once.
+ * <p>A rejection is reported at most once in each {@link #REJECTION_BACKOFF}, so that requests
+ * which keep failing do not flood the log. It does not stop later builds, each of which is judged
+ * by the endpoint resolved for it.
  *
  * <p>Neither the failure nor the report repeats the endpoint or attaches the SDK's exception,
  * which quotes an endpoint it cannot parse.
  */
 final class SdkEndpointPolicy {
 
-    /** How long a rejection is repeated before the settings are read again. */
+    /** How long one report stands, and how long a refused credential chain is kept. */
     static final Duration REJECTION_BACKOFF = Duration.ofSeconds(30);
 
     private static final Logger LOGGER = LoggerFactory.getLogger(SdkEndpointPolicy.class);
@@ -50,7 +49,7 @@ final class SdkEndpointPolicy {
     private final boolean allowPlaintext;
     private final LongSupplier nanoTime;
     private final Consumer<String> reporter;
-    private final AtomicReference<Rejection> lastRejection = new AtomicReference<>();
+    private final AtomicReference<Report> lastReport = new AtomicReference<>();
 
     SdkEndpointPolicy(boolean allowPlaintext, LongSupplier nanoTime) {
         this(allowPlaintext, nanoTime, LOGGER::error);
@@ -66,24 +65,19 @@ final class SdkEndpointPolicy {
     /**
      * Returns the client that {@code build} creates, if the endpoint resolved for it may be used.
      *
-     * @throws IllegalStateException if it may not, if the client cannot be built, or if a build was
-     *                               rejected within the last {@link #REJECTION_BACKOFF}
+     * @throws IllegalStateException if it may not, or if the client cannot be built
      */
     <C extends AwsClient> C build(Service service, Supplier<C> build) {
-        var recent = lastRejection.get();
-        if (recent != null && recent.standsAt(nanoTime.getAsLong())) {
-            throw new IllegalStateException(recent.reason());
-        }
         C client = null;
         String reason;
         try {
             client = build.get();
-            if (isAllowed(client)) {
+            var objection = objectionTo(client);
+            if (objection.isEmpty()) {
                 return client;
             }
-            reason = "The AWS SDK " + service + " endpoint must be an https URL with a host and a usable port: "
-                    + "remove the setting that names it to connect to AWS, or, for local testing only, set "
-                    + "allowPlaintextEndpoint to true. Check " + service.endpointSettings();
+            reason = "The AWS SDK " + service + " endpoint " + objection.get() + ". Check "
+                    + service.endpointSettings();
         } catch (RuntimeException e) {
             reason = "The AWS SDK could not build the " + service + " client ("
                     + e.getClass().getSimpleName() + "). Check " + service.endpointSettings();
@@ -106,8 +100,8 @@ final class SdkEndpointPolicy {
     }
 
     private IllegalStateException rejected(String reason) {
-        var fresh = new Rejection(reason, nanoTime.getAsLong());
-        var standing = lastRejection.updateAndGet(
+        var fresh = new Report(nanoTime.getAsLong());
+        var standing = lastReport.updateAndGet(
                 previous -> previous != null && previous.standsAt(fresh.atNanos()) ? previous : fresh);
         if (standing == fresh) {
             reporter.accept(reason);
@@ -115,21 +109,39 @@ final class SdkEndpointPolicy {
         return new IllegalStateException(reason);
     }
 
-    /** Whether {@code client} resolved an endpoint that uses plaintext HTTP. */
-    static boolean usesPlaintext(AwsClient client) {
-        return client.serviceClientConfiguration().endpointOverride()
-                .filter(endpoint -> PLAINTEXT_SCHEME.equalsIgnoreCase(endpoint.getScheme()))
-                .isPresent();
+    /**
+     * Hands {@code warning} the notice that plaintext is allowed, if it is. This does not depend on
+     * an endpoint using it yet: the default credential chain reads the shared AWS files again later,
+     * and may then send the proxy identity over plaintext HTTP without anything being refused.
+     */
+    void warnIfPlaintextIsAllowed(Consumer<String> warning) {
+        if (allowPlaintext) {
+            warning.accept("allowPlaintextEndpoint is true, so S3 and STS traffic may use plaintext HTTP. "
+                    + "This is supported for local MinIO or LocalStack only; production requires TLS.");
+        }
     }
 
-    private boolean isAllowed(AwsClient client) {
-        return client.serviceClientConfiguration().endpointOverride()
-                .map(this::isAllowed)
-                .orElse(true);
+    private Optional<String> objectionTo(AwsClient client) {
+        return client.serviceClientConfiguration().endpointOverride().flatMap(this::objectionTo);
     }
 
-    private boolean isAllowed(URI endpoint) {
-        return endpoint.getHost() != null && hasUsablePort(endpoint) && isAllowedScheme(endpoint.getScheme());
+    /**
+     * Says what is wrong with {@code endpoint}. The opt-in for plaintext is offered only when it
+     * would be enough, which it is not for an endpoint that cannot be connected to at all.
+     */
+    private Optional<String> objectionTo(URI endpoint) {
+        var scheme = endpoint.getScheme();
+        var web = SECURE_SCHEME.equalsIgnoreCase(scheme) || PLAINTEXT_SCHEME.equalsIgnoreCase(scheme);
+        if (!web || endpoint.getHost() == null || !hasUsablePort(endpoint)) {
+            return Optional.of("must be " + (allowPlaintext ? "an http or https" : "an https")
+                    + " URL with a host and a port from 1 to 65535: correct the setting that names it, "
+                    + "or remove it to connect to AWS");
+        }
+        if (!isAllowedScheme(scheme)) {
+            return Optional.of("must use https: remove the setting that names it to connect to AWS, or, "
+                    + "for local testing only, set allowPlaintextEndpoint to true");
+        }
+        return Optional.empty();
     }
 
     private boolean isAllowedScheme(String scheme) {
@@ -137,7 +149,7 @@ final class SdkEndpointPolicy {
                 || allowPlaintext && PLAINTEXT_SCHEME.equalsIgnoreCase(scheme);
     }
 
-    private static boolean hasUsablePort(URI endpoint) {
+    static boolean hasUsablePort(URI endpoint) {
         var port = endpoint.getPort();
         return port == UNSPECIFIED_PORT || port >= LOWEST_PORT && port <= HIGHEST_PORT;
     }
@@ -172,7 +184,7 @@ final class SdkEndpointPolicy {
         }
     }
 
-    private record Rejection(String reason, long atNanos) {
+    private record Report(long atNanos) {
 
         private boolean standsAt(long nowNanos) {
             return nowNanos - atNanos < REJECTION_BACKOFF.toNanos();

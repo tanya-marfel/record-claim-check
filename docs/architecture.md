@@ -312,7 +312,7 @@ startup. If initialization fails at any stage, the source is closed immediately.
 `endpointOverride` while the proxy parses its configuration, so a malformed endpoint, or a plaintext one that is not
 allowed, fails startup rather than the first produce. `S3Clients` then checks the endpoints that the AWS SDK resolves
 from its own settings while `initialize` creates the store: it builds one S3 and one STS client, sends nothing, and
-closes them.
+closes them. If the check fails, the proxy identity is closed too.
 
 ### S3 clients and credentials
 
@@ -325,17 +325,17 @@ without the other.
   add a connection pool.
 - **Shared proxy identity.** `ProxyIdentity` wraps it before it reaches a client builder and is not closeable, because
   closing an SDK client closes every closeable value in its configuration.
-- **First use.** The first use of a region or topic builds its client or provider on the calling thread, which reads the
-  shared configuration profile from disk and starts an HTTP client. The build runs outside the cache's lock, so only
-  requests for the same key wait, and they share it. Every later request is a cache hit. A filter thread can block
-  here ([accepted risk](#event-loop-stalls)) and when the cleanup executor rejects the close of an evicted entry
-  ([accepted risk](#client-eviction-and-shutdown)).
+- **First use.** The first use of a region or topic builds its client or provider on the calling thread, which starts an
+  HTTP client. The build runs outside the cache's lock, so only requests for the same key wait, and they share it. Every
+  later request is a cache hit. A filter thread can block here ([accepted risk](#event-loop-stalls)) and when the
+  cleanup executor rejects the close of an evicted entry ([accepted risk](#client-eviction-and-shutdown)).
 - **Cache bound.** A cache holds at most its capacity, counting keys still being built. A key being built is never
   evicted. When every slot is being built, a new key is refused retriably.
 - **Call limits.** Each S3 and STS call is limited to 30 s in total, 10 s per attempt, and 3 attempts.
 - **Transport.** `SdkEndpointPolicy` reads the endpoint that the SDK resolved for each client and keeps no client with
-  a plaintext one unless `allowPlaintextEndpoint` is set. A rejection is logged once and repeated for 30 s without
-  building a client.
+  a plaintext one unless `allowPlaintextEndpoint` is set. Every client is given the shared AWS files as the startup
+  check read them, so a new region cannot resolve an endpoint that was not checked, and no region evicts another only
+  to be refused.
 - **Credential chain.** The default credential chain builds its own clients on first use and does not expose them.
   `ProxyIdentityTransportGuard`, an SDK global `ExecutionInterceptor`, applies the same rule to each request at send
   time, and only on a thread that is resolving the proxy identity. The chain keeps the clients it built, so
@@ -395,7 +395,8 @@ boundary, which [ADR 0010](adr/0010-pluggable-mapping-source-and-object-store.md
 4. closes the proxy identity it created.
 
 Closing the identity last does not guarantee that every client that signed with it is closed. When a wait times out, the
-store logs a warning and continues, so evicted entries may still be closing. A region still being built is closed only
+store logs a warning and continues, so evicted entries may still be closing. A credential resolution that reaches the
+closed identity after that is refused. A region still being built is closed only
 when its build finishes, which can be after `close` returns.
 
 An operation still in flight over an evicted or closed client fails retriably rather than returning wrong data.

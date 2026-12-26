@@ -106,6 +106,22 @@ class ProxyIdentityTest {
     }
 
     @Test
+    void aResolutionArrivingAfterDisposalIsRefusedAndTheClosedProviderIsLeftAlone() {
+        var identity = identity(true);
+        var resolutions = new AtomicInteger();
+        created.getFirst().resolvesBy(() -> {
+            resolutions.incrementAndGet();
+            return CREDENTIALS;
+        });
+        identity.dispose();
+
+        assertThrows(IllegalStateException.class, identity::resolveCredentials);
+
+        assertEquals(0, resolutions.get(), "a closed provider was asked to resolve");
+        assertEquals(1, created.getFirst().closes.get(), "a closed provider was closed again");
+    }
+
+    @Test
     void aSuppliedProviderIsNeverClosed() {
         var identity = identity(false);
         created.getFirst().sends("http");

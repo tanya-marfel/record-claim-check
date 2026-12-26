@@ -37,6 +37,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import com.sun.net.httpserver.HttpServer;
 
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.AwsCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.WebIdentityTokenFileCredentialsProvider;
@@ -47,6 +48,7 @@ import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.sts.StsClient;
 import software.amazon.awssdk.services.sts.model.StsException;
+import software.amazon.awssdk.utils.SdkAutoCloseable;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -272,25 +274,48 @@ class S3SdkEndpointSettingsTest {
     }
 
     @Test
-    void anS3ClientBuiltAfterTheSettingsChangeIsRefused() {
+    void aSettingsFileEditedAfterStartupDoesNotMoveTheS3ClientOfANewRegion() {
+        writeS3Endpoint(TLS_ENDPOINT);
         clients = new S3Clients(S3ObjectStoreConfig.defaults(), PROXY_IDENTITY);
-        writeConfigFile("[default]\nservices = local\n[services local]\ns3 =\n  endpoint_url = "
-                + PLAINTEXT_ENDPOINT + "\n");
+        writeS3Endpoint(PLAINTEXT_ENDPOINT);
 
-        var failure = assertThrows(IllegalStateException.class, () -> clients.clientFor(TestTargets.ORDERS));
-
-        assertNamesTheOptInAndNotTheEndpoint(failure);
+        assertEquals(URI.create(TLS_ENDPOINT), s3EndpointInUse());
     }
 
     @Test
-    void anStsClientBuiltAfterTheSettingsChangeIsRefused() {
-        clients = new S3Clients(S3ObjectStoreConfig.defaults(), PROXY_IDENTITY);
-        writeConfigFile("[default]\nservices = local\n[services local]\nsts =\n  endpoint_url = "
-                + PLAINTEXT_ENDPOINT + "\n");
+    void aSettingsFileEditedAfterStartupDoesNotMoveTheStsClientOfANewRegion() throws IOException {
+        var plaintextRequests = new AtomicInteger();
+        var tlsConnections = new AtomicInteger();
+        var server = stsServerCounting(plaintextRequests);
+        try (var tlsPort = new ServerSocket(0, 8, InetAddress.getLoopbackAddress())) {
+            countConnections(tlsPort, tlsConnections);
+            writeStsEndpoint("https://localhost:" + tlsPort.getLocalPort());
+            clients = new S3Clients(S3ObjectStoreConfig.defaults(), PROXY_IDENTITY);
+            writeStsEndpoint("http://localhost:" + server.getAddress().getPort());
+            var credentials = clients.credentialsFor(TestTargets.ORDERS);
 
-        var failure = assertThrows(IllegalStateException.class, () -> clients.credentialsFor(TestTargets.ORDERS));
+            assertThrows(CompletionException.class,
+                    () -> credentials.resolveIdentity(ResolveIdentityRequest.builder().build()).join());
 
-        assertNamesTheOptInAndNotTheEndpoint(failure);
+            assertEquals(0, plaintextRequests.get(), "nothing may follow a setting that startup did not check");
+            assertTrue(tlsConnections.get() > 0, "the assume-role call must use the setting read at startup");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void aRefusedCredentialChainRequestDoesNotStopTheClientsOfANewRegionBeingBuilt() {
+        AwsCredentialsProvider plaintextChain = () -> {
+            ProxyIdentityTransportGuard.check("http");
+            return PROXY_IDENTITY.resolveCredentials();
+        };
+        clients = new S3Clients(S3ObjectStoreConfig.defaults(), plaintextChain);
+        var credentials = clients.credentialsFor(TestTargets.ORDERS);
+        assertThrows(CompletionException.class,
+                () -> credentials.resolveIdentity(ResolveIdentityRequest.builder().build()).join());
+
+        assertNotNull(clients.clientFor(TestTargets.PAYMENTS));
     }
 
     @Test
@@ -328,12 +353,21 @@ class S3SdkEndpointSettingsTest {
             "aws.endpointUrlS3, https:/missing-host",
             "aws.endpointUrlSts, https:/missing-host",
             "aws.endpointUrlS3, https://sdk-endpoint.example.invalid:65536",
-            "aws.endpointUrlSts, https://sdk-endpoint.example.invalid:65536"
+            "aws.endpointUrlSts, https://sdk-endpoint.example.invalid:65536",
+            "aws.endpointUrlS3, http://sdk-endpoint.example.invalid:65536",
+            "aws.endpointUrlSts, http:/missing-host",
+            "aws.endpointUrlS3, ftp://sdk-endpoint.example.invalid"
     })
-    void startupRejectsAnEndpointThatCannotBeConnectedTo(String property, String endpoint) {
+    void startupRejectsAnEndpointThatCannotBeConnectedToWithoutOfferingTheOptIn(String property, String endpoint) {
         System.setProperty(property, endpoint);
 
-        assertStartupRejected(S3ObjectStoreConfig.defaults());
+        var failure = assertThrows(IllegalStateException.class,
+                () -> new S3ObjectStore().create(S3ObjectStoreConfig.defaults()).close());
+
+        assertTrue(failure.getMessage().contains("a host and a port from 1 to 65535"), failure.getMessage());
+        assertFalse(failure.getMessage().contains("allowPlaintextEndpoint"),
+                "allowing plaintext would not make this endpoint usable");
+        assertFalse(rendered(failure).contains(ENDPOINT_HOST), "the endpoint must not reach a log");
     }
 
     @Test
@@ -390,15 +424,19 @@ class S3SdkEndpointSettingsTest {
     }
 
     @Test
-    void aRejectedSettingDoesNotHaveClientsBuiltAgainAtOnce() {
-        clients = new S3Clients(S3ObjectStoreConfig.defaults(), PROXY_IDENTITY);
-        writeConfigFile("[default]\nendpoint_url = " + PLAINTEXT_ENDPOINT + "\n");
-        assertThrows(IllegalStateException.class, () -> clients.clientFor(TestTargets.ORDERS));
-        writeConfigFile("");
+    void aFailedStartupCheckClosesTheProxyIdentityItCreated() {
+        System.setProperty("aws.endpointUrlS3", PLAINTEXT_ENDPOINT);
+        var identity = new CloseCountingIdentity();
 
-        var remembered = assertThrows(IllegalStateException.class, () -> clients.clientFor(TestTargets.ORDERS));
+        assertThrows(IllegalStateException.class,
+                () -> S3Clients.owning(S3ObjectStoreConfig.defaults(), () -> identity));
 
-        assertNamesTheOptInAndNotTheEndpoint(remembered);
+        assertEquals(1, identity.closes.get(), "nothing else holds the identity once startup has failed");
+    }
+
+    private void writeS3Endpoint(String endpoint) {
+        writeConfigFile("[default]\nservices = local\n[services local]\ns3 =\n  endpoint_url = "
+                + endpoint + "\n");
     }
 
     private void writeStsEndpoint(String endpoint) {
@@ -487,6 +525,21 @@ class S3SdkEndpointSettingsTest {
             throw new AssertionError("the child JVM did not finish");
         }
         return new Child(process.exitValue(), Files.readString(output, StandardCharsets.UTF_8));
+    }
+
+    private static final class CloseCountingIdentity implements AwsCredentialsProvider, SdkAutoCloseable {
+
+        private final AtomicInteger closes = new AtomicInteger();
+
+        @Override
+        public AwsCredentials resolveCredentials() {
+            return PROXY_IDENTITY.resolveCredentials();
+        }
+
+        @Override
+        public void close() {
+            closes.incrementAndGet();
+        }
     }
 
     private record Child(int exitCode, String output) {

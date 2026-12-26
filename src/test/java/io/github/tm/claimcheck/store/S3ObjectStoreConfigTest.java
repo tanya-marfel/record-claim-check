@@ -95,6 +95,15 @@ class S3ObjectStoreConfigTest {
                 "the endpoint must not reach the startup log");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"https://s3.example.com:0", "http://s3.example.com:65536"})
+    void rejectsAPortThatCannotBeConnectedToByItsOwnName(String endpoint) {
+        var failure = assertThrows(IllegalArgumentException.class,
+                () -> new S3ObjectStoreConfig(endpoint, false, false));
+
+        assertEquals("endpointOverride must use a port from 1 to 65535", failure.getMessage());
+    }
+
     @Test
     void allowingPlaintextDoesNotAllowOtherSchemes() {
         assertThrows(IllegalArgumentException.class,

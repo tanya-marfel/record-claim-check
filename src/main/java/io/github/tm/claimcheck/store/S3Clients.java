@@ -24,6 +24,7 @@ import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration;
 import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
 import software.amazon.awssdk.identity.spi.AwsCredentialsIdentity;
 import software.amazon.awssdk.identity.spi.IdentityProvider;
+import software.amazon.awssdk.profiles.ProfileFile;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.S3Configuration;
@@ -31,6 +32,7 @@ import software.amazon.awssdk.services.sts.StsClient;
 import software.amazon.awssdk.services.sts.StsClientBuilder;
 import software.amazon.awssdk.services.sts.auth.StsAssumeRoleCredentialsProvider;
 import software.amazon.awssdk.services.sts.model.AssumeRoleRequest;
+import software.amazon.awssdk.utils.Lazy;
 
 import io.github.tm.claimcheck.spi.StorageTarget;
 
@@ -120,6 +122,7 @@ final class S3Clients implements S3ClientSupplier {
     private static final char SESSION_NAME_REPLACEMENT = '-';
 
     private final S3ObjectStoreConfig config;
+    private final Lazy<ProfileFile> startupProfile = new Lazy<>(ProfileFile::defaultProfileFile);
     private final SdkEndpointPolicy endpoints;
     private final ProxyIdentity proxyIdentity;
     private final ExecutorService credentialsExecutor;
@@ -158,6 +161,12 @@ final class S3Clients implements S3ClientSupplier {
                 MAX_REGIONS, MAX_CREDENTIALS_PROVIDERS_PER_REGION);
     }
 
+    /** Owns what {@code identity} creates and closes it, as it does the default credential chain. */
+    static S3Clients owning(S3ObjectStoreConfig config, Supplier<AwsCredentialsProvider> identity) {
+        return new S3Clients(config, identity, true, System::nanoTime,
+                MAX_REGIONS, MAX_CREDENTIALS_PROVIDERS_PER_REGION);
+    }
+
     private S3Clients(
             S3ObjectStoreConfig config,
             Supplier<AwsCredentialsProvider> identity,
@@ -169,9 +178,12 @@ final class S3Clients implements S3ClientSupplier {
         this.config = Objects.requireNonNull(config, "config");
         this.endpoints = new SdkEndpointPolicy(config.allowPlaintextEndpoint(), nanoTime);
         this.proxyIdentity = new ProxyIdentity(identity, ownsIdentity, endpoints, nanoTime);
-        if (verifyEndpointsAtStartup()) {
-            LOGGER.warn("S3 or STS traffic uses plaintext HTTP because allowPlaintextEndpoint is true. "
-                    + "This is supported for local MinIO or LocalStack only; production requires TLS.");
+        endpoints.warnIfPlaintextIsAllowed(LOGGER::warn);
+        try {
+            checkEndpointsAtStartup();
+        } catch (RuntimeException e) {
+            proxyIdentity.dispose();
+            throw e;
         }
         this.credentialsExecutor = BoundedExecutors.fixedPool(
                 CREDENTIALS_THREADS, MAX_PENDING_CREDENTIAL_RESOLUTIONS, CREDENTIALS_THREAD_PREFIX);
@@ -256,15 +268,11 @@ final class S3Clients implements S3ClientSupplier {
      * Checks the S3 endpoint this store will use, and the STS endpoint from the SDK's own settings.
      * The latter is checked even when {@code endpointOverride} replaces it for the clients here,
      * because the default credential chain builds its own STS client from those settings.
-     *
-     * @return whether either endpoint is an allowed plaintext one
      */
-    private boolean verifyEndpointsAtStartup() {
-        try (var s3 = buildS3Client(STARTUP_CHECK_REGION);
-             var sts = endpoints.build(SdkEndpointPolicy.Service.STS,
-                     () -> stsClientBuilder(STARTUP_CHECK_REGION).build())) {
-            return SdkEndpointPolicy.usesPlaintext(s3) || SdkEndpointPolicy.usesPlaintext(sts);
-        }
+    private void checkEndpointsAtStartup() {
+        buildS3Client(STARTUP_CHECK_REGION).close();
+        endpoints.build(SdkEndpointPolicy.Service.STS, () -> stsClientBuilder(STARTUP_CHECK_REGION).build())
+                .close();
     }
 
     private S3AsyncClient buildS3Client(String region) {
@@ -287,8 +295,9 @@ final class S3Clients implements S3ClientSupplier {
     }
 
     /**
-     * Applies what every client here shares: the region, the proxy identity, and the timeouts and
-     * retry limit.
+     * Applies what every client here shares: the region, the proxy identity, the timeouts and retry
+     * limit, and the shared AWS files as the startup check read them, so that editing them cannot
+     * give a later region an endpoint that was never checked.
      */
     private <B extends AwsClientBuilder<B, ?>> B configured(B builder, String region) {
         return builder.region(Region.of(region))
@@ -306,6 +315,7 @@ final class S3Clients implements S3ClientSupplier {
 
     private ClientOverrideConfiguration overrideConfiguration() {
         return ClientOverrideConfiguration.builder()
+                .defaultProfileFileSupplier(startupProfile::getValue)
                 .apiCallTimeout(API_CALL_TIMEOUT)
                 .apiCallAttemptTimeout(API_CALL_ATTEMPT_TIMEOUT)
                 .retryStrategy(retry -> retry.maxAttempts(MAX_ATTEMPTS))
