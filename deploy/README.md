@@ -43,6 +43,29 @@ deploy/docker/check-classpath-overlap.sh quay.io/kroxylicious/proxy:0.25.0
 The check exits non-zero, and does not print its success line, if any JAR in the plugin directory or in the image cannot
 be listed, or if the plugin directory holds no JAR.
 
+## Check the plaintext guard in the image
+
+```sh
+./gradlew e2eImage
+```
+
+`ProxyIdentityTransportGuard` stops a plaintext request while the proxy obtains its own identity, and it does so only if
+the AWS SDK in the proxy finds it on the plugin classpath. This task checks that in the packaged image. It builds
+`claim-check-proxy:e2e` from `deploy/docker/Dockerfile` and runs it with Kafka and LocalStack in containers. It needs
+Docker, but no kind cluster, AWS account, or AWS credentials, and the containers' network has no route out. `check`
+leaves it out. [CI](../.github/workflows/build.yml) runs it on every pull request and push to `main`.
+
+The proxy gets its identity from a placeholder web identity token, so the default credential chain calls STS through an
+SDK client of its own. Two scenarios run:
+
+- With `allowPlaintextEndpoint: true`, a value at the threshold and a value above it are consumed unchanged, and the
+  broker holds the second as an envelope.
+- With an `https` `endpointOverride` and `allowPlaintextEndpoint` unset, an `http` `endpoint_url` is added to the shared
+  AWS configuration file after startup. The producer fails, LocalStack receives no STS role request, the broker holds no
+  record, and the proxy logs the refusal at `ERROR` without the endpoint.
+
+If the image lacks the guard, the second scenario fails: LocalStack receives the STS request, and no refusal is logged.
+
 ## Run in kind
 
 ```sh

@@ -14,7 +14,7 @@ The filter is implemented and tested. Production use needs the review and measur
 | Storage | Per-topic storage mappings from a reloadable YAML file, and a non-blocking S3 store that assumes each mapping's role |
 | Plugins | `MappingSource` and `ObjectStore` interfaces for other implementations |
 | Packaging | A plugin zip, a proxy image, and a local kind environment |
-| Tests | Unit tests, an in-VM Kafka broker, a LocalStack container, and end-to-end scenarios in kind |
+| Tests | Unit tests, an in-VM Kafka broker, a LocalStack container, a check of the proxy image, and end-to-end scenarios in kind |
 
 Before production traffic:
 
@@ -95,7 +95,13 @@ Build the plugin distribution that is installed into a proxy:
 ```
 
 To build the proxy image that carries the plugin, or to run it in a local kind cluster,
-see [deploy/README.md](deploy/README.md).
+see [deploy/README.md](deploy/README.md). With Docker running, this builds the image and checks in it that the proxy
+sends no plaintext request for its own identity
+([details](deploy/README.md#check-the-plaintext-guard-in-the-image)):
+
+```sh
+./gradlew e2eImage
+```
 
 `./gradlew check` runs the unit test suites, the in-VM KRaft Kafka integration tests using the test-only
 `InMemoryObjectStore`, the checks of the plugin distribution, and tests of the `deploy/` scripts against stand-in
@@ -118,9 +124,10 @@ Keep changes focused and include tests for new behavior and bug fixes. Run `./gr
 changes, and use Conventional Commits for commit messages, for example `feat(filter): add record value offloading`.
 
 Pull requests targeting `main`, and pushes to `main`, run the [Build workflow](.github/workflows/build.yml) on GitHub
-Actions, which executes `./gradlew check` on `ubuntu-latest` with Temurin JDK 21. It requires no Kafka broker, S3
-bucket, or AWS credentials; the GitHub runner provides Docker, so the LocalStack store test runs there as well. When a
-run fails, the Gradle test reports are uploaded to it as a `test-reports` artifact.
+Actions, which executes `./gradlew check` and, in a second job, `./gradlew e2eImage` on `ubuntu-latest` with Temurin
+JDK 21. Neither requires a Kafka broker, S3 bucket, or AWS credentials; the GitHub runner provides Docker, so the
+LocalStack store test runs in `check` as well. When a job fails, its Gradle test reports are uploaded to the run as a
+`test-reports` or `proxy-image-test-reports` artifact.
 
 See [AGENTS.md](AGENTS.md) for repository conventions, testing requirements, and security guidelines. Never commit
 credentials or record payloads containing sensitive data.
