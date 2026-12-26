@@ -96,9 +96,10 @@ file read by `FileMappingSource`, or a separate optional module implementing
 | `org.testcontainers:testcontainers`                     | `2.0.5` (transitive via integration test support) | `testImplementation`                                                         | Runs the disposable LocalStack container (`localstack/localstack:4.9`) behind `S3StoreIntegrationTest`; the core module is used directly, with no LocalStack module dependency |
 
 Tests must remain deterministic and must never require production AWS credentials or a personal AWS account. The
-Gradle `test` task removes every `AWS_*` variable from the test environment, and any of `JAVA_TOOL_OPTIONS`,
-`JDK_JAVA_OPTIONS`, and `_JAVA_OPTIONS` that sets an `aws.*` system property. It also points the AWS SDK's shared files
-at a path that does not exist, so a developer's own AWS settings cannot change a result.
+Gradle `test` task removes every `AWS_*` variable from the test environment, along with `JAVA_TOOL_OPTIONS`,
+`JDK_JAVA_OPTIONS`, and `_JAVA_OPTIONS`, which can set `aws.*` system properties directly or through an options file.
+It also points the AWS SDK's shared files at a path that does not exist, so a developer's own AWS settings cannot change
+a result.
 `S3StoreIntegrationTest` targets a disposable LocalStack container with static test credentials and is skipped when no
 Docker daemon is reachable, so `./gradlew check` passes with or without Docker. `DeployScriptsTest` runs the scripts
 under `deploy/` (the overlap check, `up.sh`, `smoke.sh`, and `measure-first-use.sh`) against stand-in `docker`, `kind`,

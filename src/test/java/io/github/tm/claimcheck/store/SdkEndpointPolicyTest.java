@@ -59,6 +59,19 @@ class SdkEndpointPolicyTest {
     }
 
     @Test
+    void aClientThatCannotBeBuiltIsNotBlamedOnTheEndpointAlone() {
+        var failure = assertThrows(IllegalStateException.class,
+                () -> policy.build(SdkEndpointPolicy.Service.S3, () -> {
+                    throw new IllegalArgumentException("not a defaults mode " + SECRET_MARKER);
+                }));
+
+        assertTrue(failure.getMessage().contains("Any AWS SDK setting can cause this"),
+                "the operator must not be sent to look at the endpoint only: " + failure.getMessage());
+        assertTrue(failure.getMessage().contains("AWS_ENDPOINT_URL_S3"), "an endpoint is still a likely cause");
+        assertFalse(rendered(failure).contains(SECRET_MARKER), "the SDK's own message must not be kept");
+    }
+
+    @Test
     void aFailingCloseDoesNotReplaceTheRedactedFailure() {
         var client = new FakeClient(() -> PLAINTEXT) {
             @Override
