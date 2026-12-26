@@ -97,7 +97,8 @@ final class SdkEndpointPolicy {
         if (!isAllowedScheme(protocol)) {
             throw rejected("The AWS SDK must use https to obtain the proxy identity: remove the setting "
                     + "that names a plaintext endpoint, or, for local testing only, set "
-                    + "allowPlaintextEndpoint to true. Check " + Service.STS.endpointSettings());
+                    + "allowPlaintextEndpoint to true. Check " + Service.STS.endpointSettings()
+                    + ", or the endpoint settings of another AWS service if the credential chain calls one");
         }
     }
 

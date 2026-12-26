@@ -314,8 +314,9 @@ without the other.
 - **Call limits.** Each S3 and STS call is limited to 30 s in total, 10 s per attempt, and 3 attempts.
 - **Transport.** `SdkEndpointPolicy` reads the endpoint that the SDK resolved for each client and keeps no client with
   a plaintext one unless `allowPlaintextEndpoint` is set. Every client is given the shared AWS files as the startup
-  check read them, so a new region cannot resolve an endpoint that was not checked, and no region evicts another only
-  to be refused.
+  check read them, so editing them cannot give a new region an endpoint that was not checked, or make it evict another
+  region only to be refused. A system property changed inside the running proxy still can: the new client is refused
+  when it is built, after a full cache has already evicted a region to make room.
 - **Credential chain.** The default credential chain builds its own clients on first use and does not expose them.
   `ProxyIdentityTransportGuard`, an SDK global `ExecutionInterceptor`, applies the same rule to each request at send
   time, and only on a thread that is resolving the proxy identity. The chain keeps the clients it built, so
