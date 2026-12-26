@@ -109,11 +109,16 @@ final class SdkEndpointPolicy {
         return new IllegalStateException(reason);
     }
 
-    /** Whether {@code client} resolved an endpoint that uses plaintext HTTP. */
-    static boolean usesPlaintext(AwsClient client) {
-        return client.serviceClientConfiguration().endpointOverride()
-                .filter(endpoint -> PLAINTEXT_SCHEME.equalsIgnoreCase(endpoint.getScheme()))
-                .isPresent();
+    /**
+     * Hands {@code warning} the notice that plaintext is allowed, if it is. This does not depend on
+     * an endpoint using it yet: the default credential chain reads the shared AWS files again later,
+     * and may then send the proxy identity over plaintext HTTP without anything being refused.
+     */
+    void warnIfPlaintextIsAllowed(Consumer<String> warning) {
+        if (allowPlaintext) {
+            warning.accept("allowPlaintextEndpoint is true, so S3 and STS traffic may use plaintext HTTP. "
+                    + "This is supported for local MinIO or LocalStack only; production requires TLS.");
+        }
     }
 
     private Optional<String> objectionTo(AwsClient client) {

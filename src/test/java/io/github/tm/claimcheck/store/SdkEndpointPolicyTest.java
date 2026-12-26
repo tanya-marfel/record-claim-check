@@ -13,6 +13,7 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -41,7 +42,7 @@ class SdkEndpointPolicyTest {
     private static final URI TLS = URI.create("https://sdk-endpoint.example.invalid");
 
     private final AtomicLong now = new AtomicLong();
-    private final List<String> reports = new ArrayList<>();
+    private final List<String> reports = new CopyOnWriteArrayList<>();
     private final SdkEndpointPolicy policy = new SdkEndpointPolicy(false, now::get, reports::add);
 
     @Test
@@ -102,6 +103,18 @@ class SdkEndpointPolicyTest {
 
         assertSame(usable, built);
         assertEquals(0, usable.closes.get());
+    }
+
+    @Test
+    void allowingPlaintextIsAnnouncedWhetherOrNotAnyEndpointUsesItYet() {
+        var warnings = new ArrayList<String>();
+
+        policy.warnIfPlaintextIsAllowed(warnings::add);
+        assertTrue(warnings.isEmpty(), "there is nothing to announce while plaintext is refused");
+        new SdkEndpointPolicy(true, now::get, reports::add).warnIfPlaintextIsAllowed(warnings::add);
+
+        assertEquals(1, warnings.size());
+        assertTrue(warnings.getFirst().contains("allowPlaintextEndpoint is true"));
     }
 
     @Test

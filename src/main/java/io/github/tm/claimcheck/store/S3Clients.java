@@ -178,11 +178,9 @@ final class S3Clients implements S3ClientSupplier {
         this.config = Objects.requireNonNull(config, "config");
         this.endpoints = new SdkEndpointPolicy(config.allowPlaintextEndpoint(), nanoTime);
         this.proxyIdentity = new ProxyIdentity(identity, ownsIdentity, endpoints, nanoTime);
+        endpoints.warnIfPlaintextIsAllowed(LOGGER::warn);
         try {
-            if (verifyEndpointsAtStartup()) {
-                LOGGER.warn("S3 or STS traffic uses plaintext HTTP because allowPlaintextEndpoint is true. "
-                        + "This is supported for local MinIO or LocalStack only; production requires TLS.");
-            }
+            checkEndpointsAtStartup();
         } catch (RuntimeException e) {
             proxyIdentity.dispose();
             throw e;
@@ -270,15 +268,11 @@ final class S3Clients implements S3ClientSupplier {
      * Checks the S3 endpoint this store will use, and the STS endpoint from the SDK's own settings.
      * The latter is checked even when {@code endpointOverride} replaces it for the clients here,
      * because the default credential chain builds its own STS client from those settings.
-     *
-     * @return whether either endpoint is an allowed plaintext one
      */
-    private boolean verifyEndpointsAtStartup() {
-        try (var s3 = buildS3Client(STARTUP_CHECK_REGION);
-             var sts = endpoints.build(SdkEndpointPolicy.Service.STS,
-                     () -> stsClientBuilder(STARTUP_CHECK_REGION).build())) {
-            return SdkEndpointPolicy.usesPlaintext(s3) || SdkEndpointPolicy.usesPlaintext(sts);
-        }
+    private void checkEndpointsAtStartup() {
+        buildS3Client(STARTUP_CHECK_REGION).close();
+        endpoints.build(SdkEndpointPolicy.Service.STS, () -> stsClientBuilder(STARTUP_CHECK_REGION).build())
+                .close();
     }
 
     private S3AsyncClient buildS3Client(String region) {
