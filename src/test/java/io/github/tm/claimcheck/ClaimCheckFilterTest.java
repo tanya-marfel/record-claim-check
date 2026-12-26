@@ -22,6 +22,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import io.kroxylicious.kafka.common.Uuid;
 import io.kroxylicious.kafka.common.compress.Compression;
@@ -727,7 +728,7 @@ class ClaimCheckFilterTest {
             Unrestorable unrestorable) {
         var payload = bytesOf('M', 200);
         var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, payload);
-        var limited = newFilter(resolver, store, new FetchLimits(1024L, 2));
+        var limited = newFilter(resolver, store, new FetchLimits(4096L, 2));
         var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
                 CompressionType.NONE,
                 new byte[][] { envelope },
@@ -765,6 +766,89 @@ class ClaimCheckFilterTest {
             case STORAGE_ID_OF_ANOTHER_TOPIC ->
                     codec.encode(new ClaimCheckEnvelope(200, digest, PAYMENTS_STORAGE_ID));
         };
+    }
+
+    @Test
+    void cutsBeforeABatchWhoseEnvelopesExceedTheRecordLimitEvenWhenOneOfThemIsMalformed() {
+        var payload = bytesOf('M', 200);
+        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, payload);
+        var malformed = unrestorableEnvelope(Unrestorable.MALFORMED, payload);
+        var limited = newFilter(resolver, store, new FetchLimits(1024L, 2));
+        var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
+                CompressionType.NONE,
+                new byte[][] { envelope },
+                new byte[][] { malformed, envelope }));
+
+        runFetch(limited, fetch);
+
+        var part = firstFetchedPartition(fetch);
+        assertEquals(Errors.NONE.code(), part.errorCode());
+        assertEquals(List.of(0L), offsets(part));
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = { MAX_VALUE_BYTES + 1, Long.MAX_VALUE })
+    void cutsBeforeABatchWhoseDeclaredSizesExceedTheByteLimitEvenWhenTheyExceedMaxValueBytes(long declaredSize) {
+        var payload = bytesOf('M', 200);
+        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, payload);
+        var oversized = codec.encode(
+                new ClaimCheckEnvelope(declaredSize, ClaimCheckSupport.sha256(payload), ORDERS_STORAGE_ID));
+        var limited = newFilter(resolver, store, new FetchLimits(300L, 500));
+        var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
+                CompressionType.NONE,
+                new byte[][] { envelope },
+                new byte[][] { oversized, oversized }));
+
+        runFetch(limited, fetch);
+
+        var part = firstFetchedPartition(fetch);
+        assertEquals(Errors.NONE.code(), part.errorCode());
+        assertEquals(List.of(0L), offsets(part));
+    }
+
+    @Test
+    void aFailedTopicIdLookupFailsItsPartitionOnlyOnceItsBatchIsWithinTheLimits() {
+        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, bytesOf('M', 200));
+        var limited = newFilter(resolver, store, new FetchLimits(1024L, 1));
+        var knownId = Uuid.randomUuid();
+        var unknownId = Uuid.randomUuid();
+        var both = fetchResponse("", knownId, 0, singleRecord(envelope));
+        both.responses().add(topicFetch("", unknownId, 0, singleRecord(envelope)));
+
+        runFetchByTopicId(limited, both, knownId, unknownId);
+
+        var passedOver = both.responses().get(1).partitions().getFirst();
+        assertEquals(Errors.NONE.code(), passedOver.errorCode());
+        assertEquals(0, ((MemoryRecords) passedOver.records()).sizeInBytes());
+
+        var next = fetchResponse("", unknownId, 0, singleRecord(envelope));
+        runFetchByTopicId(limited, next, knownId, unknownId);
+
+        assertEquals(Errors.UNKNOWN_SERVER_ERROR.code(), firstFetchedPartition(next).errorCode());
+    }
+
+    @Test
+    void anAdmittedMalformedEnvelopeIsReportedAheadOfAFailedTopicIdLookup() {
+        var malformed = unrestorableEnvelope(Unrestorable.MALFORMED, bytesOf('M', 200));
+        var unknownId = Uuid.randomUuid();
+        var fetch = fetchResponse("", unknownId, 0, singleRecord(malformed));
+
+        runFetchByTopicId(filter, fetch, Uuid.randomUuid(), unknownId);
+
+        assertEquals(Errors.CORRUPT_MESSAGE.code(), firstFetchedPartition(fetch).errorCode());
+    }
+
+    @Test
+    void anAdmittedMalformedEnvelopeIsReportedAheadOfAnEarlierUnknownStorageId() {
+        var payload = bytesOf('M', 200);
+        var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
+                CompressionType.NONE,
+                new byte[][] { unrestorableEnvelope(Unrestorable.UNKNOWN_STORAGE_ID, payload) },
+                new byte[][] { unrestorableEnvelope(Unrestorable.MALFORMED, payload) }));
+
+        runFetch(filter, fetch);
+
+        assertEquals(Errors.CORRUPT_MESSAGE.code(), firstFetchedPartition(fetch).errorCode());
     }
 
     private ClaimCheckFilter newFilter(StorageResolver customResolver, ObjectStore customStore) {
@@ -851,6 +935,16 @@ class ClaimCheckFilterTest {
         return targetFilter.onFetchResponse(
                 (short) 12, header, response, MockFilterContext.builder(header, response).build()
         ).toCompletableFuture().join();
+    }
+
+    private static void runFetchByTopicId(
+            ClaimCheckFilter targetFilter, FetchResponseData response, Uuid knownId, Uuid unknownId) {
+        var header = new ResponseHeaderData().setCorrelationId(3);
+        var context = MockFilterContext.builder(header, response)
+                .withTopicName(knownId, ORDERS_TOPIC)
+                .withTopicNameError(unknownId, new TopicNameMappingException(Errors.UNKNOWN_TOPIC_ID, "unknown"))
+                .build();
+        targetFilter.onFetchResponse((short) 13, header, response, context).toCompletableFuture().join();
     }
 
     private static FilterContext realResultContext(RequestHeaderData header, ProduceRequestData request) {
