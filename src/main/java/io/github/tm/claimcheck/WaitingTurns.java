@@ -31,6 +31,10 @@ final class WaitingTurns<K> {
         this.maxAbsent = maxAbsent;
     }
 
+    boolean isEmpty() {
+        return waiting.isEmpty();
+    }
+
     void noteResponse(Set<K> present) {
         absent.removeAll(present);
         for (var key : waiting.reversed()) {

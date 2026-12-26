@@ -24,6 +24,12 @@ final class FetchAllowance {
         this.limits = limits;
     }
 
+    FetchAllowance(FetchAllowance other) {
+        this.limits = other.limits;
+        this.takenBytes = other.takenBytes;
+        this.takenRecords = other.takenRecords;
+    }
+
     boolean tryTake(long batchBytes, int batchRecords) {
         boolean firstBatch = takenRecords == 0;
         boolean fits = takenBytes + batchBytes <= limits.maxRestoredBytes()

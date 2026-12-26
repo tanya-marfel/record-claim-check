@@ -159,7 +159,7 @@ A failure covers the whole produce request. Nothing in it reaches the broker, in
 | The object is shorter than the envelope declares, or its digest does not match | `CORRUPT_MESSAGE` |
 | The storage ID names a mapping that does not cover the topic | `CORRUPT_MESSAGE` |
 
-A failure covers one partition. The proxy sets the error on it and clears its records. Other partitions in the same fetch may succeed. A download failure for a record that the [fetch limits](#fetch-limits) left out appears on the later fetch that restores it.
+A failure covers one partition. The proxy sets the error on it and clears its records. Other partitions in the same fetch may succeed. A failure in a record that the [fetch limits](#fetch-limits) left out appears on the later fetch that reaches it.
 
 The two codes look different to an application:
 

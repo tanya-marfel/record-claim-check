@@ -30,7 +30,10 @@ envelopes declare, and at most `maxFetchRestoredRecords` (500 by default) values
 - A waiting partition that a response does not include keeps its turn, because an incremental fetch can leave it out for
   a while. A connection remembers at most 1,000 such partitions, so those that a consumer stopped fetching do not
   accumulate. Those absent longest are forgotten first.
-- A partition that fails before its downloads, for example on an unknown storage ID, uses none of the allowance.
+- An envelope that cannot be restored, for example a malformed one or one with an unknown storage ID, fails its
+  partition only when its batch is within the limits. It counts as one value. Otherwise the batches before the cut are
+  returned, and the error appears on the fetch that reaches the envelope.
+- A partition that fails before its downloads uses none of the allowance.
 
 ## Consequences
 

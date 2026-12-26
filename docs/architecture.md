@@ -75,7 +75,7 @@ Every produce failure in these steps rejects the whole request: partitions witho
 1. Inspect each non-control record value with a zero-copy `KRC1` magic prefix check followed by `EnvelopeCodec.decode`.
    Values that do not begin with `KRC1` pass through unchanged.
 2. Malformed envelopes or envelopes whose declared `originalSize > maxValueBytes` fail the affected partition with
-   `CORRUPT_MESSAGE` before calling `ObjectStore.get`.
+   `CORRUPT_MESSAGE` before calling `ObjectStore.get`, if their batch is within the fetch limits (step 5).
 3. When Fetch v13+ provides a `topicId` without a topic name, resolve names asynchronously via
    `FilterContext.topicNames(...)` (only for topics containing `KRC1` envelopes; failing lookup fails the partition with
    `UNKNOWN_SERVER_ERROR`).
@@ -86,7 +86,7 @@ Every produce failure in these steps rejects the whole request: partitions witho
       substitution, [ADR 0006](adr/0006-resolve-references-within-configured-storage.md)).
     - `Found(mapping)` -> derive `{keyPrefix}{topic}/{sha256hex}` and download asynchronously via `ObjectStore`, passing
       the envelope's `originalSize` as the largest payload the store may accept.
-5. Before downloading, `FetchAllowance` takes whole record batches until the response reaches `maxFetchRestoredBytes`
+5. Before downloading, and before an envelope of steps 2 and 4 fails its partition, `FetchAllowance` takes whole record batches until the response reaches `maxFetchRestoredBytes`
    or `maxFetchRestoredRecords`. Each partition is cut before the first batch that does not fit, apart from the first
    batch of the response, which is always restored. Partitions that received no restored batch go first in the next
    response on the connection ([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)).

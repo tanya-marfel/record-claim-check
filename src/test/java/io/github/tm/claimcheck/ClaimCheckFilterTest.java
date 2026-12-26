@@ -683,6 +683,90 @@ class ClaimCheckFilterTest {
         assertEquals(List.of(0, 1), restoredPerPartition(returned));
     }
 
+    @Test
+    void aResponseWithoutEnvelopesAlsoForgetsPartitionsNoLongerFetched() {
+        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, bytesOf('M', 200));
+        var limited = newFilter(resolver, store, new FetchLimits(1024L, 1));
+        runFetch(limited, fetchOfPartitions(envelope, IntStream.rangeClosed(0, 1001).toArray()));
+        runFetch(limited, new FetchResponseData());
+
+        var afterChurn = fetchOfPartitions(envelope, 6000, 1001);
+        runFetch(limited, afterChurn);
+
+        assertEquals(List.of(1, 0), restoredPerPartition(afterChurn));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Unrestorable.class)
+    void returnsTheBatchesBeforeAnUnrestorableEnvelopeThatIsBeyondTheLimits(Unrestorable unrestorable) {
+        var payload = bytesOf('M', 200);
+        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, payload);
+        var broken = unrestorableEnvelope(unrestorable, payload);
+        var limited = newFilter(resolver, store, new FetchLimits(1024L, 2));
+        var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
+                CompressionType.NONE,
+                new byte[][] { envelope },
+                new byte[][] { envelope },
+                new byte[][] { broken }));
+
+        runFetch(limited, fetch);
+
+        var part = firstFetchedPartition(fetch);
+        assertEquals(Errors.NONE.code(), part.errorCode());
+        assertEquals(List.of(0L, 1L), offsets(part));
+
+        var fromTheBrokenBatch = fetchResponse(ORDERS_TOPIC, oneRecordBatches(2L, 1, broken));
+        runFetch(limited, fromTheBrokenBatch);
+
+        assertEquals(unrestorable.error.code(), firstFetchedPartition(fromTheBrokenBatch).errorCode());
+    }
+
+    @ParameterizedTest
+    @EnumSource(Unrestorable.class)
+    void aPartitionWithAnUnrestorableEnvelopeWithinTheLimitsFailsAndUsesNoneOfTheAllowance(
+            Unrestorable unrestorable) {
+        var payload = bytesOf('M', 200);
+        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, payload);
+        var limited = newFilter(resolver, store, new FetchLimits(1024L, 2));
+        var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
+                CompressionType.NONE,
+                new byte[][] { envelope },
+                new byte[][] { unrestorableEnvelope(unrestorable, payload) }));
+        fetch.responses().add(topicFetch(ORDERS_TOPIC, Uuid.ZERO_UUID, 1, oneRecordBatches(0L, 3, envelope)));
+
+        runFetch(limited, fetch);
+
+        var failed = fetch.responses().get(0).partitions().getFirst();
+        assertEquals(unrestorable.error.code(), failed.errorCode());
+        assertEquals(0, ((MemoryRecords) failed.records()).sizeInBytes());
+        assertEquals(List.of(0L, 1L), offsets(fetch.responses().get(1).partitions().getFirst()));
+    }
+
+    private enum Unrestorable {
+        MALFORMED(Errors.CORRUPT_MESSAGE),
+        LARGER_THAN_MAX_VALUE_BYTES(Errors.CORRUPT_MESSAGE),
+        UNKNOWN_STORAGE_ID(Errors.UNKNOWN_SERVER_ERROR),
+        STORAGE_ID_OF_ANOTHER_TOPIC(Errors.CORRUPT_MESSAGE);
+
+        private final Errors error;
+
+        Unrestorable(Errors error) {
+            this.error = error;
+        }
+    }
+
+    private byte[] unrestorableEnvelope(Unrestorable unrestorable, byte[] payload) {
+        var digest = ClaimCheckSupport.sha256(payload);
+        return switch (unrestorable) {
+            case MALFORMED -> new byte[] { 'K', 'R', 'C', '1', 0x09 };
+            case LARGER_THAN_MAX_VALUE_BYTES ->
+                    codec.encode(new ClaimCheckEnvelope(MAX_VALUE_BYTES + 1, digest, ORDERS_STORAGE_ID));
+            case UNKNOWN_STORAGE_ID -> codec.encode(new ClaimCheckEnvelope(200, digest, "unknown-store"));
+            case STORAGE_ID_OF_ANOTHER_TOPIC ->
+                    codec.encode(new ClaimCheckEnvelope(200, digest, PAYMENTS_STORAGE_ID));
+        };
+    }
+
     private ClaimCheckFilter newFilter(StorageResolver customResolver, ObjectStore customStore) {
         return newFilter(customResolver, customStore, DEFAULT_LIMITS);
     }

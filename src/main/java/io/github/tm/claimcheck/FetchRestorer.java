@@ -51,8 +51,10 @@ import io.github.tm.claimcheck.spi.StorageTarget;
  *
  * <p>One response restores no more than its {@link FetchLimits} allow, apart from a first batch
  * that exceeds them alone. A partition is cut before the first batch that does not fit, and the
- * consumer fetches the rest again. Partitions that received no restored batch are served first in
- * the next response on this connection, so none waits for good behind the others (ADR 0012).
+ * consumer fetches the rest again. An envelope that cannot be restored fails its partition only when
+ * its batch is within the limits, so the batches before a cut still reach the consumer. Partitions
+ * that received no restored batch are served first in the next response on this connection, so none
+ * waits for good behind the others (ADR 0012).
  */
 final class FetchRestorer {
 
@@ -88,6 +90,9 @@ final class FetchRestorer {
             FetchResponseData response,
             FilterContext context
     ) {
+        if (!waitingPartitions.isEmpty()) {
+            waitingPartitions.noteResponse(partitionIds(response));
+        }
         var plans = scanResponse(response);
         if (plans.isEmpty()) {
             return context.forwardResponse(header, response);
@@ -123,7 +128,7 @@ final class FetchRestorer {
     ) {
         var plan = new PartitionPlan(topicResponse, partitionData, memoryRecords);
         RecordStream.ofRecordsWithIndex(memoryRecords).forEachRecord((batch, record, index) -> {
-            if (!plan.isFailed()) {
+            if (!plan.hasDefect) {
                 inspectRecord(record.value(), index, batch.baseOffset(), plan);
             }
         });
@@ -135,9 +140,7 @@ final class FetchRestorer {
         try {
             decoded = envelopeCodec.decodeBuffer(valueBuf);
         } catch (InvalidEnvelopeException e) {
-            plan.fail(Errors.CORRUPT_MESSAGE);
-            LOGGER.warn("Malformed claim-check envelope topic={} partition={}",
-                    plan.topicLabel(), plan.partitionIndex());
+            plan.stopAtDefect(batchOffset, new MalformedEnvelope());
             return;
         }
         if (decoded.isEmpty()) {
@@ -146,12 +149,10 @@ final class FetchRestorer {
 
         var envelope = decoded.get();
         if (envelope.originalSize() > maxValueBytes) {
-            plan.fail(Errors.CORRUPT_MESSAGE);
-            LOGGER.warn("Envelope originalSize exceeds maxValueBytes topic={} partition={} size={}",
-                    plan.topicLabel(), plan.partitionIndex(), envelope.originalSize());
+            plan.stopAtDefect(batchOffset, new OversizedEnvelope(envelope.originalSize()));
             return;
         }
-        plan.envelopes.add(new EnvelopeRef(recordIndex, batchOffset, envelope));
+        plan.batchAt(batchOffset).envelopes.add(new EnvelopeRef(recordIndex, envelope));
     }
 
     private CompletionStage<ResponseFilterResult> processPlans(
@@ -161,8 +162,7 @@ final class FetchRestorer {
             TopicNameMapping topicNames,
             FilterContext context
     ) {
-        resolveDownloads(plans, topicNames);
-        waitingPartitions.noteResponse(partitionIds(response));
+        resolveTopicNames(plans, topicNames);
         var downloadTasks = admitDownloads(plans);
         if (downloadTasks.isEmpty()) {
             applyPlans(plans, context);
@@ -175,30 +175,14 @@ final class FetchRestorer {
                 });
     }
 
-    private void resolveDownloads(List<PartitionPlan> plans, TopicNameMapping topicNames) {
+    private void resolveTopicNames(List<PartitionPlan> plans, TopicNameMapping topicNames) {
         for (var plan : plans) {
-            if (!plan.isFailed()) {
-                resolvePartitionDownloads(plan, topicNames);
+            plan.resolvedTopic = ClaimCheckSupport.resolveTopicName(
+                    plan.topicResponse.topic(), plan.topicResponse.topicId(), topicNames);
+            if (plan.resolvedTopic == null) {
+                plan.fail(Errors.UNKNOWN_SERVER_ERROR);
+                LOGGER.warn("Failed to resolve topicId on fetch partition={}", plan.partitionIndex());
             }
-        }
-    }
-
-    private void resolvePartitionDownloads(PartitionPlan plan, TopicNameMapping topicNames) {
-        var topicName = ClaimCheckSupport.resolveTopicName(
-                plan.topicResponse.topic(), plan.topicResponse.topicId(), topicNames);
-        if (topicName == null) {
-            plan.fail(Errors.UNKNOWN_SERVER_ERROR);
-            LOGGER.warn("Failed to resolve topicId on fetch partition={}", plan.partitionIndex());
-            return;
-        }
-        plan.resolvedTopic = topicName;
-
-        for (var ref : plan.envelopes) {
-            var task = resolveEnvelopeTask(plan, topicName, ref);
-            if (task.isEmpty()) {
-                return;
-            }
-            plan.downloads.add(task.get());
         }
     }
 
@@ -206,13 +190,15 @@ final class FetchRestorer {
         var allowance = new FetchAllowance(fetchLimits);
         var admitted = new ArrayList<DownloadTask>();
         for (var plan : waitingPartitions.longestWaitingFirst(plans, PartitionPlan::id)) {
+            var allowanceWithPlan = new FetchAllowance(allowance);
+            var tasks = admitBatches(plan, allowanceWithPlan);
             if (plan.isFailed()) {
                 waitingPartitions.stopWaiting(plan.id());
                 continue;
             }
-            int admittedBefore = admitted.size();
-            admitBatches(plan, allowance, admitted);
-            if (admitted.size() == admittedBefore) {
+            allowance = allowanceWithPlan;
+            admitted.addAll(tasks);
+            if (tasks.isEmpty()) {
                 waitingPartitions.startWaiting(plan.id());
             } else {
                 waitingPartitions.stopWaiting(plan.id());
@@ -221,26 +207,48 @@ final class FetchRestorer {
         return admitted;
     }
 
+    private List<DownloadTask> admitBatches(PartitionPlan plan, FetchAllowance allowance) {
+        if (plan.isFailed()) {
+            return List.of();
+        }
+        var tasks = new ArrayList<DownloadTask>();
+        for (var batch : plan.batches.values()) {
+            if (!allowance.tryTake(batch.declaredBytes(), batch.envelopeCount())) {
+                plan.cutOffset = batch.baseOffset;
+                break;
+            }
+            for (var ref : batch.envelopes) {
+                var task = resolveEnvelopeTask(plan, plan.resolvedTopic, ref);
+                if (task.isEmpty()) {
+                    return List.of();
+                }
+                tasks.add(task.get());
+            }
+            if (batch.defect != null) {
+                failOn(plan, batch.defect);
+                return List.of();
+            }
+        }
+        return tasks;
+    }
+
+    private static void failOn(PartitionPlan plan, Defect defect) {
+        plan.fail(Errors.CORRUPT_MESSAGE);
+        switch (defect) {
+            case MalformedEnvelope() -> LOGGER.warn("Malformed claim-check envelope topic={} partition={}",
+                    plan.resolvedTopic, plan.partitionIndex());
+            case OversizedEnvelope(long size) ->
+                    LOGGER.warn("Envelope originalSize exceeds maxValueBytes topic={} partition={} size={}",
+                            plan.resolvedTopic, plan.partitionIndex(), size);
+        }
+    }
+
     private static Set<PartitionId> partitionIds(FetchResponseData response) {
         return response.responses().stream()
                 .flatMap(topic -> topic.partitions().stream()
                         .map(partition -> new PartitionId(
                                 topic.topic(), topic.topicId(), partition.partitionIndex())))
                 .collect(Collectors.toSet());
-    }
-
-    private static void admitBatches(PartitionPlan plan, FetchAllowance allowance, List<DownloadTask> admitted) {
-        var batches = plan.downloads.stream()
-                .collect(Collectors.groupingBy(DownloadTask::batchOffset, LinkedHashMap::new, Collectors.toList()));
-        for (var batch : batches.entrySet()) {
-            var tasks = batch.getValue();
-            long declaredBytes = tasks.stream().mapToLong(task -> task.envelope().originalSize()).sum();
-            if (!allowance.tryTake(declaredBytes, tasks.size())) {
-                plan.cutOffset = batch.getKey();
-                return;
-            }
-            admitted.addAll(tasks);
-        }
     }
 
     private Optional<DownloadTask> resolveEnvelopeTask(PartitionPlan plan, String topicName, EnvelopeRef ref) {
@@ -263,7 +271,6 @@ final class FetchRestorer {
             case FetchResolution.Found(var mapping) -> Optional.of(new DownloadTask(
                     plan,
                     ref.recordIndex,
-                    ref.batchOffset,
                     envelope,
                     ClaimCheckSupport.toStorageTarget(mapping, topicName),
                     ClaimCheckSupport.deriveObjectKey(mapping, topicName, envelope.sha256())
@@ -359,13 +366,39 @@ final class FetchRestorer {
         return ids;
     }
 
-    private record EnvelopeRef(int recordIndex, long batchOffset, ClaimCheckEnvelope envelope) {
+    private record EnvelopeRef(int recordIndex, ClaimCheckEnvelope envelope) {
+    }
+
+    private sealed interface Defect {
+    }
+
+    private record MalformedEnvelope() implements Defect {
+    }
+
+    private record OversizedEnvelope(long originalSize) implements Defect {
+    }
+
+    private static final class PlannedBatch {
+        final long baseOffset;
+        final List<EnvelopeRef> envelopes = new ArrayList<>();
+        Defect defect;
+
+        PlannedBatch(long baseOffset) {
+            this.baseOffset = baseOffset;
+        }
+
+        int envelopeCount() {
+            return envelopes.size() + (defect == null ? 0 : 1);
+        }
+
+        long declaredBytes() {
+            return envelopes.stream().mapToLong(ref -> ref.envelope().originalSize()).sum();
+        }
     }
 
     private record DownloadTask(
             PartitionPlan plan,
             int recordIndex,
-            long batchOffset,
             ClaimCheckEnvelope envelope,
             StorageTarget target,
             String objectKey
@@ -379,13 +412,13 @@ final class FetchRestorer {
         final FetchResponseData.FetchableTopicResponse topicResponse;
         final FetchResponseData.PartitionData partitionData;
         final MemoryRecords memoryRecords;
-        final List<EnvelopeRef> envelopes = new ArrayList<>();
-        final List<DownloadTask> downloads = new ArrayList<>();
+        final Map<Long, PlannedBatch> batches = new LinkedHashMap<>();
         final Map<Integer, byte[]> restoredValues = new HashMap<>();
         String resolvedTopic;
         Errors error;
         long restoredBytesTotal;
         Long cutOffset;
+        boolean hasDefect;
 
         PartitionPlan(
                 FetchResponseData.FetchableTopicResponse topicResponse,
@@ -399,6 +432,15 @@ final class FetchRestorer {
 
         int partitionIndex() {
             return partitionData.partitionIndex();
+        }
+
+        PlannedBatch batchAt(long baseOffset) {
+            return batches.computeIfAbsent(baseOffset, PlannedBatch::new);
+        }
+
+        void stopAtDefect(long batchOffset, Defect defect) {
+            batchAt(batchOffset).defect = defect;
+            hasDefect = true;
         }
 
         PartitionId id() {
@@ -430,7 +472,7 @@ final class FetchRestorer {
         }
 
         boolean requiresProcessing() {
-            return isFailed() || !envelopes.isEmpty();
+            return !batches.isEmpty();
         }
 
         void fail(Errors error) {
