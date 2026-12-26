@@ -62,7 +62,8 @@ import io.github.tm.claimcheck.spi.StorageTarget;
  * closes them. Clients that serve requests are still built on the first use of their region or
  * topic, on the calling thread. Building one starts an HTTP client, so this is where a filter
  * thread can block (ADR 0007). Only requests that need that same region or topic wait for it, and
- * they share one build; every other request is answered from the cache.
+ * they share one build; every other request is answered from the cache. A build that fails is not
+ * cached, so each later request for that region or topic builds again until one succeeds.
  */
 final class S3Clients implements S3ClientSupplier {
 

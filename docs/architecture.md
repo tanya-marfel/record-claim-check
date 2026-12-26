@@ -306,9 +306,10 @@ without the other.
 - **Shared proxy identity.** `ProxyIdentity` wraps it before it reaches a client builder and is not closeable, because
   closing an SDK client closes every closeable value in its configuration.
 - **First use.** The first use of a region or topic builds its client or provider on the calling thread, which starts an
-  HTTP client. The build runs outside the cache's lock, so only requests for the same key wait, and they share it. Every
-  later request is a cache hit. A filter thread can block here ([accepted risk](#event-loop-stalls)) and when the
-  cleanup executor rejects the close of an evicted entry ([accepted risk](#client-eviction-and-shutdown)).
+  HTTP client. The build runs outside the cache's lock, so only requests for the same key wait, and they share it. Once
+  it succeeds, every later request is a cache hit. A filter thread can block here
+  ([accepted risk](#event-loop-stalls)) and when the cleanup executor rejects the close of an evicted entry
+  ([accepted risk](#client-eviction-and-shutdown)).
 - **Cache bound.** A cache holds at most its capacity, counting keys still being built. A key being built is never
   evicted. When every slot is being built, a new key is refused retriably.
 - **Call limits.** Each S3 and STS call is limited to 30 s in total, 10 s per attempt, and 3 attempts.
@@ -396,6 +397,9 @@ nor can make it.
 - **Accepted:** the first use of a region, or of a role and topic within a region, builds its clients and credentials
   provider on the thread that asked, which is a Netty event loop. No timeout or cap applies to the build. That request
   waits for it, and so does any request for the same key that arrives meanwhile; requests for other keys do not.
+- **Failed builds:** a build that fails is not cached, so each later request for that key builds again, on the thread
+  that asked, until one succeeds. No backoff applies. Startup checks the same endpoint settings, so a refused endpoint
+  repeats this way only if a system property changes inside the running proxy.
 - **What the evidence is:** single samples from one idle developer machine with a warm page cache. Building the clients
   took roughly 240 ms for the first region in a JVM and 1.3–2.2 ms for each later one, a credentials provider under 1 ms
   after the first, and a warm lookup about 0.02 ms. The first region paid the SDK's one-time class loading. The samples
