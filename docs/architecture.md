@@ -233,13 +233,33 @@ objects; the other partitions in the response are still restored.
 
 ## Package Structure and Implementation Status
 
-| Package                            | Responsibility                                                                                                                                                    | Key Types                                                                                                                                                                                                                                                                                      | Status                                                                               |
-|------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------|
-| `io.github.tm.claimcheck.envelope` | Big-endian `KRC1` binary envelope encoding, decoding, and structural validation (zero Kafka or S3 dependencies)                                                   | `ClaimCheckEnvelope`, `EnvelopeCodec`, `InvalidEnvelopeException`                                                                                                                                                                                                                              | Implemented and unit tested                                                          |
-| `io.github.tm.claimcheck.spi`      | Kubernetes-free plugin contracts for external extensions, marked unstable                                                                                          | `MappingSourceFactory`, `MappingSource`, `MappingChangeListener`, `RawStorageMapping`, `MappingSourceException`, `ObjectStoreFactory`, `ObjectStore`, `StorageTarget`, `ObjectStoreException` (with `ObjectStoreException.Reason`)                                                             | Implemented and unit tested                                                          |
-| `io.github.tm.claimcheck.mapping`  | Mapping validation, glob matching, topic ownership, immutable snapshots, lock-free resolver, and YAML file plugin                                                 | `StorageMapping`, `MappingState`, `TopicMatcher`, `TopicOwnership`, `MappingSnapshot`, `ProduceResolution`, `FetchResolution`, `StorageResolver`, `FileMappingSource`, `FileMappingSourceConfig`                                                                                               | Implemented and unit tested                                                          |
-| `io.github.tm.claimcheck.store`    | Object store implementations behind `ObjectStoreFactory`, plus the AWS clients, assumed-role credentials, bounded streaming, and failure classification they need | `S3ObjectStore`, `S3ObjectStoreConfig`, plus package-private `S3Store`, `S3ClientSupplier`, `S3Clients`, `SdkEndpointPolicy`, `ProxyIdentity`, `AsyncCredentialsProvider`, `RedactingStsClient`, `BoundedBytesTransformer`, `BoundedDownload`, `S3Failures`, `BoundedResourceCache`; `ProxyIdentityTransportGuard` (public for the SDK to instantiate); `InMemoryObjectStore`, `InMemoryObjectStoreConfig` (under `src/test` only) | Implemented; unit tested and round-tripped against a disposable LocalStack container |
-| `io.github.tm.claimcheck`          | Kroxylicious filter factory, configuration, and non-blocking produce/fetch protocol filter                                                                        | `ClaimCheck` (`FilterFactory`), `ClaimCheckConfig`, `ClaimCheckFilter` (`ProduceRequestFilter`, `FetchResponseFilter`), plus package-private `ProduceOffloader`, `FetchRestorer`, `RecordValueRewriter`, `ClaimCheckSupport`                                                                   | Implemented; unit and in-VM Kafka integration tested                                 |
+| Package                            | Responsibility                                                                                                                                                    | Status                                                                               |
+|------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------|
+| `io.github.tm.claimcheck.envelope` | Big-endian `KRC1` binary envelope encoding, decoding, and structural validation (zero Kafka or S3 dependencies)                                                   | Implemented and unit tested                                                          |
+| `io.github.tm.claimcheck.spi`      | Kubernetes-free plugin contracts for external extensions, marked unstable                                                                                         | Implemented and unit tested                                                          |
+| `io.github.tm.claimcheck.mapping`  | Mapping validation, glob matching, topic ownership, immutable snapshots, lock-free resolver, and YAML file plugin                                                 | Implemented and unit tested                                                          |
+| `io.github.tm.claimcheck.store`    | Object store implementations behind `ObjectStoreFactory`, plus the AWS clients, assumed-role credentials, bounded streaming, and failure classification they need | Implemented; unit tested and round-tripped against a disposable LocalStack container |
+| `io.github.tm.claimcheck`          | Kroxylicious filter factory, configuration, and non-blocking produce/fetch protocol filter                                                                        | Implemented; unit and in-VM Kafka integration tested                                 |
+
+### Key types
+
+- **`io.github.tm.claimcheck.envelope`:** `ClaimCheckEnvelope`, `EnvelopeCodec`, `InvalidEnvelopeException`
+- **`io.github.tm.claimcheck.spi`:** `MappingSourceFactory`, `MappingSource`, `MappingChangeListener`,
+  `RawStorageMapping`, `MappingSourceException`, `ObjectStoreFactory`, `ObjectStore`, `StorageTarget`,
+  `ObjectStoreException` (with `ObjectStoreException.Reason`)
+- **`io.github.tm.claimcheck.mapping`:** `StorageMapping`, `MappingState`, `TopicMatcher`, `TopicOwnership`,
+  `MappingSnapshot`, `ProduceResolution`, `FetchResolution`, `StorageResolver`, `FileMappingSource`,
+  `FileMappingSourceConfig`
+- **`io.github.tm.claimcheck.store`:**
+    - `S3ObjectStore`, `S3ObjectStoreConfig`
+    - package-private: `S3Store`, `S3ClientSupplier`, `S3Clients`, `SdkEndpointPolicy`, `ProxyIdentity`,
+      `AsyncCredentialsProvider`, `RedactingStsClient`, `BoundedBytesTransformer`, `BoundedDownload`, `S3Failures`,
+      `BoundedResourceCache`
+    - public for the SDK to instantiate: `ProxyIdentityTransportGuard`
+    - under `src/test` only: `InMemoryObjectStore`, `InMemoryObjectStoreConfig`
+- **`io.github.tm.claimcheck`:** `ClaimCheck` (`FilterFactory`), `ClaimCheckConfig`, `ClaimCheckFilter`
+  (`ProduceRequestFilter`, `FetchResponseFilter`), plus package-private `ProduceOffloader`, `FetchRestorer`,
+  `RecordValueRewriter`, `ClaimCheckSupport`
 
 ## Plugin and Extension Architecture
 
@@ -452,21 +472,24 @@ nor can make it.
   ([Credentials and transport](filter.md#credentials-and-transport)). The filter never deletes S3 objects; bucket
   lifecycle expiration covers topic retention ([ADR 0005](adr/0005-retain-objects-with-topic-retention.md)).
 - **Data redaction:** The filter's own logs, `toString()` methods, and exception chains omit payloads, full object
-  keys, URLs, credentials, `externalId`, configured file paths, and raw YAML snippets. An AWS SDK failure is never attached to a
-  reported `ObjectStoreException`: SDK messages quote what the SDK was given, so `S3Failures` replaces the failure with
-  a cause naming its chain of exception types, HTTP status, service error code, and request id, and keeps the original
-  stack trace. Service-supplied fields are rendered only when they are short plain tokens, because they arrive over the
-  network. A failure of `sts:AssumeRole` is redacted where it is thrown rather than where a request reports it: the SDK
-  refreshes assumed-role credentials on a background task and logs whatever escapes that task at WARN, before this store
-  sees it, and an STS denial names both the proxy identity and the role it tried to assume. `RedactingStsClient` wraps
-  the region's `StsClient`, so the background refresh and the blocking resolve alike see a failure that carries the
-  classified reason and the redacted summary and none of the text the call was given. The resolved identity handed to
-  each request renders as a fixed name for the same reason: the SDK's own `AwsSessionCredentials.toString()` carries the
-  access key id and the account id, and the attached provider reaches SDK logs and failure messages.
+  keys, URLs, credentials, `externalId`, configured file paths, and raw YAML snippets.
+    - **AWS SDK failures** are never attached to a reported `ObjectStoreException`, because SDK messages quote what the
+      SDK was given. `S3Failures` replaces the failure with a cause naming its chain of exception types, HTTP status,
+      service error code, and request id, and keeps the original stack trace. Service-supplied fields are rendered only
+      when they are short plain tokens, because they arrive over the network.
+    - **`sts:AssumeRole` failures** are redacted where they are thrown rather than where a request reports them. The SDK
+      refreshes assumed-role credentials on a background task and logs whatever escapes that task at WARN, before this
+      store sees it, and an STS denial names both the proxy identity and the role it tried to assume.
+      `RedactingStsClient` wraps the region's `StsClient`, so the background refresh and the blocking resolve alike see a
+      failure that carries the classified reason and the redacted summary and none of the text the call was given.
+    - **The resolved identity** handed to each request renders as a fixed name for the same reason: the SDK's own
+      `AwsSessionCredentials.toString()` carries the access key id and the account id, and the attached provider reaches
+      SDK logs and failure messages.
 
 ## Related Documents
 
 - [Filter behavior reference](filter.md)
+- [Filter implementation rules](implementation-rules.md)
 - [Set up claim check for a team's topics](guides/set-up-claim-check.md)
 - [Technology stack and dependencies](tech-stack.md)
 - [Architecture Decision Records (0001-0011)](adr)

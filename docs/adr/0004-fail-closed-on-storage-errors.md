@@ -32,6 +32,9 @@ per-partition error. When `acks` is 0, close the connection; that produce has no
 On fetch, do not return the envelope or a partial restore. Set the error on the affected partition and clear that
 partition's records. Other partitions in the same fetch may succeed.
 
+> **Superseded:** the two error codes in the next paragraph, `KAFKA_STORAGE_ERROR` and `INVALID_RECORD`, are replaced by
+> the [amendment of 2026-11-07](#amendment-2026-11-07). The rule about error messages still applies.
+
 Use `KAFKA_STORAGE_ERROR` when the object store is unavailable, times out, denies access, or the object is missing. Use
 `INVALID_RECORD` when the envelope is truncated, has an unknown version, fails the digest or size check, or names an
 object outside the configured storage bounds. Error messages must not include payloads, object keys, or credentials.
@@ -61,12 +64,14 @@ On fetch:
 
 - Use `UNKNOWN_SERVER_ERROR` when the store is unavailable, times out, throttles, or denies access, or when no mapping
   with the envelope's storage ID is known. The consumer logs a warning and fetches again. It does not refresh metadata
-  and the application sees no exception, so report these through proxy metrics and logs. If the role has no
+  and the application sees no exception, so report these through proxy metrics and logs. Metrics are not implemented
+  yet, so today only the logs report them. If the role has no
   `s3:ListBucket`, a missing object also appears as an access error and is reported this way
   ([ADR 0009](0009-assume-one-role-per-storage-mapping.md)).
 - Use `CORRUPT_MESSAGE` when the envelope is malformed, the digest or size does not match, the object is missing (404),
   or the storage ID names a mapping that does not cover the topic. The Java consumer throws a `KafkaException` from
-  `poll()`, so the application learns that the record cannot be restored.
+  `poll()`, so the application learns that the record cannot be restored. **Superseded in part:** an object larger than
+  the envelope declares is now `UNKNOWN_SERVER_ERROR` ([amendment of 2026-12-25](#amendment-2026-12-25)).
 - Do not use `INVALID_RECORD`, `REQUEST_TIMED_OUT`, or `KAFKA_STORAGE_ERROR` on fetch.
 
 This was verified for the Java producer and consumer in kafka-clients 4.3.1 by inspecting the exception hierarchy and

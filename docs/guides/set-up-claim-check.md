@@ -11,6 +11,8 @@ You need:
 - a Kroxylicious 0.25.0 proxy in front of your Kafka cluster
 - an AWS identity for the proxy, such as a workload identity
 - permission to create S3 buckets and IAM roles for the team
+- a checkout of this repository and JDK 21, to build the plugin. The Gradle wrapper is included, and the first build downloads Gradle and the dependencies
+- the Kafka command-line tools and the AWS CLI, to verify the setup
 
 ## 1. Install the plugin
 
@@ -146,8 +148,33 @@ Set the bootstrap address of every producer and consumer that should see origina
 
 ## 8. Verify
 
-1. Produce a value larger than the threshold (1 MiB by default) through the proxy, and consume it through the proxy. It comes back unchanged. Raise the producer's `max.request.size`, which defaults to 1 MiB, above the size of the value.
-2. List the bucket. It holds one object under `claim-checks/orders.large/`.
+`proxy.example.com:9192` stands for the proxy's bootstrap address. Run the check while no other producer writes to `orders.large`. If the proxy's listener needs TLS or authentication, add `--command-config` with your client properties file to all three Kafka commands. The options are those of Kafka 4.3.1. Older releases use `--producer-property` in place of the producer's `--command-property`, and `--producer.config` and `--consumer.config` in place of `--command-config` on the producer and consumer.
+
+1. Produce a value of 2,000,000 bytes through the proxy and consume it through the proxy. Use a larger value, and raise `max.request.size` with it, if the mapping's threshold is higher than that. The first Kafka command moves the `claim-check-verify` consumer group to the end of the topic, so that the consumer reads only the new record:
+
+   ```sh
+   head -c 2000000 /dev/zero | tr '\0' x > value.txt
+   echo >> value.txt
+
+   kafka-consumer-groups.sh --bootstrap-server proxy.example.com:9192 --group claim-check-verify \
+     --topic orders.large --reset-offsets --to-latest --execute
+   kafka-console-producer.sh --bootstrap-server proxy.example.com:9192 --topic orders.large \
+     --request-timeout-ms 30000 --command-property max.request.size=3000000 < value.txt
+   kafka-console-consumer.sh --bootstrap-server proxy.example.com:9192 --topic orders.large \
+     --group claim-check-verify --max-messages 1 --timeout-ms 60000 > consumed.txt
+
+   cmp value.txt consumed.txt && echo "restored unchanged"
+   ```
+
+   The last command prints `restored unchanged`. The producer's `max.request.size` defaults to 1 MiB, so the command raises it above the size of the value.
+
+2. List the bucket with an identity that may list it. The proxy's own role may not.
+
+   ```sh
+   aws s3 ls s3://example-claim-checks-orders/claim-checks/orders.large/
+   ```
+
+   It shows an object of 2,000,000 bytes, named after the SHA-256 of the value.
 
 If no object appears, see [Troubleshooting](#troubleshooting).
 
