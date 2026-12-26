@@ -9,6 +9,7 @@ package io.github.tm.claimcheck.store;
 
 import java.net.URI;
 import java.time.Duration;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
@@ -71,12 +72,12 @@ final class SdkEndpointPolicy {
         String reason;
         try {
             client = build.get();
-            if (isAllowed(client)) {
+            var objection = objectionTo(client);
+            if (objection.isEmpty()) {
                 return client;
             }
-            reason = "The AWS SDK " + service + " endpoint must be an https URL with a host and a usable port: "
-                    + "remove the setting that names it to connect to AWS, or, for local testing only, set "
-                    + "allowPlaintextEndpoint to true. Check " + service.endpointSettings();
+            reason = "The AWS SDK " + service + " endpoint " + objection.get() + ". Check "
+                    + service.endpointSettings();
         } catch (RuntimeException e) {
             reason = "The AWS SDK could not build the " + service + " client ("
                     + e.getClass().getSimpleName() + "). Check " + service.endpointSettings();
@@ -115,14 +116,27 @@ final class SdkEndpointPolicy {
                 .isPresent();
     }
 
-    private boolean isAllowed(AwsClient client) {
-        return client.serviceClientConfiguration().endpointOverride()
-                .map(this::isAllowed)
-                .orElse(true);
+    private Optional<String> objectionTo(AwsClient client) {
+        return client.serviceClientConfiguration().endpointOverride().flatMap(this::objectionTo);
     }
 
-    private boolean isAllowed(URI endpoint) {
-        return endpoint.getHost() != null && hasUsablePort(endpoint) && isAllowedScheme(endpoint.getScheme());
+    /**
+     * Says what is wrong with {@code endpoint}. The opt-in for plaintext is offered only when it
+     * would be enough, which it is not for an endpoint that cannot be connected to at all.
+     */
+    private Optional<String> objectionTo(URI endpoint) {
+        var scheme = endpoint.getScheme();
+        var web = SECURE_SCHEME.equalsIgnoreCase(scheme) || PLAINTEXT_SCHEME.equalsIgnoreCase(scheme);
+        if (!web || endpoint.getHost() == null || !hasUsablePort(endpoint)) {
+            return Optional.of("must be " + (allowPlaintext ? "an http or https" : "an https")
+                    + " URL with a host and a port from 1 to 65535: correct the setting that names it, "
+                    + "or remove it to connect to AWS");
+        }
+        if (!isAllowedScheme(scheme)) {
+            return Optional.of("must use https: remove the setting that names it to connect to AWS, or, "
+                    + "for local testing only, set allowPlaintextEndpoint to true");
+        }
+        return Optional.empty();
     }
 
     private boolean isAllowedScheme(String scheme) {
@@ -130,7 +144,7 @@ final class SdkEndpointPolicy {
                 || allowPlaintext && PLAINTEXT_SCHEME.equalsIgnoreCase(scheme);
     }
 
-    private static boolean hasUsablePort(URI endpoint) {
+    static boolean hasUsablePort(URI endpoint) {
         var port = endpoint.getPort();
         return port == UNSPECIFIED_PORT || port >= LOWEST_PORT && port <= HIGHEST_PORT;
     }

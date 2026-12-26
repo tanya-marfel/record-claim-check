@@ -242,7 +242,7 @@ Proxy startup fails on:
 - `maxValueBytes < thresholdBytes`, or `maxValueBytes` above 2147483647
 - an invalid `topicOwnership` pattern
 - an `http` S3 or STS endpoint without `allowPlaintextEndpoint: true`, whether it comes from `endpointOverride` or from the AWS SDK's own settings ([Credentials and transport](#credentials-and-transport)). The error does not repeat the endpoint
-- an endpoint in the AWS SDK's own settings that is not an `http` or `https` URL with a host and a port from 1 to 65535, or that the SDK cannot use
+- an endpoint, from `endpointOverride` or the AWS SDK's own settings, that is not an `http` or `https` URL with a host and a port from 1 to 65535, or one in those settings that the SDK cannot use
 
 ### Credentials and transport
 

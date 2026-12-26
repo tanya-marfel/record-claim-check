@@ -353,12 +353,21 @@ class S3SdkEndpointSettingsTest {
             "aws.endpointUrlS3, https:/missing-host",
             "aws.endpointUrlSts, https:/missing-host",
             "aws.endpointUrlS3, https://sdk-endpoint.example.invalid:65536",
-            "aws.endpointUrlSts, https://sdk-endpoint.example.invalid:65536"
+            "aws.endpointUrlSts, https://sdk-endpoint.example.invalid:65536",
+            "aws.endpointUrlS3, http://sdk-endpoint.example.invalid:65536",
+            "aws.endpointUrlSts, http:/missing-host",
+            "aws.endpointUrlS3, ftp://sdk-endpoint.example.invalid"
     })
-    void startupRejectsAnEndpointThatCannotBeConnectedTo(String property, String endpoint) {
+    void startupRejectsAnEndpointThatCannotBeConnectedToWithoutOfferingTheOptIn(String property, String endpoint) {
         System.setProperty(property, endpoint);
 
-        assertStartupRejected(S3ObjectStoreConfig.defaults());
+        var failure = assertThrows(IllegalStateException.class,
+                () -> new S3ObjectStore().create(S3ObjectStoreConfig.defaults()).close());
+
+        assertTrue(failure.getMessage().contains("a host and a port from 1 to 65535"), failure.getMessage());
+        assertFalse(failure.getMessage().contains("allowPlaintextEndpoint"),
+                "allowing plaintext would not make this endpoint usable");
+        assertFalse(rendered(failure).contains(ENDPOINT_HOST), "the endpoint must not reach a log");
     }
 
     @Test

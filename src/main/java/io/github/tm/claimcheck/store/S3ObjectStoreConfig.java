@@ -90,6 +90,9 @@ public record S3ObjectStoreConfig(
         if (!HTTPS.equals(scheme) && !HTTP.equals(scheme)) {
             throw new IllegalArgumentException("endpointOverride must use http or https");
         }
+        if (!SdkEndpointPolicy.hasUsablePort(uri)) {
+            throw new IllegalArgumentException("endpointOverride must use a port from 1 to 65535");
+        }
     }
 
     private static String schemeOf(URI uri) {
