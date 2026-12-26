@@ -37,6 +37,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import com.sun.net.httpserver.HttpServer;
 
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.AwsCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.WebIdentityTokenFileCredentialsProvider;
@@ -47,6 +48,7 @@ import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.sts.StsClient;
 import software.amazon.awssdk.services.sts.model.StsException;
+import software.amazon.awssdk.utils.SdkAutoCloseable;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -412,6 +414,17 @@ class S3SdkEndpointSettingsTest {
                 "resolving it reads the shared configuration file, which must not happen on an event loop");
     }
 
+    @Test
+    void aFailedStartupCheckClosesTheProxyIdentityItCreated() {
+        System.setProperty("aws.endpointUrlS3", PLAINTEXT_ENDPOINT);
+        var identity = new CloseCountingIdentity();
+
+        assertThrows(IllegalStateException.class,
+                () -> S3Clients.owning(S3ObjectStoreConfig.defaults(), () -> identity));
+
+        assertEquals(1, identity.closes.get(), "nothing else holds the identity once startup has failed");
+    }
+
     private void writeS3Endpoint(String endpoint) {
         writeConfigFile("[default]\nservices = local\n[services local]\ns3 =\n  endpoint_url = "
                 + endpoint + "\n");
@@ -503,6 +516,21 @@ class S3SdkEndpointSettingsTest {
             throw new AssertionError("the child JVM did not finish");
         }
         return new Child(process.exitValue(), Files.readString(output, StandardCharsets.UTF_8));
+    }
+
+    private static final class CloseCountingIdentity implements AwsCredentialsProvider, SdkAutoCloseable {
+
+        private final AtomicInteger closes = new AtomicInteger();
+
+        @Override
+        public AwsCredentials resolveCredentials() {
+            return PROXY_IDENTITY.resolveCredentials();
+        }
+
+        @Override
+        public void close() {
+            closes.incrementAndGet();
+        }
     }
 
     private record Child(int exitCode, String output) {

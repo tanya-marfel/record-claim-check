@@ -292,7 +292,7 @@ startup. If initialization fails at any stage, the source is closed immediately.
 `endpointOverride` while the proxy parses its configuration, so a malformed endpoint, or a plaintext one that is not
 allowed, fails startup rather than the first produce. `S3Clients` then checks the endpoints that the AWS SDK resolves
 from its own settings while `initialize` creates the store: it builds one S3 and one STS client, sends nothing, and
-closes them.
+closes them. If the check fails, the proxy identity is closed too.
 
 ### S3 clients and credentials
 

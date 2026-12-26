@@ -161,6 +161,12 @@ final class S3Clients implements S3ClientSupplier {
                 MAX_REGIONS, MAX_CREDENTIALS_PROVIDERS_PER_REGION);
     }
 
+    /** Owns what {@code identity} creates and closes it, as it does the default credential chain. */
+    static S3Clients owning(S3ObjectStoreConfig config, Supplier<AwsCredentialsProvider> identity) {
+        return new S3Clients(config, identity, true, System::nanoTime,
+                MAX_REGIONS, MAX_CREDENTIALS_PROVIDERS_PER_REGION);
+    }
+
     private S3Clients(
             S3ObjectStoreConfig config,
             Supplier<AwsCredentialsProvider> identity,
@@ -172,9 +178,14 @@ final class S3Clients implements S3ClientSupplier {
         this.config = Objects.requireNonNull(config, "config");
         this.endpoints = new SdkEndpointPolicy(config.allowPlaintextEndpoint(), nanoTime);
         this.proxyIdentity = new ProxyIdentity(identity, ownsIdentity, endpoints, nanoTime);
-        if (verifyEndpointsAtStartup()) {
-            LOGGER.warn("S3 or STS traffic uses plaintext HTTP because allowPlaintextEndpoint is true. "
-                    + "This is supported for local MinIO or LocalStack only; production requires TLS.");
+        try {
+            if (verifyEndpointsAtStartup()) {
+                LOGGER.warn("S3 or STS traffic uses plaintext HTTP because allowPlaintextEndpoint is true. "
+                        + "This is supported for local MinIO or LocalStack only; production requires TLS.");
+            }
+        } catch (RuntimeException e) {
+            proxyIdentity.dispose();
+            throw e;
         }
         this.credentialsExecutor = BoundedExecutors.fixedPool(
                 CREDENTIALS_THREADS, MAX_PENDING_CREDENTIAL_RESOLUTIONS, CREDENTIALS_THREAD_PREFIX);
