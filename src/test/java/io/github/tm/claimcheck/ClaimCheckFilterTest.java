@@ -74,6 +74,8 @@ class ClaimCheckFilterTest {
 
     private static final long DEFAULT_THRESHOLD = 100L;
     private static final long MAX_VALUE_BYTES = 1024L;
+    private static final FetchLimits DEFAULT_LIMITS = new FetchLimits(
+            FetchLimits.DEFAULT_MAX_RESTORED_BYTES, FetchLimits.DEFAULT_MAX_RESTORED_RECORDS);
     private static final String ORDERS_TOPIC = "orders.large";
     private static final String PAYMENTS_TOPIC = "payments.large";
     private static final String UNMAPPED_TOPIC = "small.events";
@@ -501,8 +503,201 @@ class ClaimCheckFilterTest {
         assertArrayEquals(payload, toBytes(collectRecords(restored).getFirst().value()));
     }
 
+    @Test
+    void oneFetchResponseRestoresNoMoreThanFiveHundredRecordsByDefault() {
+        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, bytesOf('M', 200));
+        var fetch = fetchResponse(ORDERS_TOPIC, oneRecordBatches(0L, 501, envelope));
+
+        runFetch(filter, fetch);
+
+        assertEquals(500, store.getCount());
+        assertEquals(500, collectRecords((MemoryRecords) firstFetchedPartition(fetch).records()).size());
+    }
+
+    @Test
+    void restoresEveryBatchThatFitsExactlyWithinTheLimits() {
+        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, bytesOf('M', 200));
+        var limited = newFilter(resolver, store, new FetchLimits(600L, 3));
+        var fetch = fetchResponse(ORDERS_TOPIC, oneRecordBatches(0L, 3, envelope));
+
+        runFetch(limited, fetch);
+
+        assertEquals(List.of(0L, 1L, 2L), offsets(firstFetchedPartition(fetch)));
+        assertEquals(3, store.getCount());
+    }
+
+    @Test
+    void cutsAPartitionBeforeTheFirstBatchThatExceedsTheByteLimit() {
+        var payload = bytesOf('M', 200);
+        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, payload);
+        var limited = newFilter(resolver, store, new FetchLimits(599L, 500));
+        var fetch = fetchResponse(ORDERS_TOPIC, oneRecordBatches(0L, 3, envelope));
+
+        runFetch(limited, fetch);
+
+        var part = firstFetchedPartition(fetch);
+        assertEquals(Errors.NONE.code(), part.errorCode());
+        assertEquals(List.of(0L, 1L), offsets(part));
+        collectRecords((MemoryRecords) part.records())
+                .forEach(record -> assertArrayEquals(payload, toBytes(record.value())));
+        assertEquals(2, store.getCount());
+    }
+
+    @Test
+    void restoresAWholeFirstBatchThatAloneExceedsBothLimits() {
+        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, bytesOf('M', 200));
+        var limited = newFilter(resolver, store, new FetchLimits(1L, 1));
+        var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
+                CompressionType.NONE,
+                new byte[][] { envelope, envelope, envelope },
+                new byte[][] { envelope }));
+
+        runFetch(limited, fetch);
+
+        assertEquals(List.of(0L, 1L, 2L), offsets(firstFetchedPartition(fetch)));
+        assertEquals(3, store.getCount());
+    }
+
+    @Test
+    void keepsCompressionAndOffsetsOfTheBatchesBeforeTheCut() {
+        var payload = bytesOf('M', 200);
+        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, payload);
+        var limited = newFilter(resolver, store, new FetchLimits(1024L, 2));
+        var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
+                CompressionType.GZIP,
+                new byte[][] { envelope, envelope },
+                new byte[][] { envelope }));
+
+        runFetch(limited, fetch);
+
+        var kept = (MemoryRecords) firstFetchedPartition(fetch).records();
+        var batches = collectBatches(kept);
+        assertEquals(1, batches.size());
+        assertEquals(CompressionType.GZIP, batches.getFirst().compressionType());
+        assertEquals(List.of(0L, 1L), offsets(firstFetchedPartition(fetch)));
+        assertArrayEquals(payload, toBytes(collectRecords(kept).getLast().value()));
+    }
+
+    @Test
+    void keepsRecordsWithoutEnvelopesThatComeBeforeTheCut() {
+        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, bytesOf('M', 200));
+        var small = bytesOf('S', 10);
+        var limited = newFilter(resolver, store, new FetchLimits(1024L, 1));
+        var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
+                CompressionType.NONE,
+                new byte[][] { envelope },
+                new byte[][] { small },
+                new byte[][] { envelope },
+                new byte[][] { small }));
+
+        runFetch(limited, fetch);
+
+        assertEquals(List.of(0L, 1L), offsets(firstFetchedPartition(fetch)));
+    }
+
+    @Test
+    void cutsAControlBatchThatFollowsTheCut() {
+        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, bytesOf('M', 200));
+        var limited = newFilter(resolver, store, new FetchLimits(1024L, 1));
+        var cut = fetchResponse(ORDERS_TOPIC, buildTransactionalMultiBatch(envelope, envelope));
+
+        runFetch(limited, cut);
+
+        assertEquals(List.of(0L), offsets(firstFetchedPartition(cut)));
+
+        var whole = fetchResponse(ORDERS_TOPIC, buildTransactionalMultiBatch(envelope, envelope));
+
+        runFetch(newFilter(resolver, store, new FetchLimits(1024L, 2)), whole);
+
+        var batches = collectBatches((MemoryRecords) firstFetchedPartition(whole).records());
+        assertEquals(3, batches.size());
+        assertTrue(batches.getLast().isControlBatch());
+    }
+
+    @Test
+    void sharesTheLimitsBetweenPartitionsAndServesAPassedOverPartitionFirstNextTime() {
+        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, bytesOf('M', 200));
+        var limited = newFilter(resolver, store, new FetchLimits(1024L, 1));
+
+        var first = twoPartitionFetch(envelope);
+        runFetch(limited, first);
+
+        assertEquals(List.of(1, 0), restoredPerPartition(first));
+        var passedOver = first.responses().getFirst().partitions().get(1);
+        assertEquals(Errors.NONE.code(), passedOver.errorCode());
+
+        var second = twoPartitionFetch(envelope);
+        runFetch(limited, second);
+
+        assertEquals(List.of(0, 1), restoredPerPartition(second));
+
+        var third = twoPartitionFetch(envelope);
+        runFetch(limited, third);
+
+        assertEquals(List.of(1, 0), restoredPerPartition(third));
+    }
+
+    @Test
+    void aPartitionThatFailsResolutionUsesNoneOfTheAllowance() {
+        var payload = bytesOf('M', 200);
+        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, payload);
+        var unknownStorage = codec.encode(
+                new ClaimCheckEnvelope(200, ClaimCheckSupport.sha256(payload), "unknown-store"));
+        var limited = newFilter(resolver, store, new FetchLimits(1024L, 1));
+        var fetch = fetchResponse(ORDERS_TOPIC, singleRecord(unknownStorage));
+        fetch.responses().add(topicFetch(ORDERS_TOPIC, Uuid.ZERO_UUID, 1, oneRecordBatches(0L, 2, envelope)));
+
+        runFetch(limited, fetch);
+
+        var failed = fetch.responses().get(0).partitions().getFirst();
+        var served = fetch.responses().get(1).partitions().getFirst();
+        assertEquals(Errors.UNKNOWN_SERVER_ERROR.code(), failed.errorCode());
+        assertEquals(List.of(0L), offsets(served));
+        assertArrayEquals(payload, toBytes(collectRecords((MemoryRecords) served.records()).getFirst().value()));
+    }
+
     private ClaimCheckFilter newFilter(StorageResolver customResolver, ObjectStore customStore) {
-        return new ClaimCheckFilter(customResolver, customStore, codec, DEFAULT_THRESHOLD, MAX_VALUE_BYTES, null);
+        return newFilter(customResolver, customStore, DEFAULT_LIMITS);
+    }
+
+    private ClaimCheckFilter newFilter(
+            StorageResolver customResolver, ObjectStore customStore, FetchLimits limits) {
+        return new ClaimCheckFilter(
+                customResolver, customStore, codec, DEFAULT_THRESHOLD, MAX_VALUE_BYTES, limits, null);
+    }
+
+    private static List<Long> offsets(FetchResponseData.PartitionData partition) {
+        return collectRecords((MemoryRecords) partition.records()).stream().map(Record::offset).toList();
+    }
+
+    private static List<Integer> restoredPerPartition(FetchResponseData response) {
+        return response.responses().getFirst().partitions().stream()
+                .map(partition -> offsets(partition).size())
+                .toList();
+    }
+
+    private static FetchResponseData twoPartitionFetch(byte[] envelope) {
+        var response = fetchResponse(ORDERS_TOPIC, oneRecordBatches(0L, 2, envelope));
+        response.responses().getFirst().partitions().add(
+                new FetchResponseData.PartitionData()
+                        .setPartitionIndex(1)
+                        .setErrorCode(Errors.NONE.code())
+                        .setRecords(oneRecordBatches(0L, 2, envelope)));
+        return response;
+    }
+
+    private static MemoryRecords recordBatches(CompressionType compressionType, byte[][]... batches) {
+        var builder = new BatchAwareMemoryRecordsBuilder(new ByteBufferOutputStream(2048));
+        long offset = 0L;
+        for (var values : batches) {
+            builder.addBatch(RecordBatch.CURRENT_MAGIC_VALUE, Compression.of(compressionType).build(),
+                    TimestampType.CREATE_TIME, offset, RecordBatch.NO_TIMESTAMP,
+                    -1L, (short) -1, -1, false, false, 0, RecordBatch.NO_TIMESTAMP);
+            for (var value : values) {
+                builder.appendWithOffset(offset++, 1L, null, value, Record.EMPTY_HEADERS);
+            }
+        }
+        return builder.build();
     }
 
     private void assertFetchError(String topic, byte[] rawValue, Errors expectedError) {
@@ -654,6 +849,17 @@ class ClaimCheckFilterTest {
         long offset = 0L;
         for (var rec : records) {
             builder.appendWithOffset(offset++, rec.timestamp(), rec.key(), rec.value(), rec.headers());
+        }
+        return builder.build();
+    }
+
+    private static MemoryRecords oneRecordBatches(long firstOffset, int count, byte[] value) {
+        var builder = new BatchAwareMemoryRecordsBuilder(new ByteBufferOutputStream(2048));
+        for (int i = 0; i < count; i++) {
+            long offset = firstOffset + i;
+            builder.addBatch(RecordBatch.CURRENT_MAGIC_VALUE, Compression.NONE, TimestampType.CREATE_TIME,
+                    offset, RecordBatch.NO_TIMESTAMP, -1L, (short) -1, -1, false, false, 0, RecordBatch.NO_TIMESTAMP);
+            builder.appendWithOffset(offset, 1L, null, value, Record.EMPTY_HEADERS);
         }
         return builder.build();
     }

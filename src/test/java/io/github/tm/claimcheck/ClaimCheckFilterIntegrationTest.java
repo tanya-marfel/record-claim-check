@@ -13,6 +13,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -67,6 +68,7 @@ class ClaimCheckFilterIntegrationTest {
     private static final String ORDERS_STORAGE_ID = "orders-large-payloads";
     private static final long THRESHOLD_BYTES = 1024L;
     private static final long MAX_VALUE_BYTES = 65_536L;
+    private static final int MAX_FETCH_RESTORED_RECORDS = 3;
 
     @TempDir
     static Path tempDir;
@@ -109,7 +111,9 @@ class ClaimCheckFilterIntegrationTest {
                 new InMemoryObjectStoreConfig(storeId),
                 List.of(new TopicOwnership("team-orders", List.of("orders.*"))),
                 THRESHOLD_BYTES,
-                MAX_VALUE_BYTES
+                MAX_VALUE_BYTES,
+                null,
+                MAX_FETCH_RESTORED_RECORDS
         );
 
         var proxyConfig = KroxyliciousConfigUtils.proxy(cluster)
@@ -230,9 +234,93 @@ class ClaimCheckFilterIntegrationTest {
         assertEquals(putsBefore, store.putCount());
     }
 
+    @Test
+    void consumerReadsEveryRecordOnceAndInOrderAcrossLimitedFetches() throws Exception {
+        var topic = createUniqueTopic("orders.limited", 2);
+        var expected = new HashMap<Integer, List<String>>();
+        var producer = tester.producer(
+                Serdes.ByteArray(), Serdes.ByteArray(), Map.of(ProducerConfig.BATCH_SIZE_CONFIG, 0));
+        for (int i = 0; i < 24; i++) {
+            var payload = numberedPayload(i);
+            producer.send(new ProducerRecord<>(topic, i % 2, utf8("k"), payload)).get(10, TimeUnit.SECONDS);
+            expected.computeIfAbsent(i % 2, ignored -> new ArrayList<>()).add(fingerprint(payload));
+        }
+        int getsBefore = store.getCount();
+
+        var consumer = subscribeViaProxy(topic, "group-limited-" + topic);
+        var received = new HashMap<Integer, List<String>>();
+        int receivedCount = 0;
+        int largestPoll = 0;
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (receivedCount < 24 && System.nanoTime() < deadline) {
+            var records = consumer.poll(Duration.ofMillis(250));
+            largestPoll = Math.max(largestPoll, records.count());
+            receivedCount += records.count();
+            for (var record : records) {
+                received.computeIfAbsent(record.partition(), ignored -> new ArrayList<>())
+                        .add(fingerprint(record.value()));
+            }
+        }
+
+        assertEquals(expected, received);
+        assertTrue(largestPoll <= MAX_FETCH_RESTORED_RECORDS, "one fetch restored " + largestPoll + " records");
+        assertEquals(24, store.getCount() - getsBefore);
+    }
+
+    @Test
+    void readCommittedConsumerSkipsAbortedRecordsWhenTransactionsSpanLimitedFetches() throws Exception {
+        var topic = createUniqueTopic("orders.transactions");
+        var producer = tester.producer(
+                Serdes.ByteArray(),
+                Serdes.ByteArray(),
+                Map.of(
+                        ProducerConfig.BATCH_SIZE_CONFIG, 0,
+                        ProducerConfig.TRANSACTIONAL_ID_CONFIG, "limited-" + topic
+                )
+        );
+        producer.initTransactions();
+        var expected = new ArrayList<String>();
+        for (int transaction = 0; transaction < 3; transaction++) {
+            boolean aborted = transaction == 1;
+            producer.beginTransaction();
+            for (int i = 0; i < 7; i++) {
+                var payload = numberedPayload(transaction * 10 + i);
+                producer.send(new ProducerRecord<>(topic, utf8("k"), payload)).get(10, TimeUnit.SECONDS);
+                if (!aborted) {
+                    expected.add(fingerprint(payload));
+                }
+            }
+            if (aborted) {
+                producer.abortTransaction();
+            } else {
+                producer.commitTransaction();
+            }
+        }
+
+        var consumer = tester.consumer(
+                Serdes.ByteArray(),
+                Serdes.ByteArray(),
+                Map.of(
+                        ConsumerConfig.GROUP_ID_CONFIG, "group-committed-" + topic,
+                        ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest",
+                        ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_committed"
+                )
+        );
+        consumer.subscribe(List.of(topic));
+        var received = pollUntilCount(consumer, expected.size()).stream()
+                .map(record -> fingerprint(record.value()))
+                .toList();
+
+        assertEquals(expected, received);
+    }
+
     private String createUniqueTopic(String prefix) throws Exception {
+        return createUniqueTopic(prefix, 1);
+    }
+
+    private String createUniqueTopic(String prefix, int partitions) throws Exception {
         var topic = prefix + "." + UUID.randomUUID().toString().substring(0, 8);
-        tester.admin().createTopics(List.of(new NewTopic(topic, 1, (short) 1)))
+        tester.admin().createTopics(List.of(new NewTopic(topic, partitions, (short) 1)))
                 .all().get(10, TimeUnit.SECONDS);
         return topic;
     }
@@ -304,6 +392,16 @@ class ClaimCheckFilterIntegrationTest {
         }
         assertEquals(expectedCount, collected.size(), "timed out waiting for expected Kafka records");
         return collected;
+    }
+
+    private static byte[] numberedPayload(int number) {
+        var bytes = filledBytes('N', 4096);
+        bytes[0] = (byte) number;
+        return bytes;
+    }
+
+    private static String fingerprint(byte[] value) {
+        return HexFormat.of().formatHex(ClaimCheckSupport.sha256(value));
     }
 
     private static byte[] utf8(String text) {

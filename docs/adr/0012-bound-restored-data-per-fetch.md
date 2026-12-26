@@ -1,0 +1,43 @@
+# Bound restored data per fetch response
+
+Date: 2026-12-26
+
+## Status
+
+Accepted
+
+## Context
+
+An envelope takes well under 100 bytes in a record, unless its storage ID is long. A fetch response that is small on the
+wire can therefore name thousands of large objects. The filter downloads every object a response names and holds the
+payloads until it has rewritten the response. A consumer that lags on a topic with large values could make the proxy run
+out of memory, or take longer than the consumer's request timeout and then repeat the same fetch.
+
+The broker's fetch limits count envelope bytes, so lowering them in the request does not bound what the filter restores.
+A record batch is the smallest part of a response that can be left out safely. A consumer resumes after the last batch it
+receives, so it fetches a batch that was left out again.
+
+## Decision
+
+One fetch response restores at most `maxFetchRestoredBytes` (64 MiB by default), counted from the original sizes that the
+envelopes declare, and at most `maxFetchRestoredRecords` (500 by default) values.
+
+- The filter takes whole batches, in response order. It cuts a partition before the first batch that does not fit, and
+  returns that partition without an error. Batches and control batches after the cut are left out too.
+- The first batch that holds an envelope is restored whatever its size, so a consumer always makes progress.
+- A partition that received no restored batch is served first in the next response on the same connection. Without
+  this, the first partition in every response could take the whole allowance for as long as it lags.
+- A partition that fails before its downloads, for example on an unknown storage ID, uses none of the allowance.
+
+## Consequences
+
+- The restored payloads of one response stay within the byte limit, or the size of one batch if that is larger. The proxy
+  holds about twice that while it rewrites the records.
+- A lagging consumer needs more fetches. The broker sends the envelopes after a cut again, and the filter scans them
+  again.
+- Downloads within a response still run one at a time. The record limit must be low enough for that many downloads to
+  finish within the consumer's `request.timeout.ms`.
+- The limits are per response. Nothing bounds the total across connections.
+- A producer that writes many envelope-shaped values into one batch can still make the proxy restore more than the
+  limits, because a batch is never split. Values at or below the offload threshold reach the broker unchanged, including
+  values that look like envelopes.

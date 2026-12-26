@@ -86,11 +86,15 @@ Every produce failure in these steps rejects the whole request: partitions witho
       substitution, [ADR 0006](adr/0006-resolve-references-within-configured-storage.md)).
     - `Found(mapping)` -> derive `{keyPrefix}{topic}/{sha256hex}` and download asynchronously via `ObjectStore`, passing
       the envelope's `originalSize` as the largest payload the store may accept.
-5. Verify downloaded byte length and SHA-256 against the envelope before rewriting the partition via `RecordStream`;
+5. Before downloading, `FetchAllowance` takes whole record batches until the response reaches `maxFetchRestoredBytes`
+   or `maxFetchRestoredRecords`. Each partition is cut before the first batch that does not fit, apart from the first
+   batch of the response, which is always restored. Partitions that received no restored batch go first in the next
+   response on the connection ([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)).
+6. Verify downloaded byte length and SHA-256 against the envelope before rewriting the partition via `RecordStream`;
    mismatches or missing objects (`NOT_FOUND`) fail the affected partition with `CORRUPT_MESSAGE`, while transient/auth
    store errors and an object larger than the envelope declares fail it with `UNKNOWN_SERVER_ERROR`.
-6. Clear records (`MemoryRecords.EMPTY`) only on failed partitions; unrelated partitions in the same fetch response may
-   still succeed.
+7. Clear the records of failed partitions, and of partitions whose first batch did not fit, which carry no error.
+   Unrelated partitions in the same fetch response may still succeed.
 
 ## Component Interactions
 
@@ -231,6 +235,9 @@ Objects within one request are moved one at a time. On produce, the first failed
 fails the request. On fetch, a failed download fails only its own partition and skips that partition's remaining
 objects; the other partitions in the response are still restored.
 
+One fetch response restores a limited amount ([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)). `FetchRestorer`
+keeps, for its connection, the partitions that are waiting for a turn. Nothing limits the total across connections.
+
 ## Package Structure and Implementation Status
 
 | Package                            | Responsibility                                                                                                                                                    | Status                                                                               |
@@ -259,7 +266,7 @@ objects; the other partitions in the response are still restored.
     - under `src/test` only: `InMemoryObjectStore`, `InMemoryObjectStoreConfig`
 - **`io.github.tm.claimcheck`:** `ClaimCheck` (`FilterFactory`), `ClaimCheckConfig`, `ClaimCheckFilter`
   (`ProduceRequestFilter`, `FetchResponseFilter`), plus package-private `ProduceOffloader`, `FetchRestorer`,
-  `RecordValueRewriter`, `ClaimCheckSupport`
+  `RecordValueRewriter`, `ClaimCheckSupport`, `FetchAllowance`, and the public `FetchLimits`
 
 ## Plugin and Extension Architecture
 
@@ -492,5 +499,5 @@ nor can make it.
 - [Filter implementation rules](implementation-rules.md)
 - [Set up claim check for a team's topics](guides/set-up-claim-check.md)
 - [Technology stack and dependencies](tech-stack.md)
-- [Architecture Decision Records (0001-0011)](adr)
+- [Architecture Decision Records (0001-0012)](adr)
 - [Binary arithmetic guide for the envelope codec](guides/binary-arithmetic.md)

@@ -10,7 +10,9 @@ package io.github.tm.claimcheck;
 import java.nio.ByteBuffer;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -18,6 +20,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.stream.Collectors;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -46,6 +49,11 @@ import io.github.tm.claimcheck.spi.StorageTarget;
  * Handles the fetch side of the claim-check filter: scans partitions for {@code KRC1} envelopes,
  * resolves Fetch v13+ topic IDs and storage mappings, downloads and verifies payloads
  * asynchronously, and isolates failures to the affected partition (ADR 0004, ADR 0006).
+ *
+ * <p>One response restores no more than its {@link FetchLimits} allow, apart from a first batch
+ * that exceeds them alone. A partition is cut before the first batch that does not fit, and the
+ * consumer fetches the rest again. Partitions that received no restored batch are served first in
+ * the next response on this connection, so none waits for good behind the others (ADR 0012).
  */
 final class FetchRestorer {
 
@@ -55,19 +63,23 @@ final class FetchRestorer {
     private final ObjectStore objectStore;
     private final EnvelopeCodec envelopeCodec;
     private final long maxValueBytes;
+    private final FetchLimits fetchLimits;
     private final FilterDispatchExecutor dispatchExecutor;
+    private final Set<PartitionId> waitingPartitions = new LinkedHashSet<>();
 
     FetchRestorer(
             StorageResolver resolver,
             ObjectStore objectStore,
             EnvelopeCodec envelopeCodec,
             long maxValueBytes,
+            FetchLimits fetchLimits,
             FilterDispatchExecutor dispatchExecutor
     ) {
         this.resolver = resolver;
         this.objectStore = objectStore;
         this.envelopeCodec = envelopeCodec;
         this.maxValueBytes = maxValueBytes;
+        this.fetchLimits = fetchLimits;
         this.dispatchExecutor = dispatchExecutor;
     }
 
@@ -112,13 +124,13 @@ final class FetchRestorer {
         var plan = new PartitionPlan(topicResponse, partitionData, memoryRecords);
         RecordStream.ofRecordsWithIndex(memoryRecords).forEachRecord((batch, record, index) -> {
             if (!plan.isFailed()) {
-                inspectRecord(record.value(), index, plan);
+                inspectRecord(record.value(), index, batch.baseOffset(), plan);
             }
         });
         return plan.requiresProcessing() ? Optional.of(plan) : Optional.empty();
     }
 
-    private void inspectRecord(ByteBuffer valueBuf, int recordIndex, PartitionPlan plan) {
+    private void inspectRecord(ByteBuffer valueBuf, int recordIndex, long batchOffset, PartitionPlan plan) {
         Optional<ClaimCheckEnvelope> decoded;
         try {
             decoded = envelopeCodec.decodeBuffer(valueBuf);
@@ -139,7 +151,7 @@ final class FetchRestorer {
                     plan.topicLabel(), plan.partitionIndex(), envelope.originalSize());
             return;
         }
-        plan.envelopes.add(new EnvelopeRef(recordIndex, envelope));
+        plan.envelopes.add(new EnvelopeRef(recordIndex, batchOffset, envelope));
     }
 
     private CompletionStage<ResponseFilterResult> processPlans(
@@ -149,7 +161,8 @@ final class FetchRestorer {
             TopicNameMapping topicNames,
             FilterContext context
     ) {
-        var downloadTasks = resolveDownloads(plans, topicNames);
+        resolveDownloads(plans, topicNames);
+        var downloadTasks = admitDownloads(plans);
         if (downloadTasks.isEmpty()) {
             applyPlans(plans, context);
             return context.forwardResponse(header, response);
@@ -161,22 +174,15 @@ final class FetchRestorer {
                 });
     }
 
-    private List<DownloadTask> resolveDownloads(List<PartitionPlan> plans, TopicNameMapping topicNames) {
-        var allTasks = new ArrayList<DownloadTask>();
+    private void resolveDownloads(List<PartitionPlan> plans, TopicNameMapping topicNames) {
         for (var plan : plans) {
-            if (plan.isFailed()) {
-                continue;
+            if (!plan.isFailed()) {
+                resolvePartitionDownloads(plan, topicNames);
             }
-            resolvePartitionDownloads(plan, topicNames, allTasks);
         }
-        return allTasks;
     }
 
-    private void resolvePartitionDownloads(
-            PartitionPlan plan,
-            TopicNameMapping topicNames,
-            List<DownloadTask> allTasks
-    ) {
+    private void resolvePartitionDownloads(PartitionPlan plan, TopicNameMapping topicNames) {
         var topicName = ClaimCheckSupport.resolveTopicName(
                 plan.topicResponse.topic(), plan.topicResponse.topicId(), topicNames);
         if (topicName == null) {
@@ -186,15 +192,56 @@ final class FetchRestorer {
         }
         plan.resolvedTopic = topicName;
 
-        var partitionTasks = new ArrayList<DownloadTask>(plan.envelopes.size());
         for (var ref : plan.envelopes) {
             var task = resolveEnvelopeTask(plan, topicName, ref);
             if (task.isEmpty()) {
                 return;
             }
-            partitionTasks.add(task.get());
+            plan.downloads.add(task.get());
         }
-        allTasks.addAll(partitionTasks);
+    }
+
+    private List<DownloadTask> admitDownloads(List<PartitionPlan> plans) {
+        var allowance = new FetchAllowance(fetchLimits);
+        var admitted = new ArrayList<DownloadTask>();
+        for (var plan : longestWaitingFirst(plans)) {
+            if (plan.isFailed()) {
+                waitingPartitions.remove(plan.id());
+                continue;
+            }
+            int admittedBefore = admitted.size();
+            admitBatches(plan, allowance, admitted);
+            if (admitted.size() == admittedBefore) {
+                waitingPartitions.add(plan.id());
+            } else {
+                waitingPartitions.remove(plan.id());
+            }
+        }
+        return admitted;
+    }
+
+    private List<PartitionPlan> longestWaitingFirst(List<PartitionPlan> plans) {
+        var turns = new HashMap<PartitionId, Integer>();
+        for (var partition : waitingPartitions) {
+            turns.put(partition, turns.size());
+        }
+        return plans.stream()
+                .sorted(Comparator.comparingInt(plan -> turns.getOrDefault(plan.id(), turns.size())))
+                .toList();
+    }
+
+    private static void admitBatches(PartitionPlan plan, FetchAllowance allowance, List<DownloadTask> admitted) {
+        var batches = plan.downloads.stream()
+                .collect(Collectors.groupingBy(DownloadTask::batchOffset, LinkedHashMap::new, Collectors.toList()));
+        for (var batch : batches.entrySet()) {
+            var tasks = batch.getValue();
+            long declaredBytes = tasks.stream().mapToLong(task -> task.envelope().originalSize()).sum();
+            if (!allowance.tryTake(declaredBytes, tasks.size())) {
+                plan.cutOffset = batch.getKey();
+                return;
+            }
+            admitted.addAll(tasks);
+        }
     }
 
     private Optional<DownloadTask> resolveEnvelopeTask(PartitionPlan plan, String topicName, EnvelopeRef ref) {
@@ -217,6 +264,7 @@ final class FetchRestorer {
             case FetchResolution.Found(var mapping) -> Optional.of(new DownloadTask(
                     plan,
                     ref.recordIndex,
+                    ref.batchOffset,
                     envelope,
                     ClaimCheckSupport.toStorageTarget(mapping, topicName),
                     ClaimCheckSupport.deriveObjectKey(mapping, topicName, envelope.sha256())
@@ -275,10 +323,13 @@ final class FetchRestorer {
                 plan.partitionData.setErrorCode(plan.error.code());
                 plan.partitionData.setRecords(MemoryRecords.EMPTY);
             } else if (!plan.restoredValues.isEmpty()) {
-                long estimatedBytes = (long) plan.memoryRecords.sizeInBytes() + plan.restoredBytesTotal;
+                var kept = plan.keptRecords();
+                long estimatedBytes = (long) kept.sizeInBytes() + plan.restoredBytesTotal;
                 var rewritten = RecordValueRewriter.replaceValues(
-                        plan.memoryRecords, plan.restoredValues, estimatedBytes, context);
+                        kept, plan.restoredValues, estimatedBytes, context);
                 plan.partitionData.setRecords(rewritten);
+            } else if (plan.cutOffset != null) {
+                plan.partitionData.setRecords(plan.keptRecords());
             }
         }
     }
@@ -309,16 +360,20 @@ final class FetchRestorer {
         return ids;
     }
 
-    private record EnvelopeRef(int recordIndex, ClaimCheckEnvelope envelope) {
+    private record EnvelopeRef(int recordIndex, long batchOffset, ClaimCheckEnvelope envelope) {
     }
 
     private record DownloadTask(
             PartitionPlan plan,
             int recordIndex,
+            long batchOffset,
             ClaimCheckEnvelope envelope,
             StorageTarget target,
             String objectKey
     ) {
+    }
+
+    private record PartitionId(String topic, Uuid topicId, int partition) {
     }
 
     private static final class PartitionPlan {
@@ -326,10 +381,12 @@ final class FetchRestorer {
         final FetchResponseData.PartitionData partitionData;
         final MemoryRecords memoryRecords;
         final List<EnvelopeRef> envelopes = new ArrayList<>();
+        final List<DownloadTask> downloads = new ArrayList<>();
         final Map<Integer, byte[]> restoredValues = new HashMap<>();
         String resolvedTopic;
         Errors error;
         long restoredBytesTotal;
+        Long cutOffset;
 
         PartitionPlan(
                 FetchResponseData.FetchableTopicResponse topicResponse,
@@ -343,6 +400,26 @@ final class FetchRestorer {
 
         int partitionIndex() {
             return partitionData.partitionIndex();
+        }
+
+        PartitionId id() {
+            return new PartitionId(topicResponse.topic(), topicResponse.topicId(), partitionIndex());
+        }
+
+        MemoryRecords keptRecords() {
+            if (cutOffset == null) {
+                return memoryRecords;
+            }
+            int keptBytes = 0;
+            for (var batch : memoryRecords.batches()) {
+                if (batch.baseOffset() >= cutOffset) {
+                    break;
+                }
+                keptBytes += batch.sizeInBytes();
+            }
+            var kept = memoryRecords.buffer();
+            kept.limit(kept.position() + keptBytes);
+            return MemoryRecords.readableRecords(kept.slice());
         }
 
         String topicLabel() {

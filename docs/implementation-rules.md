@@ -21,6 +21,7 @@ These rules bind the implementation. They are for people who change the filter's
 - Group resources whose lifetimes depend on each other, so none is left using a closed one.
 - A cache holds at most its capacity, counting keys still being built. When every slot is being built, refuse a new key retriably.
 - Bound anything that can queue behind a slow dependency, and shed rather than accumulate.
+- Bound what one fetch response restores before downloading anything. Leave out whole record batches only, and always restore the first one, so a consumer makes progress.
 
 ## Logging
 
