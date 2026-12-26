@@ -27,6 +27,9 @@ envelopes declare, and at most `maxFetchRestoredRecords` (500 by default) values
 - The first batch that holds an envelope is restored whatever its size, so a consumer always makes progress.
 - A partition that received no restored batch is served first in the next response on the same connection. Without
   this, the first partition in every response could take the whole allowance for as long as it lags.
+- A waiting partition that a response does not include keeps its turn, because an incremental fetch can leave it out for
+  a while. A connection remembers at most 1,000 such partitions, so those that a consumer stopped fetching do not
+  accumulate. Those absent longest are forgotten first.
 - A partition that fails before its downloads, for example on an unknown storage ID, uses none of the allowance.
 
 ## Consequences

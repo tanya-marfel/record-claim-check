@@ -236,7 +236,8 @@ fails the request. On fetch, a failed download fails only its own partition and 
 objects; the other partitions in the response are still restored.
 
 One fetch response restores a limited amount ([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)). `FetchRestorer`
-keeps, for its connection, the partitions that are waiting for a turn. Nothing limits the total across connections.
+keeps, for its connection, the partitions that are waiting for a turn in `WaitingTurns`, which remembers a limited number
+of absent ones. Nothing limits the total across connections.
 
 ## Package Structure and Implementation Status
 
@@ -266,7 +267,7 @@ keeps, for its connection, the partitions that are waiting for a turn. Nothing l
     - under `src/test` only: `InMemoryObjectStore`, `InMemoryObjectStoreConfig`
 - **`io.github.tm.claimcheck`:** `ClaimCheck` (`FilterFactory`), `ClaimCheckConfig`, `ClaimCheckFilter`
   (`ProduceRequestFilter`, `FetchResponseFilter`), plus package-private `ProduceOffloader`, `FetchRestorer`,
-  `RecordValueRewriter`, `ClaimCheckSupport`, `FetchAllowance`, and the public `FetchLimits`
+  `RecordValueRewriter`, `ClaimCheckSupport`, `FetchAllowance`, `WaitingTurns`, and the public `FetchLimits`
 
 ## Plugin and Extension Architecture
 

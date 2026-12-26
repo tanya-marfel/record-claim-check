@@ -15,6 +15,7 @@ import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.CompletionStage;
+import java.util.stream.IntStream;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -656,6 +657,32 @@ class ClaimCheckFilterTest {
         assertArrayEquals(payload, toBytes(collectRecords((MemoryRecords) served.records()).getFirst().value()));
     }
 
+    @Test
+    void partitionsNoLongerFetchedDoNotKeepTheirTurnsWithoutLimit() {
+        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, bytesOf('M', 200));
+        var limited = newFilter(resolver, store, new FetchLimits(1024L, 1));
+        runFetch(limited, fetchOfPartitions(envelope, IntStream.rangeClosed(0, 1001).toArray()));
+        runFetch(limited, fetchOfPartitions(envelope, 5000));
+
+        var afterChurn = fetchOfPartitions(envelope, 6000, 1001);
+        runFetch(limited, afterChurn);
+
+        assertEquals(List.of(1, 0), restoredPerPartition(afterChurn));
+    }
+
+    @Test
+    void aPartitionLeftOutOfAResponseKeepsItsTurn() {
+        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, bytesOf('M', 200));
+        var limited = newFilter(resolver, store, new FetchLimits(1024L, 1));
+        runFetch(limited, fetchOfPartitions(envelope, 0, 1));
+        runFetch(limited, fetchOfPartitions(envelope, 2));
+
+        var returned = fetchOfPartitions(envelope, 3, 1);
+        runFetch(limited, returned);
+
+        assertEquals(List.of(0, 1), restoredPerPartition(returned));
+    }
+
     private ClaimCheckFilter newFilter(StorageResolver customResolver, ObjectStore customStore) {
         return newFilter(customResolver, customStore, DEFAULT_LIMITS);
     }
@@ -683,6 +710,20 @@ class ClaimCheckFilterTest {
                         .setPartitionIndex(1)
                         .setErrorCode(Errors.NONE.code())
                         .setRecords(oneRecordBatches(0L, 2, envelope)));
+        return response;
+    }
+
+    private static FetchResponseData fetchOfPartitions(byte[] envelope, int... partitions) {
+        var topic = new FetchResponseData.FetchableTopicResponse().setTopic(ORDERS_TOPIC).setTopicId(Uuid.ZERO_UUID);
+        for (int partition : partitions) {
+            topic.partitions().add(
+                    new FetchResponseData.PartitionData()
+                            .setPartitionIndex(partition)
+                            .setErrorCode(Errors.NONE.code())
+                            .setRecords(singleRecord(envelope)));
+        }
+        var response = new FetchResponseData();
+        response.responses().add(topic);
         return response;
     }
 

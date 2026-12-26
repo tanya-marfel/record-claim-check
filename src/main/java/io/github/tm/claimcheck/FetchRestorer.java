@@ -10,7 +10,6 @@ package io.github.tm.claimcheck;
 import java.nio.ByteBuffer;
 import java.security.MessageDigest;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -58,6 +57,7 @@ import io.github.tm.claimcheck.spi.StorageTarget;
 final class FetchRestorer {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(FetchRestorer.class);
+    private static final int MAX_ABSENT_WAITING_PARTITIONS = 1000;
 
     private final StorageResolver resolver;
     private final ObjectStore objectStore;
@@ -65,7 +65,7 @@ final class FetchRestorer {
     private final long maxValueBytes;
     private final FetchLimits fetchLimits;
     private final FilterDispatchExecutor dispatchExecutor;
-    private final Set<PartitionId> waitingPartitions = new LinkedHashSet<>();
+    private final WaitingTurns<PartitionId> waitingPartitions = new WaitingTurns<>(MAX_ABSENT_WAITING_PARTITIONS);
 
     FetchRestorer(
             StorageResolver resolver,
@@ -162,6 +162,7 @@ final class FetchRestorer {
             FilterContext context
     ) {
         resolveDownloads(plans, topicNames);
+        waitingPartitions.noteResponse(partitionIds(response));
         var downloadTasks = admitDownloads(plans);
         if (downloadTasks.isEmpty()) {
             applyPlans(plans, context);
@@ -204,30 +205,28 @@ final class FetchRestorer {
     private List<DownloadTask> admitDownloads(List<PartitionPlan> plans) {
         var allowance = new FetchAllowance(fetchLimits);
         var admitted = new ArrayList<DownloadTask>();
-        for (var plan : longestWaitingFirst(plans)) {
+        for (var plan : waitingPartitions.longestWaitingFirst(plans, PartitionPlan::id)) {
             if (plan.isFailed()) {
-                waitingPartitions.remove(plan.id());
+                waitingPartitions.stopWaiting(plan.id());
                 continue;
             }
             int admittedBefore = admitted.size();
             admitBatches(plan, allowance, admitted);
             if (admitted.size() == admittedBefore) {
-                waitingPartitions.add(plan.id());
+                waitingPartitions.startWaiting(plan.id());
             } else {
-                waitingPartitions.remove(plan.id());
+                waitingPartitions.stopWaiting(plan.id());
             }
         }
         return admitted;
     }
 
-    private List<PartitionPlan> longestWaitingFirst(List<PartitionPlan> plans) {
-        var turns = new HashMap<PartitionId, Integer>();
-        for (var partition : waitingPartitions) {
-            turns.put(partition, turns.size());
-        }
-        return plans.stream()
-                .sorted(Comparator.comparingInt(plan -> turns.getOrDefault(plan.id(), turns.size())))
-                .toList();
+    private static Set<PartitionId> partitionIds(FetchResponseData response) {
+        return response.responses().stream()
+                .flatMap(topic -> topic.partitions().stream()
+                        .map(partition -> new PartitionId(
+                                topic.topic(), topic.topicId(), partition.partitionIndex())))
+                .collect(Collectors.toSet());
     }
 
     private static void admitBatches(PartitionPlan plan, FetchAllowance allowance, List<DownloadTask> admitted) {

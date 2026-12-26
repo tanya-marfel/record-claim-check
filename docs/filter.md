@@ -183,7 +183,7 @@ One fetch response restores at most `maxFetchRestoredBytes`, counted from the or
 
 - The filter takes whole record batches, in response order. It cuts a partition before the first batch that does not fit and sets no error. The consumer fetches the rest next.
 - The first batch that holds an envelope is restored whole, even if it alone is over a limit.
-- A partition that received no restored batch is served first in the next response on the same connection.
+- A partition that received no restored batch is served first in the next response on the same connection. If a response does not include it, it keeps its turn. A connection remembers at most 1,000 absent partitions and forgets those absent longest first.
 
 The limits cover one response. They do not bound the total across connections, and the proxy holds about twice the restored size while it rewrites the records. A producer that writes many envelopes into one batch can exceed the limits, because a batch is never split.
 
