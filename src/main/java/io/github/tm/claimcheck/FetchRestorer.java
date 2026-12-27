@@ -52,12 +52,11 @@ import io.github.tm.claimcheck.spi.StorageTarget;
  *
  * <p>One response restores no more than its {@link FetchLimits} allow, apart from a first batch
  * that exceeds them alone. A partition is cut before the first batch that does not fit, and the
- * consumer fetches the rest again. An envelope that cannot be restored fails its partition only when
- * its batch is within the limits, so the batches before a cut still reach the consumer. Partitions
- * that received no restored batch are served first in the next response on this connection, so none
- * waits for good behind the others (ADR 0012).
- *
- * <p>A response waits for at most one topic name lookup.
+ * consumer fetches the rest again. A response waits for at most one topic name lookup, so a partition
+ * that needs a name it did not look up is cut before its first batch with an envelope. An envelope
+ * that cannot be restored fails its partition only when its batch is within the limits, so the batches
+ * before a cut still reach the consumer. A partition cut without any restored batch is served first
+ * in the next response on this connection, so none waits for good behind the others (ADR 0012).
  */
 final class FetchRestorer {
 
@@ -239,8 +238,8 @@ final class FetchRestorer {
     }
 
     /**
-     * A partition that would download only because an earlier one failed has no looked-up name. It is
-     * cut before its first envelope, so it is served first in the next response.
+     * An earlier failure can let a partition download whose topic name was not looked up. It is cut
+     * before its first batch with an envelope, so it is served first in the next response.
      */
     private List<DownloadTask> admitBatches(PartitionPlan plan, FetchAllowance allowance) {
         var admitted = batchesWithin(plan, allowance);

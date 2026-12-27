@@ -182,8 +182,9 @@ Error messages do not include payloads, object keys, or credentials. The filter 
 One fetch response restores at most `maxFetchRestoredBytes`, counted from the original sizes that its envelopes declare, and at most `maxFetchRestoredRecords` values ([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)).
 
 - The filter takes whole record batches, in response order. It cuts a partition before the first batch that does not fit and sets no error. The consumer fetches the rest next.
+- A response looks up topic names only once. If a failed partition frees room for one whose name was not looked up, that one is cut before its first batch that holds an envelope, also without an error.
 - The first batch that holds an envelope is restored whole, even if it alone is over a limit.
-- A partition that received no restored batch is served first in the next response on the same connection. If a response does not include it, it keeps its turn. A connection remembers at most 1,000 absent partitions and forgets those absent longest first.
+- A partition that is cut without any restored batch is served first in the next response on the same connection. If a response does not include it, it keeps its turn. A connection remembers at most 1,000 absent partitions and forgets those absent longest first.
 
 The limits cover one response. They do not bound the total across connections, and the proxy holds about twice the restored size while it rewrites the records. Before it decides what to restore, it also holds state for the envelopes in the response, including those beyond a cut, which the limits do not bound. A producer that writes many envelopes into one batch can exceed the limits, because a batch is never split.
 

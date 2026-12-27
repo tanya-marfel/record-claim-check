@@ -78,9 +78,8 @@ Every produce failure in these steps rejects the whole request: partitions witho
    `CORRUPT_MESSAGE` before calling `ObjectStore.get`, if their batch is within the fetch limits (step 5).
 3. When Fetch v13+ provides a `topicId` without a topic name, resolve names asynchronously via
    `FilterContext.topicNames(...)` (one call per response, for the partitions that would download if every partition
-   before them succeeded; a partition that only a failure lets in waits for the next response; a failed lookup fails the
-   partition with `UNKNOWN_SERVER_ERROR` once a batch of it is within the fetch limits, and a malformed or oversized
-   envelope within them takes precedence).
+   before them succeeded; a failed lookup fails the partition with `UNKNOWN_SERVER_ERROR` once a batch of it is within
+   the fetch limits, and a malformed or oversized envelope within them takes precedence).
 4. Resolve `(topic, storageId)` via `StorageResolver.resolveForFetch(topic, storageId)` (both `active` and `readOnly`
    mappings qualify):
     - `UnknownStorageId` -> partition error `UNKNOWN_SERVER_ERROR` (transient retry on Java consumer).
@@ -90,13 +89,14 @@ Every produce failure in these steps rejects the whole request: partitions witho
       the envelope's `originalSize` as the largest payload the store may accept.
 5. Before downloading, and before an envelope of steps 2 and 4 fails its partition, `FetchAllowance` takes whole record batches until the response reaches `maxFetchRestoredBytes`
    or `maxFetchRestoredRecords`. Each partition is cut before the first batch that does not fit, apart from the first
-   batch of the response, which is taken whatever its size. Partitions that received no restored batch go first in the
-   next response on the connection. Kroxylicious allows the whole restore 20 s and then closes the connection, which the
-   limits do not guard against ([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)).
+   batch of the response, which is taken whatever its size. If a failure lets in a partition whose topic name was not
+   looked up, that partition is cut before its first batch with an envelope instead. Partitions cut without any restored
+   batch go first in the next response on the connection. Kroxylicious allows the whole restore 20 s and then closes
+   the connection, which the limits do not guard against ([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)).
 6. Verify downloaded byte length and SHA-256 against the envelope before rewriting the partition via `RecordStream`;
    mismatches or missing objects (`NOT_FOUND`) fail the affected partition with `CORRUPT_MESSAGE`, while transient/auth
    store errors and an object larger than the envelope declares fail it with `UNKNOWN_SERVER_ERROR`.
-7. Clear the records of failed partitions, and of partitions whose first batch did not fit, which carry no error.
+7. Clear the records of failed partitions. Shorten each cut partition to the batches before the cut, without an error.
    Unrelated partitions in the same fetch response may still succeed.
 
 ## Component Interactions

@@ -25,8 +25,8 @@ envelopes declare, and at most `maxFetchRestoredRecords` (500 by default) values
 - The filter takes whole batches, in response order. It cuts a partition before the first batch that does not fit, and
   returns that partition without an error. Batches and control batches after the cut are left out too.
 - The first batch that holds an envelope is restored whatever its size, so the limits alone never stop a consumer.
-- A partition that received no restored batch is served first in the next response on the same connection. Without
-  this, the first partition in every response could take the whole allowance for as long as it lags.
+- A partition that is cut without any restored batch is served first in the next response on the same connection.
+  Without this, the first partition in every response could take the whole allowance for as long as it lags.
 - A waiting partition that a response does not include keeps its turn, because an incremental fetch can leave it out for
   a while. A connection remembers at most 1,000 such partitions, so those that a consumer stopped fetching do not
   accumulate. Those absent longest are forgotten first.
@@ -34,9 +34,10 @@ envelopes declare, and at most `maxFetchRestoredRecords` (500 by default) values
   partition only when its batch is within the limits. Otherwise the batches before the cut are returned, and the error
   appears on the fetch that reaches the envelope. The same holds for a topic ID that cannot be resolved.
 - A response makes at most one topic name lookup, for the partitions that would download if every partition before them
-  succeeded. A failed lookup or an unusable storage ID gives allowance back. A further partition that this lets in has no
-  name yet, so it is passed over without an error and served first next time. Looking its name up in the same response
-  would hold back the partitions already admitted, and a response with many failures would need many lookups.
+  succeeded. A failed lookup or an unusable storage ID gives allowance back. If that lets in a partition whose topic name
+  was not looked up, it is cut before its first batch that holds an envelope, without an error. Looking its name up in
+  the same response would hold back the partitions already admitted, and a response with many failures would need many
+  lookups.
 - Every envelope of a batch counts towards the limits, including one that cannot be restored. A declared size counts even
   if it is over `maxValueBytes`; a malformed envelope declares none.
 - A partition that fails before its downloads uses none of the allowance.
