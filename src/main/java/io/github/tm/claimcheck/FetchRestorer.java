@@ -95,10 +95,11 @@ final class FetchRestorer {
         if (!waitingPartitions.isEmpty()) {
             waitingPartitions.noteResponse(partitionIds(response));
         }
-        var plans = scanResponse(response);
-        if (plans.isEmpty()) {
+        var scanned = scanResponse(response);
+        if (scanned.isEmpty()) {
             return context.forwardResponse(header, response);
         }
+        var plans = waitingPartitions.longestWaitingFirst(scanned, PartitionPlan::id);
 
         var neededTopicIds = collectUnresolvedTopicIds(plans);
         if (neededTopicIds.isEmpty()) {
@@ -186,10 +187,10 @@ final class FetchRestorer {
         }
     }
 
-    private List<DownloadTask> admitDownloads(List<PartitionPlan> plans) {
+    private List<DownloadTask> admitDownloads(List<PartitionPlan> plansInTurnOrder) {
         var allowance = new FetchAllowance(fetchLimits);
         var admitted = new ArrayList<DownloadTask>();
-        for (var plan : waitingPartitions.longestWaitingFirst(plans, PartitionPlan::id)) {
+        for (var plan : plansInTurnOrder) {
             var allowanceWithPlan = new FetchAllowance(allowance);
             var tasks = admitBatches(plan, allowanceWithPlan);
             if (plan.isFailed()) {
@@ -374,27 +375,36 @@ final class FetchRestorer {
         return Errors.UNKNOWN_SERVER_ERROR;
     }
 
-    private Set<Uuid> collectUnresolvedTopicIds(List<PartitionPlan> plans) {
-        if (plans.stream().allMatch(this::failsEvenWithTheWholeAllowance)) {
-            return Set.of();
-        }
+    /**
+     * The topic IDs of the partitions that may download. A lookup that fails gives allowance back, so
+     * what earlier partitions take is not known yet. A partition is left out only if it cannot
+     * download even when each of them takes all it can.
+     */
+    private Set<Uuid> collectUnresolvedTopicIds(List<PartitionPlan> plansInTurnOrder) {
+        var mostTakenBefore = new FetchAllowance(fetchLimits);
         var ids = new LinkedHashSet<Uuid>();
-        for (var plan : plans) {
-            if (!plan.startsWithADefect()
-                    && ClaimCheckSupport.needsTopicNameLookup(plan.topicResponse.topic(), plan.topicResponse.topicId())) {
+        for (var plan : plansInTurnOrder) {
+            if (neverDownloads(plan, mostTakenBefore)) {
+                continue;
+            }
+            for (var batch : plan.batches.values()) {
+                if (batch.defect == null) {
+                    mostTakenBefore.take(batch.declaredBytes, batch.envelopeCount);
+                }
+            }
+            if (ClaimCheckSupport.needsTopicNameLookup(plan.topicResponse.topic(), plan.topicResponse.topicId())) {
                 ids.add(plan.topicResponse.topicId());
             }
         }
         return ids;
     }
 
-    /**
-     * Whether an envelope that cannot be restored fails the partition even if no other partition
-     * takes any of the allowance. A failed partition takes none, so when every partition fails this
-     * way, the response needs no topic name.
-     */
-    private boolean failsEvenWithTheWholeAllowance(PartitionPlan plan) {
-        return batchesWithin(plan, new FetchAllowance(fetchLimits)).getLast().defect != null;
+    private static boolean neverDownloads(PartitionPlan plan, FetchAllowance mostTakenBefore) {
+        if (plan.startsWithADefect()) {
+            return true;
+        }
+        var admitted = batchesWithin(plan, new FetchAllowance(mostTakenBefore));
+        return !admitted.isEmpty() && admitted.getLast().defect != null;
     }
 
     private record EnvelopeRef(int recordIndex, ClaimCheckEnvelope envelope) {

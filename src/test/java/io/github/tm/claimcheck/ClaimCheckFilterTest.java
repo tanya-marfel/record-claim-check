@@ -841,6 +841,54 @@ class ClaimCheckFilterTest {
         assertEquals(Set.of(topicId), pending.askedFor());
     }
 
+    @Test
+    void leavesOutTheNameOfAPartitionThatFailsWithinWhatIsLeftForIt() {
+        var failingTopicId = Uuid.randomUuid();
+        var healthyTopicId = Uuid.randomUuid();
+        var fetch = fetchResponse("", failingTopicId, 0, restorableThenMalformedBatch());
+        fetch.responses().add(topicFetch("", healthyTopicId, 0, singleRecord(storedEnvelope())));
+
+        var pending = fetchWhileTopicNamesNeverArrive(filterLimitedTo(1024L, 2), fetch);
+
+        assertEquals(Set.of(healthyTopicId), pending.askedFor());
+    }
+
+    @Test
+    void asksForTheNameWhenAnEarlierPartitionPutsTheMalformedEnvelopeBeyondTheLimits() {
+        var earlierTopicId = Uuid.randomUuid();
+        var laterTopicId = Uuid.randomUuid();
+        var fetch = fetchResponse("", earlierTopicId, 0, singleRecord(storedEnvelope()));
+        fetch.responses().add(topicFetch("", laterTopicId, 0, restorableThenMalformedBatch()));
+
+        var pending = fetchWhileTopicNamesNeverArrive(filterLimitedTo(1024L, 2), fetch);
+
+        assertEquals(Set.of(earlierTopicId, laterTopicId), pending.askedFor());
+    }
+
+    @Test
+    void asksForTheNameWhenAnEarlierFailureCouldPutTheMalformedEnvelopeBeyondTheLimits() {
+        var envelope = storedEnvelope();
+        var firstTopicId = Uuid.randomUuid();
+        var secondTopicId = Uuid.randomUuid();
+        var thirdTopicId = Uuid.randomUuid();
+        var fetch = fetchResponse("", firstTopicId, 0, recordBatches(
+                CompressionType.NONE, batch(envelope, envelope)));
+        fetch.responses().add(topicFetch("", secondTopicId, 0, recordBatches(
+                CompressionType.NONE, batch(envelope), batch(envelope, envelope, envelope))));
+        fetch.responses().add(topicFetch("", thirdTopicId, 0, restorableThenMalformedBatch()));
+
+        var pending = fetchWhileTopicNamesNeverArrive(filterLimitedTo(4096L, 5), fetch);
+
+        assertEquals(Set.of(firstTopicId, secondTopicId, thirdTopicId), pending.askedFor());
+    }
+
+    private MemoryRecords restorableThenMalformedBatch() {
+        return recordBatches(
+                CompressionType.NONE,
+                batch(storedEnvelope()),
+                batch(unrestorableEnvelope(Unrestorable.MALFORMED, LARGE_VALUE)));
+    }
+
     private record FetchAwaitingTopicNames(Set<Uuid> askedFor, CompletionStage<ResponseFilterResult> result) {
     }
 
