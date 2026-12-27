@@ -14,6 +14,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
@@ -983,18 +984,24 @@ class ClaimCheckFilterTest {
         return response;
     }
 
-    @Test
-    void offloadsAndRestoresThroughStoreStagesThatCannotBeConvertedToFutures() {
-        var restricted = newFilter(resolver, withUnconvertibleStages(store));
-        var produce = produceRequest(ORDERS_TOPIC, singleRecord(LARGE_VALUE));
+    @ParameterizedTest
+    @ValueSource(ints = { 1, 20_000 })
+    void offloadsAndRestoresThroughStoreStagesThatCannotBeConvertedToFutures(int recordCount) {
+        var restricted = newFilter(
+                resolver, withUnconvertibleStages(store), new FetchLimits(Integer.MAX_VALUE, recordCount));
+        var produce = produceRequest(ORDERS_TOPIC, largeRecords(recordCount));
         runProduce(restricted, produce);
-        var envelope = toBytes(collectRecords(firstProducedRecords(produce)).getFirst().value());
-        var fetch = fetchResponse(ORDERS_TOPIC, singleRecord(envelope));
+        var fetch = fetchResponse(ORDERS_TOPIC, firstProducedRecords(produce));
 
         runFetch(restricted, fetch);
 
-        assertServed(firstFetchedPartition(fetch), List.of(0L));
+        assertEquals(Errors.NONE.code(), firstFetchedPartition(fetch).errorCode());
+        assertEquals(recordCount, offsets(firstFetchedPartition(fetch)).size());
         assertEveryValueRestored(firstFetchedPartition(fetch));
+    }
+
+    private static MemoryRecords largeRecords(int count) {
+        return records(Collections.nCopies(count, new SimpleRecord(LARGE_VALUE)).toArray(SimpleRecord[]::new));
     }
 
     @Test
