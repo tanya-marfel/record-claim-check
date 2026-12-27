@@ -89,8 +89,9 @@ Every produce failure in these steps rejects the whole request: partitions witho
       the envelope's `originalSize` as the largest payload the store may accept.
 5. Before downloading, and before an envelope of steps 2 and 4 fails its partition, `FetchAllowance` takes whole record batches until the response reaches `maxFetchRestoredBytes`
    or `maxFetchRestoredRecords`. Each partition is cut before the first batch that does not fit, apart from the first
-   batch of the response, which is always restored. Partitions that received no restored batch go first in the next
-   response on the connection ([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)).
+   batch of the response, which is taken whatever its size. Partitions that received no restored batch go first in the
+   next response on the connection. Kroxylicious allows the whole restore 20 s and then closes the connection, which the
+   limits do not guard against ([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)).
 6. Verify downloaded byte length and SHA-256 against the envelope before rewriting the partition via `RecordStream`;
    mismatches or missing objects (`NOT_FOUND`) fail the affected partition with `CORRUPT_MESSAGE`, while transient/auth
    store errors and an object larger than the envelope declares fail it with `UNKNOWN_SERVER_ERROR`.

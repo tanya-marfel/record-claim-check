@@ -187,7 +187,7 @@ One fetch response restores at most `maxFetchRestoredBytes`, counted from the or
 
 The limits cover one response. They do not bound the total across connections, and the proxy holds about twice the restored size while it rewrites the records. A producer that writes many envelopes into one batch can exceed the limits, because a batch is never split.
 
-Downloads within a response run one at a time. If they are slow, lower `maxFetchRestoredRecords` so that one response finishes well within the consumer's `request.timeout.ms` (30 seconds by default in the Java consumer).
+Downloads within a response run one at a time. Kroxylicious 0.25.0 closes the connection when restoring one response takes longer than 20 seconds, and no setting changes that time. The consumer then repeats the same fetch and makes no progress while the downloads stay that slow. Lower `maxFetchRestoredRecords` or `maxFetchRestoredBytes` so that one response finishes well within 20 seconds. This does not help when a single batch takes longer, because the first batch is restored whole.
 
 ## Retention
 
