@@ -181,7 +181,8 @@ Error messages do not include payloads, object keys, or credentials. The filter 
 
 One fetch response restores at most `maxFetchRestoredBytes`, counted from the original sizes that its envelopes declare, and at most `maxFetchRestoredRecords` values ([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)).
 
-- The filter takes whole record batches, in response order. It cuts a partition before the first batch that does not fit and sets no error. The consumer fetches the rest next.
+- The filter takes whole record batches, one partition at a time: partitions that are waiting for a turn first, then the others in response order.
+- It cuts a partition before the first batch that does not fit and sets no error. Every later batch of that partition is left out too, including control batches and batches without offloaded values. The consumer fetches the rest next.
 - A response looks up topic names only once. If a failed partition frees room for one whose name was not looked up, that one is cut before its first batch that holds an envelope, also without an error.
 - The first batch that holds an envelope is restored whole, even if it alone is over a limit.
 - A partition that is cut without any restored batch is served first in the next response on the same connection. If a response does not include it, it keeps its turn. A connection remembers at most 1,000 absent partitions and forgets those absent longest first.
@@ -230,6 +231,8 @@ defaultFilters:
 | `maxFetchRestoredRecords` | no | `500` | Most values one fetch response restores |
 
 An unknown implementation name fails proxy startup and lists the known names.
+
+Versions of the filter without fetch limits do not know `maxFetchRestoredBytes` or `maxFetchRestoredRecords`, and fail to start when the configuration sets either one. Remove both before you roll back to such a version. It restores every value of a response, without a limit.
 
 `FileMappingSource` settings:
 

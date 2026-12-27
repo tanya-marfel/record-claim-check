@@ -88,10 +88,11 @@ Every produce failure in these steps rejects the whole request: partitions witho
     - `Found(mapping)` -> derive `{keyPrefix}{topic}/{sha256hex}` and download asynchronously via `ObjectStore`, passing
       the envelope's `originalSize` as the largest payload the store may accept.
 5. Before downloading, and before an envelope of steps 2 and 4 fails its partition, `FetchAllowance` takes whole record batches until the response reaches `maxFetchRestoredBytes`
-   or `maxFetchRestoredRecords`. Each partition is cut before the first batch that does not fit, apart from the first
-   batch of the response, which is taken whatever its size. If a failure lets in a partition whose topic name was not
-   looked up, that partition is cut before its first batch with an envelope instead. Partitions cut without any restored
-   batch go first in the next response on the connection. Kroxylicious allows the whole restore 20 s and then closes
+   or `maxFetchRestoredRecords`. Partitions waiting for a turn are taken first, then the
+   others in response order. Each is cut before the first batch that does not fit, apart from the first batch with an
+   envelope that the response takes, which is taken whatever its size. If a failure lets in a partition whose topic name
+   was not looked up, that partition is cut before its first batch with an envelope instead. Partitions cut without any
+   restored batch go first in the next response on the connection. Kroxylicious allows the whole restore 20 s and then closes
    the connection, which the limits do not guard against ([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)).
 6. Verify downloaded byte length and SHA-256 against the envelope before rewriting the partition via `RecordStream`;
    mismatches or missing objects (`NOT_FOUND`) fail the affected partition with `CORRUPT_MESSAGE`, while transient/auth

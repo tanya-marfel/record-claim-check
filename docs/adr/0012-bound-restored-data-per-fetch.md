@@ -22,8 +22,9 @@ receives, so it fetches a batch that was left out again.
 One fetch response restores at most `maxFetchRestoredBytes` (64 MiB by default), counted from the original sizes that the
 envelopes declare, and at most `maxFetchRestoredRecords` (500 by default) values.
 
-- The filter takes whole batches, in response order. It cuts a partition before the first batch that does not fit, and
-  returns that partition without an error. Batches and control batches after the cut are left out too.
+- The filter takes whole batches, one partition at a time: partitions that are waiting for a turn first, then the others
+  in response order. It cuts a partition before the first batch that does not fit, and returns that partition without an
+  error. Batches and control batches after the cut are left out too.
 - The first batch that holds an envelope is restored whatever its size, so the limits alone never stop a consumer.
 - A partition that is cut without any restored batch is served first in the next response on the same connection.
   Without this, the first partition in every response could take the whole allowance for as long as it lags.
@@ -46,6 +47,8 @@ envelopes declare, and at most `maxFetchRestoredRecords` (500 by default) values
 
 - The restored payloads of one response stay within the byte limit, or the size of one batch if that is larger. The proxy
   holds about twice that while it rewrites the records.
+- Earlier versions of the filter fail to start on `maxFetchRestoredBytes` or `maxFetchRestoredRecords`, so a
+  configuration that sets them has to drop them before a rollback.
 - A lagging consumer needs more fetches. The broker sends the envelopes after a cut again, and the filter scans them
   again.
 - Downloads within a response still run one at a time, and the limits do not bound how long they take. Kroxylicious
