@@ -1,0 +1,14 @@
+- apiVersion: claimcheck.example.com/v1alpha1
+  kind: StorageMapping
+  metadata:
+    name: orders-large-payloads
+    namespace: team-orders
+  spec:
+    topics: ["orders.*"]
+    bucketName: ${bucket}
+    region: us-east-1
+    roleArn: arn:aws:iam::000000000000:role/claim-check/orders
+    externalId: example-external-id-change-me
+    keyPrefix: claim-checks/
+    thresholdBytes: ${thresholdBytes}
+    state: active

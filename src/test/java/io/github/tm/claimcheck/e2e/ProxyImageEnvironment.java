@@ -8,6 +8,8 @@
 package io.github.tm.claimcheck.e2e;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
@@ -94,7 +96,12 @@ final class ProxyImageEnvironment implements AutoCloseable {
      * Starts the image with a web identity token as its only source of an identity, so that the
      * default credential chain has to call STS through an SDK client to obtain one.
      */
-    Proxy startProxy(String objectStoreConfig, String sharedAwsConfig) {
+    Proxy startProxy(String objectStoreSettings, String sharedAwsConfig) {
+        var proxyConfig = fixture("proxy-image-config.yaml")
+                .replace("${objectStoreConfig}", "{ " + objectStoreSettings + " }");
+        var mappings = fixture("proxy-image-mappings.yaml")
+                .replace("${bucket}", BUCKET)
+                .replace("${thresholdBytes}", Integer.toString(THRESHOLD_BYTES));
         var container = new GenericContainer<>(DockerImageName.parse(proxyImage))
                 .withNetwork(network)
                 .withNetworkAliases(PROXY_HOST)
@@ -106,8 +113,8 @@ final class ProxyImageEnvironment implements AutoCloseable {
                 .withEnv("AWS_EC2_METADATA_DISABLED", "true")
                 .withCopyToContainer(file("not-a-real-token"), WEB_IDENTITY_TOKEN)
                 .withCopyToContainer(file(sharedAwsConfig), SHARED_AWS_CONFIG)
-                .withCopyToContainer(file(proxyConfig(objectStoreConfig)), PROXY_CONFIG)
-                .withCopyToContainer(file(mappings()), MAPPINGS)
+                .withCopyToContainer(file(proxyConfig), PROXY_CONFIG)
+                .withCopyToContainer(file(mappings), MAPPINGS)
                 .withCommand("--config", PROXY_CONFIG)
                 .waitingFor(Wait.forLogMessage(".*Kroxylicious is started.*\n", 1).withStartupTimeout(STARTUP_TIMEOUT));
         container.start();
@@ -190,57 +197,14 @@ final class ProxyImageEnvironment implements AutoCloseable {
         return Transferable.of(content, READABLE_BY_THE_PROXY_USER);
     }
 
-    private static String proxyConfig(String objectStoreConfig) {
-        return """
-                clusterDefinitions:
-                  - name: kafka
-                    bootstrapServers: %s
-                virtualClusters:
-                  - name: claim-check
-                    target:
-                      cluster: kafka
-                    gateways:
-                      - name: plaintext
-                        portIdentifiesNode:
-                          bootstrapAddress: 0.0.0.0:9192
-                          advertisedBrokerAddressPattern: %s
-                    logNetwork: false
-                    logFrames: false
-                filterDefinitions:
-                  - name: claim-check
-                    type: ClaimCheck
-                    config:
-                      mappingSource: FileMappingSource
-                      mappingSourceConfig:
-                        path: %s
-                      objectStore: S3ObjectStore
-                      objectStoreConfig:
-                %s
-                      topicOwnership:
-                        - namespace: team-orders
-                          topics: ["orders.*"]
-                defaultFilters:
-                  - claim-check
-                """.formatted(BROKER_BOOTSTRAP, PROXY_HOST, MAPPINGS, objectStoreConfig.indent(8).stripTrailing());
-    }
-
-    private static String mappings() {
-        return """
-                - apiVersion: claimcheck.example.com/v1alpha1
-                  kind: StorageMapping
-                  metadata:
-                    name: orders-large-payloads
-                    namespace: team-orders
-                  spec:
-                    topics: ["orders.*"]
-                    bucketName: %s
-                    region: us-east-1
-                    roleArn: arn:aws:iam::000000000000:role/claim-check/orders
-                    externalId: example-external-id-change-me
-                    keyPrefix: claim-checks/
-                    thresholdBytes: %d
-                    state: active
-                """.formatted(BUCKET, THRESHOLD_BYTES);
+    private static String fixture(String name) {
+        try (var resource = ProxyImageEnvironment.class.getResourceAsStream(name)) {
+            assertNotNull(resource, name + " is a test resource next to this class");
+            return new String(resource.readAllBytes(), StandardCharsets.UTF_8);
+        }
+        catch (IOException e) {
+            throw new UncheckedIOException("Could not read " + name, e);
+        }
     }
 
     private static String run(GenericContainer<?> container, String... command) {

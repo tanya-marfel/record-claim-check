@@ -60,15 +60,12 @@ class ProxyImageTransportGuardE2eTest {
         var topic = "orders.image.allowed";
         var inline = "b".repeat(THRESHOLD_BYTES);
         var offloaded = "a".repeat(THRESHOLD_BYTES + 1);
-        var objectStoreConfig = """
-                endpointOverride: http://%s
-                pathStyleAccess: true
-                allowPlaintextEndpoint: true
-                """.formatted(LOCALSTACK_ENDPOINT_HOST);
+        var objectStoreSettings = "endpointOverride: http://" + LOCALSTACK_ENDPOINT_HOST
+                + ", pathStyleAccess: true, allowPlaintextEndpoint: true";
         environment.createTopic(topic);
         var assumptionsBefore = environment.roleAssumptionsReceivedByLocalStack();
 
-        try (var proxy = environment.startProxy(objectStoreConfig, SHARED_CONFIG_WITH_PLAINTEXT_ENDPOINT)) {
+        try (var proxy = environment.startProxy(objectStoreSettings, SHARED_CONFIG_WITH_PLAINTEXT_ENDPOINT)) {
             var produced = environment.produceThroughTheProxy(topic, List.of(inline, offloaded));
 
             assertEquals(0, produced.getExitCode(), () -> "the producer failed: " + produced.getStderr() + proxy.log());
@@ -86,13 +83,11 @@ class ProxyImageTransportGuardE2eTest {
     @Test
     void aPlaintextEndpointGainedAfterStartupSendsNoStsRequestAndFailsTheProduce() {
         var topic = "orders.image.refused";
-        var objectStoreConfig = """
-                endpointOverride: https://%s
-                pathStyleAccess: true
-                """.formatted(LOCALSTACK_ENDPOINT_HOST);
+        var objectStoreSettings = "endpointOverride: https://" + LOCALSTACK_ENDPOINT_HOST
+                + ", pathStyleAccess: true";
         environment.createTopic(topic);
 
-        try (var proxy = environment.startProxy(objectStoreConfig, SHARED_CONFIG_WITHOUT_ENDPOINT)) {
+        try (var proxy = environment.startProxy(objectStoreSettings, SHARED_CONFIG_WITHOUT_ENDPOINT)) {
             proxy.replaceSharedAwsConfig(SHARED_CONFIG_WITH_PLAINTEXT_ENDPOINT);
             var assumptionsBefore = environment.roleAssumptionsReceivedByLocalStack();
 
