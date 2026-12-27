@@ -57,7 +57,6 @@ import io.kroxylicious.kafka.transform.BatchAwareMemoryRecordsBuilder;
 import io.kroxylicious.proxy.filter.FilterContext;
 import io.kroxylicious.proxy.filter.RequestFilterResult;
 import io.kroxylicious.proxy.filter.ResponseFilterResult;
-import io.kroxylicious.proxy.filter.metadata.TopicNameMapping;
 import io.kroxylicious.proxy.filter.metadata.TopicNameMappingException;
 import io.kroxylicious.proxy.internal.filter.RequestFilterResultBuilderImpl;
 import io.kroxylicious.testing.filter.context.MockFilterContext;
@@ -900,7 +899,7 @@ class ClaimCheckFilterTest {
 
     @ParameterizedTest
     @EnumSource(EarlierFailure.class)
-    void looksUpTheNameOfAPartitionThatAnEarlierFailureLetsIn(EarlierFailure failure) {
+    void servesAPartitionThatAnEarlierFailureLetsInFromTheNextResponse(EarlierFailure failure) {
         var envelope = storedEnvelope();
         var earlierTopicId = Uuid.randomUuid();
         var laterTopicId = Uuid.randomUuid();
@@ -910,18 +909,25 @@ class ClaimCheckFilterTest {
         var unresolvable = failure == EarlierFailure.FAILED_LOOKUP
                 ? Set.of(earlierTopicId)
                 : Set.<Uuid>of();
-        var fetch = fetchResponse("", earlierTopicId, 0, singleRecord(earlierValue));
-        fetch.responses().add(topicFetch("", laterTopicId, 0, singleRecord(envelope)));
+        var limited = filterLimitedTo(1024L, 1);
+        var first = fetchOfTwoTopics(
+                earlierTopicId, singleRecord(earlierValue), laterTopicId, singleRecord(envelope));
+        var second = fetchOfTwoTopics(
+                earlierTopicId, singleRecord(earlierValue), laterTopicId, singleRecord(envelope));
 
-        var lookups = fetchAnsweringTopicNames(filterLimitedTo(1024L, 1), fetch, unresolvable);
+        var firstLookups = fetchAnsweringTopicNames(limited, first, unresolvable);
+        var secondLookups = fetchAnsweringTopicNames(limited, second, unresolvable);
 
-        assertEquals(List.of(Set.of(earlierTopicId), Set.of(laterTopicId)), lookups);
-        assertFailed(firstPartitionOfTopic(fetch, 0), Errors.UNKNOWN_SERVER_ERROR);
-        assertServed(firstPartitionOfTopic(fetch, 1), List.of(0L));
+        assertEquals(List.of(Set.of(earlierTopicId)), firstLookups);
+        assertFailed(firstPartitionOfTopic(first, 0), Errors.UNKNOWN_SERVER_ERROR);
+        assertServed(firstPartitionOfTopic(first, 1), List.of());
+        assertEquals(List.of(Set.of(laterTopicId)), secondLookups);
+        assertServed(firstPartitionOfTopic(second, 1), List.of(0L));
+        assertEveryValueRestored(firstPartitionOfTopic(second, 1));
     }
 
     @Test
-    void looksUpTheNameOfAPartitionThatAnEarlierFailureMovesBeforeItsMalformedEnvelope() {
+    void passesOverAPartitionThatAnEarlierFailureMovesBeforeItsMalformedEnvelope() {
         var envelope = storedEnvelope();
         var firstTopicId = Uuid.randomUuid();
         var secondTopicId = Uuid.randomUuid();
@@ -934,8 +940,8 @@ class ClaimCheckFilterTest {
 
         var lookups = fetchAnsweringTopicNames(filterLimitedTo(4096L, 5), fetch, Set.of(firstTopicId));
 
-        assertEquals(List.of(Set.of(firstTopicId, secondTopicId), Set.of(thirdTopicId)), lookups);
-        assertServed(firstPartitionOfTopic(fetch, 2), List.of(0L));
+        assertEquals(List.of(Set.of(firstTopicId, secondTopicId)), lookups);
+        assertServed(firstPartitionOfTopic(fetch, 2), List.of());
     }
 
     private enum EarlierFailure {
@@ -950,18 +956,16 @@ class ClaimCheckFilterTest {
                 batch(unrestorableEnvelope(Unrestorable.MALFORMED, LARGE_VALUE)));
     }
 
-    @ParameterizedTest(name = "lookups answered with a CompletableFuture: {0}")
-    @ValueSource(booleans = { true, false })
-    void failsEveryPartitionAcrossThousandsOfLookupRounds(boolean completableFuture) {
+    @Test
+    void looksUpTopicNamesOnceHoweverManyTopicsAFailureCouldLetIn() {
         var unknownStorage = unrestorableEnvelope(Unrestorable.UNKNOWN_STORAGE_ID, LARGE_VALUE);
         var fetch = fetchOfTopicIds(20_000, unknownStorage);
-        var limited = filterLimitedTo(1024L, 1);
 
-        assertTimeoutPreemptively(Duration.ofSeconds(30),
-                () -> fetchNamingEveryTopicAtOnce(limited, fetch, completableFuture));
+        var lookups = fetchAnsweringTopicNames(filterLimitedTo(1024L, 1), fetch, Set.of());
 
-        fetch.responses().forEach(topic ->
-                assertFailed(topic.partitions().getFirst(), Errors.UNKNOWN_SERVER_ERROR));
+        assertEquals(1, lookups.size());
+        assertFailed(firstPartitionOfTopic(fetch, 0), Errors.UNKNOWN_SERVER_ERROR);
+        assertServed(firstPartitionOfTopic(fetch, 19_999), List.of());
     }
 
     private static FetchResponseData fetchOfTopicIds(int topics, byte[] value) {
@@ -972,40 +976,11 @@ class ClaimCheckFilterTest {
         return response;
     }
 
-    private static void fetchNamingEveryTopicAtOnce(
-            ClaimCheckFilter targetFilter, FetchResponseData response, boolean completableFuture) {
-        var header = new ResponseHeaderData().setCorrelationId(6);
-        var context = answeringTopicNames(MockFilterContext.builder(header, response).build(), topicIds -> {
-            var named = CompletableFuture.<TopicNameMapping>completedFuture(new NamedTopics(
-                    topicIds.stream().collect(Collectors.toMap(id -> id, id -> ORDERS_TOPIC))));
-            return completableFuture ? named : asPlainStage(named);
-        });
-        targetFilter.onFetchResponse((short) 13, header, response, context).toCompletableFuture().join();
-    }
-
-    private static Object asPlainStage(CompletionStage<?> stage) {
-        return Proxy.newProxyInstance(
-                CompletionStage.class.getClassLoader(),
-                new Class<?>[] { CompletionStage.class },
-                (proxy, method, args) -> {
-                    var result = method.invoke(stage, args);
-                    return result instanceof CompletionStage<?> next && !method.getName().equals("toCompletableFuture")
-                            ? asPlainStage(next)
-                            : result;
-                });
-    }
-
-    private record NamedTopics(Map<Uuid, String> topicNames) implements TopicNameMapping {
-
-        @Override
-        public boolean anyFailures() {
-            return false;
-        }
-
-        @Override
-        public Map<Uuid, TopicNameMappingException> failures() {
-            return Map.of();
-        }
+    private static FetchResponseData fetchOfTwoTopics(
+            Uuid firstTopicId, MemoryRecords firstRecords, Uuid secondTopicId, MemoryRecords secondRecords) {
+        var response = fetchResponse("", firstTopicId, 0, firstRecords);
+        response.responses().add(topicFetch("", secondTopicId, 0, secondRecords));
+        return response;
     }
 
     @Test

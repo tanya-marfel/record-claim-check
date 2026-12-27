@@ -33,10 +33,10 @@ envelopes declare, and at most `maxFetchRestoredRecords` (500 by default) values
 - An envelope that cannot be restored, for example a malformed one or one with an unknown storage ID, fails its
   partition only when its batch is within the limits. Otherwise the batches before the cut are returned, and the error
   appears on the fetch that reaches the envelope. The same holds for a topic ID that cannot be resolved.
-- Partitions are admitted one at a time, so each is decided once. A topic name is looked up only when its partition is
-  next in line and would download, together with the names of those that would download after it if they all succeed.
-  A failed lookup or an unusable storage ID gives allowance back. If that lets in further partitions, their names are
-  looked up when their turn comes, so such a response can need more than one lookup.
+- A response makes at most one topic name lookup, for the partitions that would download if every partition before them
+  succeeded. A failed lookup or an unusable storage ID gives allowance back. A further partition that this lets in has no
+  name yet, so it is passed over without an error and served first next time. Looking its name up in the same response
+  would hold back the partitions already admitted, and a response with many failures would need many lookups.
 - Every envelope of a batch counts towards the limits, including one that cannot be restored. A declared size counts even
   if it is over `maxValueBytes`; a malformed envelope declares none.
 - A partition that fails before its downloads uses none of the allowance.

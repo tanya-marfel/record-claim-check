@@ -21,7 +21,6 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.stream.Collectors;
-import java.util.stream.IntStream;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -57,6 +56,8 @@ import io.github.tm.claimcheck.spi.StorageTarget;
  * its batch is within the limits, so the batches before a cut still reach the consumer. Partitions
  * that received no restored batch are served first in the next response on this connection, so none
  * waits for good behind the others (ADR 0012).
+ *
+ * <p>A response waits for at most one topic name lookup.
  */
 final class FetchRestorer {
 
@@ -101,9 +102,8 @@ final class FetchRestorer {
             return context.forwardResponse(header, response);
         }
         var plans = waitingPartitions.longestWaitingFirst(scanned, PartitionPlan::id);
-        var admission = new Admission(new FetchAllowance(fetchLimits));
-        return admitInTurn(plans, admission, context)
-                .thenCompose(ignored -> download(header, response, plans, admission.tasks, context));
+        return lookUpTopicNames(plans, context)
+                .thenCompose(ignored -> download(header, response, plans, admit(plans), context));
     }
 
     private List<PartitionPlan> scanResponse(FetchResponseData response) {
@@ -158,45 +158,28 @@ final class FetchRestorer {
     }
 
     /**
-     * Admits the partitions one at a time, in turn order, so that each is decided once. A partition's
-     * topic name is looked up only when it is next in line and would download, together with the
-     * names of those that would download after it if it and they succeed.
+     * Looks up, in one call, the names of the partitions that would download if every partition
+     * before them succeeds.
      */
-    private CompletionStage<Void> admitInTurn(
-            List<PartitionPlan> plans, Admission admission, FilterContext context) {
-        var turns = IntStream.range(0, plans.size()).boxed().toList();
-        return ClaimCheckSupport.runSequentially(turns, turn ->
-                lookUpTopicNamesIfNeeded(plans.subList(turn, plans.size()), admission.allowance, context)
-                        .thenApply(ignored -> {
-                            admit(plans.get(turn), admission);
-                            return true;
-                        }));
-    }
-
-    private CompletionStage<Void> lookUpTopicNamesIfNeeded(
-            List<PartitionPlan> remaining, FetchAllowance taken, FilterContext context) {
-        var next = remaining.getFirst();
-        if (!next.awaitsTopicName || !wouldDownload(next, new FetchAllowance(taken))) {
+    private CompletionStage<Void> lookUpTopicNames(List<PartitionPlan> plans, FilterContext context) {
+        var topicIds = topicIdsThatWouldDownload(plans);
+        if (topicIds.isEmpty()) {
             return CompletableFuture.completedStage(null);
         }
-        var topicIds = topicIdsThatWouldDownload(remaining, new FetchAllowance(taken));
         return context.topicNames(topicIds)
-                .thenAccept(topicNames -> resolveTopicNames(remaining, topicIds, topicNames));
+                .thenAccept(topicNames -> resolveTopicNames(plans, topicIds, topicNames));
     }
 
-    private static Set<Uuid> topicIdsThatWouldDownload(List<PartitionPlan> plans, FetchAllowance allowance) {
+    private Set<Uuid> topicIdsThatWouldDownload(List<PartitionPlan> plans) {
         var ids = new LinkedHashSet<Uuid>();
-        var left = allowance;
+        var allowance = new FetchAllowance(fetchLimits);
         for (var plan : plans) {
-            var leftWithPlan = new FetchAllowance(left);
-            if (wouldDownload(plan, leftWithPlan)) {
-                left = leftWithPlan;
+            var allowanceWithPlan = new FetchAllowance(allowance);
+            if (wouldDownload(plan, allowanceWithPlan)) {
+                allowance = allowanceWithPlan;
                 if (plan.awaitsTopicName) {
                     ids.add(plan.topicResponse.topicId());
                 }
-            }
-            if (left.hasNoRecordsLeft()) {
-                break;
             }
         }
         return ids;
@@ -218,20 +201,23 @@ final class FetchRestorer {
         }
     }
 
-    private void admit(PartitionPlan plan, Admission admission) {
-        var allowanceWithPlan = new FetchAllowance(admission.allowance);
-        var tasks = admitBatches(plan, allowanceWithPlan);
-        if (plan.isFailed()) {
-            waitingPartitions.stopWaiting(plan.id());
-            return;
+    private List<DownloadTask> admit(List<PartitionPlan> plans) {
+        var tasks = new ArrayList<DownloadTask>();
+        var allowance = new FetchAllowance(fetchLimits);
+        for (var plan : plans) {
+            var allowanceWithPlan = new FetchAllowance(allowance);
+            var planTasks = admitBatches(plan, allowanceWithPlan);
+            if (plan.isFailed()) {
+                waitingPartitions.stopWaiting(plan.id());
+            } else if (planTasks.isEmpty()) {
+                waitingPartitions.startWaiting(plan.id());
+            } else {
+                allowance = allowanceWithPlan;
+                tasks.addAll(planTasks);
+                waitingPartitions.stopWaiting(plan.id());
+            }
         }
-        admission.allowance = allowanceWithPlan;
-        admission.tasks.addAll(tasks);
-        if (tasks.isEmpty()) {
-            waitingPartitions.startWaiting(plan.id());
-        } else {
-            waitingPartitions.stopWaiting(plan.id());
-        }
+        return tasks;
     }
 
     private CompletionStage<ResponseFilterResult> download(
@@ -252,12 +238,17 @@ final class FetchRestorer {
                 });
     }
 
+    /**
+     * A partition that would download only because an earlier one failed has no looked-up name. It is
+     * cut before its first envelope, so it is served first in the next response.
+     */
     private List<DownloadTask> admitBatches(PartitionPlan plan, FetchAllowance allowance) {
         var admitted = batchesWithin(plan, allowance);
-        plan.cutAfter(admitted.size());
-        if (admitted.isEmpty()) {
+        if (admitted.isEmpty() || plan.awaitsTopicName && admitted.getLast().defect == null) {
+            plan.cutAfter(0);
             return List.of();
         }
+        plan.cutAfter(admitted.size());
         var defect = admitted.getLast().defect;
         if (defect != null) {
             failOn(plan, defect);
@@ -417,15 +408,6 @@ final class FetchRestorer {
             return Errors.CORRUPT_MESSAGE;
         }
         return Errors.UNKNOWN_SERVER_ERROR;
-    }
-
-    private static final class Admission {
-        FetchAllowance allowance;
-        final List<DownloadTask> tasks = new ArrayList<>();
-
-        Admission(FetchAllowance allowance) {
-            this.allowance = allowance;
-        }
     }
 
     private record EnvelopeRef(int recordIndex, ClaimCheckEnvelope envelope) {
