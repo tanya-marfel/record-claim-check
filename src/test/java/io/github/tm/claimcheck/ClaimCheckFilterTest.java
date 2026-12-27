@@ -10,6 +10,7 @@ package io.github.tm.claimcheck;
 import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
@@ -72,6 +73,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ClaimCheckFilterTest {
@@ -538,6 +540,35 @@ class ClaimCheckFilterTest {
         collectRecords((MemoryRecords) part.records())
                 .forEach(record -> assertArrayEquals(payload, toBytes(record.value())));
         assertEquals(restored, store.getCount());
+    }
+
+    @ParameterizedTest
+    @ValueSource(bytes = { RecordBatch.MAGIC_VALUE_V0, RecordBatch.MAGIC_VALUE_V1 })
+    void cutsBetweenCompressedBatchesOfALegacyFormat(byte magic) {
+        var payload = bytesOf('M', 200);
+        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, payload);
+        var limited = newFilter(resolver, store, new FetchLimits(1024L, 2));
+        var fetch = fetchResponse(ORDERS_TOPIC, legacyBatches(magic,
+                new byte[][] { envelope, envelope },
+                new byte[][] { envelope }));
+
+        runFetch(limited, fetch);
+
+        var part = firstFetchedPartition(fetch);
+        assertEquals(Errors.NONE.code(), part.errorCode());
+        assertEquals(List.of(0L, 1L), offsets(part));
+        collectRecords((MemoryRecords) part.records())
+                .forEach(record -> assertArrayEquals(payload, toBytes(record.value())));
+        assertEquals(2, store.getCount());
+    }
+
+    @Test
+    void scansALargeCompressedLegacyBatchWithoutDecompressingItForEveryRecord() {
+        var values = new byte[20_000][];
+        Arrays.fill(values, bytesOf('S', 10));
+        var fetch = fetchResponse(ORDERS_TOPIC, legacyBatches(RecordBatch.MAGIC_VALUE_V1, values));
+
+        assertTimeoutPreemptively(Duration.ofSeconds(10), () -> runFetch(filter, fetch));
     }
 
     @Test
@@ -1055,6 +1086,20 @@ class ClaimCheckFilterTest {
             builder.appendWithOffset(offset++, rec.timestamp(), rec.key(), rec.value(), rec.headers());
         }
         return builder.build();
+    }
+
+    private static MemoryRecords legacyBatches(byte magic, byte[][]... batches) {
+        var buffer = ByteBuffer.allocate(1 << 20);
+        long offset = 0L;
+        for (var values : batches) {
+            var builder = MemoryRecords.builder(buffer, magic, Compression.of(CompressionType.GZIP).build(),
+                    TimestampType.CREATE_TIME, offset);
+            for (var value : values) {
+                builder.appendWithOffset(offset++, 1L, null, value);
+            }
+            builder.close();
+        }
+        return MemoryRecords.readableRecords(buffer.flip());
     }
 
     private static MemoryRecords oneRecordBatches(long firstOffset, int count, byte[] value) {

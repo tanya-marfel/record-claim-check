@@ -129,8 +129,8 @@ final class FetchRestorer {
     ) {
         var plan = new PartitionPlan(topicResponse, partitionData, memoryRecords);
         RecordStream.ofRecordsWithIndex(memoryRecords).forEachRecord((batch, record, index) -> {
-            if (!plan.hasDefectBefore(batch.baseOffset())) {
-                inspectRecord(record.value(), index, batch.baseOffset(), plan);
+            if (!plan.hasDefectBefore(batch.lastOffset())) {
+                inspectRecord(record.value(), index, batch.lastOffset(), plan);
             }
         });
         return plan.requiresProcessing() ? Optional.of(plan) : Optional.empty();
@@ -228,7 +228,7 @@ final class FetchRestorer {
         var taken = new ArrayList<PlannedBatch>();
         for (var batch : plan.batches.values()) {
             if (!allowance.tryTake(batch.declaredBytes, batch.envelopeCount)) {
-                plan.cutOffset = batch.baseOffset;
+                plan.cutOffset = batch.lastOffset;
                 break;
             }
             taken.add(batch);
@@ -396,15 +396,19 @@ final class FetchRestorer {
     private record OversizedEnvelope(long originalSize) implements Defect {
     }
 
+    /**
+     * A record batch, identified by its last offset. That offset is in every batch header, while the
+     * base offset of a compressed legacy batch is only found by decompressing it.
+     */
     private static final class PlannedBatch {
-        final long baseOffset;
+        final long lastOffset;
         final List<EnvelopeRef> envelopes = new ArrayList<>();
         int envelopeCount;
         long declaredBytes;
         Defect defect;
 
-        PlannedBatch(long baseOffset) {
-            this.baseOffset = baseOffset;
+        PlannedBatch(long lastOffset) {
+            this.lastOffset = lastOffset;
         }
 
         void add(EnvelopeRef ref) {
@@ -463,13 +467,13 @@ final class FetchRestorer {
             return partitionData.partitionIndex();
         }
 
-        PlannedBatch batchAt(long baseOffset) {
-            latestBatch = batches.computeIfAbsent(baseOffset, PlannedBatch::new);
+        PlannedBatch batchAt(long lastOffset) {
+            latestBatch = batches.computeIfAbsent(lastOffset, PlannedBatch::new);
             return latestBatch;
         }
 
         boolean hasDefectBefore(long batchOffset) {
-            return latestBatch != null && latestBatch.defect != null && latestBatch.baseOffset != batchOffset;
+            return latestBatch != null && latestBatch.defect != null && latestBatch.lastOffset != batchOffset;
         }
 
         PartitionId id() {
@@ -482,7 +486,7 @@ final class FetchRestorer {
             }
             int keptBytes = 0;
             for (var batch : memoryRecords.batches()) {
-                if (batch.baseOffset() >= cutOffset) {
+                if (batch.lastOffset() >= cutOffset) {
                     break;
                 }
                 keptBytes += batch.sizeInBytes();
