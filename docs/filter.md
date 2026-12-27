@@ -185,7 +185,7 @@ One fetch response restores at most `maxFetchRestoredBytes`, counted from the or
 - The first batch that holds an envelope is restored whole, even if it alone is over a limit.
 - A partition that received no restored batch is served first in the next response on the same connection. If a response does not include it, it keeps its turn. A connection remembers at most 1,000 absent partitions and forgets those absent longest first.
 
-The limits cover one response. They do not bound the total across connections, and the proxy holds about twice the restored size while it rewrites the records. A producer that writes many envelopes into one batch can exceed the limits, because a batch is never split.
+The limits cover one response. They do not bound the total across connections, and the proxy holds about twice the restored size while it rewrites the records. Before it decides what to restore, it also holds state for the envelopes in the response, including those beyond a cut, which the limits do not bound. A producer that writes many envelopes into one batch can exceed the limits, because a batch is never split.
 
 Downloads within a response run one at a time. Kroxylicious 0.25.0 closes the connection when restoring one response takes longer than 20 seconds, and no setting changes that time. The consumer then repeats the same fetch and makes no progress while the downloads stay that slow. Lower `maxFetchRestoredRecords` or `maxFetchRestoredBytes` so that one response finishes well within 20 seconds. This does not help when a single batch takes longer, because the first batch is restored whole.
 

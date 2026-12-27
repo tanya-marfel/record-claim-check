@@ -49,6 +49,9 @@ envelopes declare, and at most `maxFetchRestoredRecords` (500 by default) values
   includes a single batch that takes longer than that on its own. The record limit must be low enough for that many
   downloads to finish well within 20 seconds.
 - The limits are per response. Nothing bounds the total across connections.
+- The limits bound restored values, not the rest of the memory the filter uses. Before it decides what to restore, it
+  holds state for the envelopes in the response, including those beyond a cut, so that state grows with their number.
+  Compression lets a small response hold many.
 - A producer that writes many envelope-shaped values into one batch can still make the proxy restore more than the
   limits, because a batch is never split. Values at or below the offload threshold reach the broker unchanged, including
   values that look like envelopes.
