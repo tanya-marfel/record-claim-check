@@ -87,9 +87,16 @@ final class ProxyImageEnvironment implements AutoCloseable {
 
     ProxyImageEnvironment() {
         proxyImage = buildProxyImage();
-        localstack.start();
-        kafka.start();
-        run(localstack, "awslocal", "s3", "mb", "s3://" + BUCKET);
+        try {
+            localstack.start();
+            kafka.start();
+            run(localstack, "awslocal", "s3", "mb", "s3://" + BUCKET);
+        }
+        catch (RuntimeException | Error failure) {
+            try (var rolledBack = this) {
+                throw failure;
+            }
+        }
     }
 
     /**
@@ -168,9 +175,9 @@ final class ProxyImageEnvironment implements AutoCloseable {
 
     @Override
     public void close() {
-        kafka.stop();
-        localstack.stop();
-        network.close();
+        try (network; localstack) {
+            kafka.stop();
+        }
     }
 
     /** Builds what {@code deploy/docker/build-image.sh} builds, from the same Dockerfile and plugin directory. */
