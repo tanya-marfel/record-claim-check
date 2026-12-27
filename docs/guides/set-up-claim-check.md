@@ -138,7 +138,7 @@ defaultFilters:
 
 If you run other filters, place `claim-check` last ([filter order](../filter.md#filter-order)).
 
-One fetch response restores at most 64 MiB and 500 values by default. Allow about twice the byte limit in memory for each consumer connection that may be catching up at the same time, and change the [fetch limits](../filter.md#fetch-limits) if that is too much.
+One fetch response restores at most 64 MiB and 500 values by default, but the first record batch is restored whole even if it is over these limits. For each consumer connection that may be catching up at the same time, allow about twice the byte limit in memory, or twice the restored size of the largest record batch if that is more. The [fetch limits](../filter.md#fetch-limits) lower the first figure only, not the size of a batch.
 
 In production, leave `endpointOverride` and `allowPlaintextEndpoint` unset, so that the proxy connects to AWS over TLS. The proxy does not start with an `http` S3 or STS endpoint, whether it comes from `endpointOverride` or from the [AWS SDK's own settings](../filter.md#credentials-and-transport), unless `allowPlaintextEndpoint` is `true`, which is for local testing only. Block that setting in your deployment checks. If you are upgrading a configuration that uses `http`, see [Upgrading](../filter.md#upgrading-a-configuration-with-an-http-endpoint).
 
