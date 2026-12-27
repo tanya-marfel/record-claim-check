@@ -13,8 +13,12 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
@@ -788,6 +792,75 @@ class ClaimCheckFilterTest {
         runFetch(filter, fetch);
 
         assertFailed(firstFetchedPartition(fetch), Errors.CORRUPT_MESSAGE);
+    }
+
+    @ParameterizedTest(name = "{0}, after a restorable batch: {1}")
+    @CsvSource({
+            "MALFORMED, false",
+            "MALFORMED, true",
+            "LARGER_THAN_MAX_VALUE_BYTES, false",
+            "LARGER_THAN_MAX_VALUE_BYTES, true"
+    })
+    void failsAPartitionThatCanOnlyFailWithoutAskingForItsTopicName(
+            Unrestorable unrestorable, boolean afterARestorableBatch) {
+        var broken = unrestorableEnvelope(unrestorable, LARGE_VALUE);
+        var records = afterARestorableBatch
+                ? recordBatches(CompressionType.NONE, batch(storedEnvelope()), batch(broken))
+                : singleRecord(broken);
+        var fetch = fetchResponse("", Uuid.randomUuid(), 0, records);
+
+        var pending = fetchWhileTopicNamesNeverArrive(filter, fetch);
+
+        assertEquals(Set.of(), pending.askedFor());
+        assertTrue(pending.result().toCompletableFuture().isDone());
+        assertFailed(firstFetchedPartition(fetch), unrestorable.error);
+    }
+
+    @Test
+    void asksOnlyForTheNamesOfPartitionsThatMayDownload() {
+        var brokenTopicId = Uuid.randomUuid();
+        var downloadableTopicId = Uuid.randomUuid();
+        var broken = unrestorableEnvelope(Unrestorable.MALFORMED, LARGE_VALUE);
+        var fetch = fetchResponse("", brokenTopicId, 0, singleRecord(broken));
+        fetch.responses().add(topicFetch("", downloadableTopicId, 0, singleRecord(storedEnvelope())));
+
+        var pending = fetchWhileTopicNamesNeverArrive(filter, fetch);
+
+        assertEquals(Set.of(downloadableTopicId), pending.askedFor());
+    }
+
+    @Test
+    void asksForTheTopicNameWhenTheUnrestorableEnvelopeIsBeyondTheLimits() {
+        var topicId = Uuid.randomUuid();
+        var broken = unrestorableEnvelope(Unrestorable.MALFORMED, LARGE_VALUE);
+        var fetch = fetchResponse("", topicId, 0, recordBatches(
+                CompressionType.NONE, batch(storedEnvelope()), batch(broken)));
+
+        var pending = fetchWhileTopicNamesNeverArrive(filterLimitedTo(1024L, 1), fetch);
+
+        assertEquals(Set.of(topicId), pending.askedFor());
+    }
+
+    private record FetchAwaitingTopicNames(Set<Uuid> askedFor, CompletionStage<ResponseFilterResult> result) {
+    }
+
+    private static FetchAwaitingTopicNames fetchWhileTopicNamesNeverArrive(
+            ClaimCheckFilter targetFilter, FetchResponseData response) {
+        var header = new ResponseHeaderData().setCorrelationId(4);
+        var delegate = MockFilterContext.builder(header, response).build();
+        var askedFor = new HashSet<Uuid>();
+        var context = (FilterContext) Proxy.newProxyInstance(
+                FilterContext.class.getClassLoader(),
+                new Class<?>[] { FilterContext.class },
+                (proxy, method, args) -> {
+                    if (method.getName().equals("topicNames")) {
+                        ((Collection<?>) args[0]).forEach(id -> askedFor.add((Uuid) id));
+                        return new CompletableFuture<>();
+                    }
+                    return method.invoke(delegate, args);
+                });
+        return new FetchAwaitingTopicNames(
+                askedFor, targetFilter.onFetchResponse((short) 13, header, response, context));
     }
 
     private ClaimCheckFilter newFilter(StorageResolver customResolver, ObjectStore customStore) {

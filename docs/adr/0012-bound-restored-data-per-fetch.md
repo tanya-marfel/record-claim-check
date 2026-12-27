@@ -33,6 +33,8 @@ envelopes declare, and at most `maxFetchRestoredRecords` (500 by default) values
 - An envelope that cannot be restored, for example a malformed one or one with an unknown storage ID, fails its
   partition only when its batch is within the limits. Otherwise the batches before the cut are returned, and the error
   appears on the fetch that reaches the envelope. The same holds for a topic ID that cannot be resolved.
+- Topic names are looked up only for partitions that may download. When every partition of a response fails on a
+  malformed or oversized envelope within the limits, no lookup is made.
 - Every envelope of a batch counts towards the limits, including one that cannot be restored. A declared size counts even
   if it is over `maxValueBytes`; a malformed envelope declares none.
 - A partition that fails before its downloads uses none of the allowance.

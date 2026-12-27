@@ -16,6 +16,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.SequencedMap;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -207,7 +208,8 @@ final class FetchRestorer {
     }
 
     private List<DownloadTask> admitBatches(PartitionPlan plan, FetchAllowance allowance) {
-        var admitted = takeBatches(plan, allowance);
+        var admitted = batchesWithin(plan, allowance);
+        plan.cutAfter(admitted.size());
         if (admitted.isEmpty()) {
             return List.of();
         }
@@ -224,11 +226,10 @@ final class FetchRestorer {
         return resolveBatches(plan, admitted);
     }
 
-    private static List<PlannedBatch> takeBatches(PartitionPlan plan, FetchAllowance allowance) {
+    private static List<PlannedBatch> batchesWithin(PartitionPlan plan, FetchAllowance allowance) {
         var taken = new ArrayList<PlannedBatch>();
         for (var batch : plan.batches.values()) {
             if (!allowance.tryTake(batch.declaredBytes, batch.envelopeCount)) {
-                plan.cutOffset = batch.lastOffset;
                 break;
             }
             taken.add(batch);
@@ -373,15 +374,27 @@ final class FetchRestorer {
         return Errors.UNKNOWN_SERVER_ERROR;
     }
 
-    private static Set<Uuid> collectUnresolvedTopicIds(List<PartitionPlan> plans) {
+    private Set<Uuid> collectUnresolvedTopicIds(List<PartitionPlan> plans) {
+        if (plans.stream().allMatch(this::failsEvenWithTheWholeAllowance)) {
+            return Set.of();
+        }
         var ids = new LinkedHashSet<Uuid>();
         for (var plan : plans) {
-            if (!plan.isFailed()
+            if (!plan.startsWithADefect()
                     && ClaimCheckSupport.needsTopicNameLookup(plan.topicResponse.topic(), plan.topicResponse.topicId())) {
                 ids.add(plan.topicResponse.topicId());
             }
         }
         return ids;
+    }
+
+    /**
+     * Whether an envelope that cannot be restored fails the partition even if no other partition
+     * takes any of the allowance. A failed partition takes none, so when every partition fails this
+     * way, the response needs no topic name.
+     */
+    private boolean failsEvenWithTheWholeAllowance(PartitionPlan plan) {
+        return batchesWithin(plan, new FetchAllowance(fetchLimits)).getLast().defect != null;
     }
 
     private record EnvelopeRef(int recordIndex, ClaimCheckEnvelope envelope) {
@@ -445,7 +458,7 @@ final class FetchRestorer {
         final FetchResponseData.FetchableTopicResponse topicResponse;
         final FetchResponseData.PartitionData partitionData;
         final MemoryRecords memoryRecords;
-        final Map<Long, PlannedBatch> batches = new LinkedHashMap<>();
+        final SequencedMap<Long, PlannedBatch> batches = new LinkedHashMap<>();
         final Map<Integer, byte[]> restoredValues = new HashMap<>();
         String resolvedTopic;
         Errors error;
@@ -474,6 +487,17 @@ final class FetchRestorer {
 
         boolean hasDefectBefore(long batchOffset) {
             return latestBatch != null && latestBatch.defect != null && latestBatch.lastOffset != batchOffset;
+        }
+
+        boolean startsWithADefect() {
+            return batches.firstEntry().getValue().defect != null;
+        }
+
+        void cutAfter(int takenBatches) {
+            batches.values().stream()
+                    .skip(takenBatches)
+                    .findFirst()
+                    .ifPresent(batch -> cutOffset = batch.lastOffset);
         }
 
         PartitionId id() {
