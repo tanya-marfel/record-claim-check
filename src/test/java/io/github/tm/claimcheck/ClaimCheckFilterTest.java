@@ -1008,6 +1008,60 @@ class ClaimCheckFilterTest {
         }
     }
 
+    @Test
+    void offloadsAndRestoresThroughStoreStagesThatCannotBeConvertedToFutures() {
+        var restricted = newFilter(resolver, withUnconvertibleStages(store));
+        var produce = produceRequest(ORDERS_TOPIC, singleRecord(LARGE_VALUE));
+        runProduce(restricted, produce);
+        var envelope = toBytes(collectRecords(firstProducedRecords(produce)).getFirst().value());
+        var fetch = fetchResponse(ORDERS_TOPIC, singleRecord(envelope));
+
+        runFetch(restricted, fetch);
+
+        assertServed(firstFetchedPartition(fetch), List.of(0L));
+        assertEveryValueRestored(firstFetchedPartition(fetch));
+    }
+
+    @Test
+    void waitsForPendingStoreStagesThatCannotBeConvertedToFutures() {
+        var fetch = fetchResponse(ORDERS_TOPIC, oneRecordBatches(0L, 2, storedEnvelope()));
+        var restricted = newFilter(resolver, withUnconvertibleStages(store));
+        var header = new ResponseHeaderData().setCorrelationId(7);
+        store.delayGets(true);
+
+        var pending = restricted.onFetchResponse(
+                (short) 12, header, fetch, MockFilterContext.builder(header, fetch).build());
+
+        assertTrue(store.completeNextPendingGet());
+        assertTrue(store.completeNextPendingGet());
+        pending.toCompletableFuture().join();
+        assertServed(firstFetchedPartition(fetch), List.of(0L, 1L));
+        assertEveryValueRestored(firstFetchedPartition(fetch));
+    }
+
+    private static ObjectStore withUnconvertibleStages(ObjectStore delegate) {
+        return (ObjectStore) Proxy.newProxyInstance(
+                ObjectStore.class.getClassLoader(),
+                new Class<?>[] { ObjectStore.class },
+                (proxy, method, args) -> {
+                    var result = method.invoke(delegate, args);
+                    return result instanceof CompletionStage<?> stage ? asUnconvertibleStage(stage) : result;
+                });
+    }
+
+    private static Object asUnconvertibleStage(CompletionStage<?> stage) {
+        return Proxy.newProxyInstance(
+                CompletionStage.class.getClassLoader(),
+                new Class<?>[] { CompletionStage.class },
+                (proxy, method, args) -> {
+                    if (method.getName().equals("toCompletableFuture")) {
+                        throw new UnsupportedOperationException("this stage does not interoperate");
+                    }
+                    var result = method.invoke(stage, args);
+                    return result instanceof CompletionStage<?> next ? asUnconvertibleStage(next) : result;
+                });
+    }
+
     private record FetchAwaitingTopicNames(Set<Uuid> askedFor, CompletionStage<ResponseFilterResult> result) {
     }
 

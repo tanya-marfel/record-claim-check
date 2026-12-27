@@ -156,28 +156,35 @@ final class ClaimCheckSupport {
             Function<T, CompletionStage<Boolean>> step
     ) {
         for (int i = startIndex; i < items.size(); i++) {
-            var stage = step.apply(items.get(i));
-            var completedNow = getIfCompletedNormally(stage);
-            if (completedNow != null) {
-                if (!completedNow) {
+            var future = observe(step.apply(items.get(i)));
+            if (future.isDone() && !future.isCompletedExceptionally()) {
+                if (!future.join()) {
                     return CompletableFuture.completedStage(null);
                 }
                 continue;
             }
             int nextIndex = i + 1;
-            return stage.thenCompose(shouldContinue -> Boolean.TRUE.equals(shouldContinue)
+            return future.thenCompose(shouldContinue -> Boolean.TRUE.equals(shouldContinue)
                     ? runSequentially(items, nextIndex, step)
                     : CompletableFuture.completedStage(null));
         }
         return CompletableFuture.completedStage(null);
     }
 
-    private static Boolean getIfCompletedNormally(CompletionStage<Boolean> stage) {
-        var future = stage.toCompletableFuture();
-        if (!future.isDone() || future.isCompletedExceptionally()) {
-            return null;
-        }
-        return future.join();
+    /**
+     * A future that completes as {@code stage} does. A stage may refuse
+     * {@link CompletionStage#toCompletableFuture()}, so this only registers a callback on it.
+     */
+    private static <T> CompletableFuture<T> observe(CompletionStage<T> stage) {
+        var future = new CompletableFuture<T>();
+        stage.whenComplete((value, failure) -> {
+            if (failure == null) {
+                future.complete(value);
+            } else {
+                future.completeExceptionally(failure);
+            }
+        });
+        return future;
     }
 
     static Throwable unwrap(Throwable throwable) {
