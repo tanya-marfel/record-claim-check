@@ -82,6 +82,7 @@ class ClaimCheckFilterTest {
     private static final long MAX_VALUE_BYTES = 1024L;
     private static final FetchLimits DEFAULT_LIMITS = new FetchLimits(
             FetchLimits.DEFAULT_MAX_RESTORED_BYTES, FetchLimits.DEFAULT_MAX_RESTORED_RECORDS);
+    private static final byte[] LARGE_VALUE = "M".repeat(200).getBytes(StandardCharsets.UTF_8);
     private static final String ORDERS_TOPIC = "orders.large";
     private static final String PAYMENTS_TOPIC = "payments.large";
     private static final String UNMAPPED_TOPIC = "small.events";
@@ -511,13 +512,12 @@ class ClaimCheckFilterTest {
 
     @Test
     void oneFetchResponseRestoresNoMoreThanFiveHundredRecordsByDefault() {
-        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, bytesOf('M', 200));
-        var fetch = fetchResponse(ORDERS_TOPIC, oneRecordBatches(0L, 501, envelope));
+        var fetch = fetchResponse(ORDERS_TOPIC, oneRecordBatches(0L, 501, storedEnvelope()));
 
         runFetch(filter, fetch);
 
         assertEquals(500, store.getCount());
-        assertEquals(500, collectRecords((MemoryRecords) firstFetchedPartition(fetch).records()).size());
+        assertEquals(500, offsets(firstFetchedPartition(fetch)).size());
     }
 
     @ParameterizedTest(name = "limits of {0} bytes and {1} records restore {2} of 3 batches")
@@ -527,38 +527,27 @@ class ClaimCheckFilterTest {
             "600, 2, 2"
     })
     void cutsAPartitionBeforeTheFirstBatchThatDoesNotFitWithinTheLimits(long maxBytes, int maxRecords, int restored) {
-        var payload = bytesOf('M', 200);
-        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, payload);
-        var limited = newFilter(resolver, store, new FetchLimits(maxBytes, maxRecords));
-        var fetch = fetchResponse(ORDERS_TOPIC, oneRecordBatches(0L, 3, envelope));
+        var fetch = fetchResponse(ORDERS_TOPIC, oneRecordBatches(0L, 3, storedEnvelope()));
 
-        runFetch(limited, fetch);
+        runFetch(filterLimitedTo(maxBytes, maxRecords), fetch);
 
         var part = firstFetchedPartition(fetch);
-        assertEquals(Errors.NONE.code(), part.errorCode());
-        assertEquals(LongStream.range(0, restored).boxed().toList(), offsets(part));
-        collectRecords((MemoryRecords) part.records())
-                .forEach(record -> assertArrayEquals(payload, toBytes(record.value())));
+        assertServed(part, LongStream.range(0, restored).boxed().toList());
+        assertEveryValueRestored(part);
         assertEquals(restored, store.getCount());
     }
 
     @ParameterizedTest
     @ValueSource(bytes = { RecordBatch.MAGIC_VALUE_V0, RecordBatch.MAGIC_VALUE_V1 })
     void cutsBetweenCompressedBatchesOfALegacyFormat(byte magic) {
-        var payload = bytesOf('M', 200);
-        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, payload);
-        var limited = newFilter(resolver, store, new FetchLimits(1024L, 2));
-        var fetch = fetchResponse(ORDERS_TOPIC, legacyBatches(magic,
-                new byte[][] { envelope, envelope },
-                new byte[][] { envelope }));
+        var envelope = storedEnvelope();
+        var fetch = fetchResponse(ORDERS_TOPIC, legacyBatches(magic, batch(envelope, envelope), batch(envelope)));
 
-        runFetch(limited, fetch);
+        runFetch(filterLimitedTo(1024L, 2), fetch);
 
         var part = firstFetchedPartition(fetch);
-        assertEquals(Errors.NONE.code(), part.errorCode());
-        assertEquals(List.of(0L, 1L), offsets(part));
-        collectRecords((MemoryRecords) part.records())
-                .forEach(record -> assertArrayEquals(payload, toBytes(record.value())));
+        assertServed(part, List.of(0L, 1L));
+        assertEveryValueRestored(part);
         assertEquals(2, store.getCount());
     }
 
@@ -573,123 +562,89 @@ class ClaimCheckFilterTest {
 
     @Test
     void restoresAWholeFirstBatchThatAloneExceedsBothLimits() {
-        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, bytesOf('M', 200));
-        var limited = newFilter(resolver, store, new FetchLimits(1L, 1));
+        var envelope = storedEnvelope();
         var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
-                CompressionType.NONE,
-                new byte[][] { envelope, envelope, envelope },
-                new byte[][] { envelope }));
+                CompressionType.NONE, batch(envelope, envelope, envelope), batch(envelope)));
 
-        runFetch(limited, fetch);
+        runFetch(filterLimitedTo(1L, 1), fetch);
 
-        assertEquals(List.of(0L, 1L, 2L), offsets(firstFetchedPartition(fetch)));
+        assertServed(firstFetchedPartition(fetch), List.of(0L, 1L, 2L));
         assertEquals(3, store.getCount());
     }
 
     @Test
     void keepsCompressionAndOffsetsOfTheBatchesBeforeTheCut() {
-        var payload = bytesOf('M', 200);
-        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, payload);
-        var limited = newFilter(resolver, store, new FetchLimits(1024L, 2));
+        var envelope = storedEnvelope();
         var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
-                CompressionType.GZIP,
-                new byte[][] { envelope, envelope },
-                new byte[][] { envelope }));
+                CompressionType.GZIP, batch(envelope, envelope), batch(envelope)));
 
-        runFetch(limited, fetch);
+        runFetch(filterLimitedTo(1024L, 2), fetch);
 
-        var kept = (MemoryRecords) firstFetchedPartition(fetch).records();
-        var batches = collectBatches(kept);
-        assertEquals(1, batches.size());
-        assertEquals(CompressionType.GZIP, batches.getFirst().compressionType());
-        assertEquals(List.of(0L, 1L), offsets(firstFetchedPartition(fetch)));
-        assertArrayEquals(payload, toBytes(collectRecords(kept).getLast().value()));
+        var part = firstFetchedPartition(fetch);
+        assertServed(part, List.of(0L, 1L));
+        assertOneBatchCompressedWith(CompressionType.GZIP, part);
+        assertEveryValueRestored(part);
     }
 
     @Test
     void keepsRecordsWithoutEnvelopesThatComeBeforeTheCut() {
-        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, bytesOf('M', 200));
+        var envelope = storedEnvelope();
         var small = bytesOf('S', 10);
-        var limited = newFilter(resolver, store, new FetchLimits(1024L, 1));
         var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
-                CompressionType.NONE,
-                new byte[][] { envelope },
-                new byte[][] { small },
-                new byte[][] { envelope },
-                new byte[][] { small }));
+                CompressionType.NONE, batch(envelope), batch(small), batch(envelope), batch(small)));
 
-        runFetch(limited, fetch);
+        runFetch(filterLimitedTo(1024L, 1), fetch);
 
-        assertEquals(List.of(0L, 1L), offsets(firstFetchedPartition(fetch)));
+        assertServed(firstFetchedPartition(fetch), List.of(0L, 1L));
     }
 
     @Test
     void cutsAControlBatchThatFollowsTheCut() {
-        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, bytesOf('M', 200));
-        var limited = newFilter(resolver, store, new FetchLimits(1024L, 1));
+        var envelope = storedEnvelope();
         var cut = fetchResponse(ORDERS_TOPIC, buildTransactionalMultiBatch(envelope, envelope));
-
-        runFetch(limited, cut);
-
-        assertEquals(List.of(0L), offsets(firstFetchedPartition(cut)));
-
         var whole = fetchResponse(ORDERS_TOPIC, buildTransactionalMultiBatch(envelope, envelope));
 
-        runFetch(newFilter(resolver, store, new FetchLimits(1024L, 2)), whole);
+        runFetch(filterLimitedTo(1024L, 1), cut);
+        runFetch(filterLimitedTo(1024L, 2), whole);
 
-        var batches = collectBatches((MemoryRecords) firstFetchedPartition(whole).records());
-        assertEquals(3, batches.size());
-        assertTrue(batches.getLast().isControlBatch());
+        assertServed(firstFetchedPartition(cut), List.of(0L));
+        assertEndsWithAControlBatch(3, firstFetchedPartition(whole));
     }
 
     @Test
     void sharesTheLimitsBetweenPartitionsAndServesAPassedOverPartitionFirstNextTime() {
-        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, bytesOf('M', 200));
-        var limited = newFilter(resolver, store, new FetchLimits(1024L, 1));
+        var envelope = storedEnvelope();
+        var limited = filterLimitedTo(1024L, 1);
 
-        var first = twoPartitionFetch(envelope);
-        runFetch(limited, first);
+        var first = fetchTwoPartitions(limited, envelope);
+        var second = fetchTwoPartitions(limited, envelope);
+        var third = fetchTwoPartitions(limited, envelope);
 
         assertEquals(List.of(1, 0), restoredPerPartition(first));
-        var passedOver = first.responses().getFirst().partitions().get(1);
-        assertEquals(Errors.NONE.code(), passedOver.errorCode());
-
-        var second = twoPartitionFetch(envelope);
-        runFetch(limited, second);
-
+        assertEquals(Errors.NONE.code(), first.responses().getFirst().partitions().get(1).errorCode());
         assertEquals(List.of(0, 1), restoredPerPartition(second));
-
-        var third = twoPartitionFetch(envelope);
-        runFetch(limited, third);
-
         assertEquals(List.of(1, 0), restoredPerPartition(third));
     }
 
     @Test
     void aPartitionThatFailsResolutionUsesNoneOfTheAllowance() {
-        var payload = bytesOf('M', 200);
-        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, payload);
-        var unknownStorage = codec.encode(
-                new ClaimCheckEnvelope(200, ClaimCheckSupport.sha256(payload), "unknown-store"));
-        var limited = newFilter(resolver, store, new FetchLimits(1024L, 1));
+        var unknownStorage = unrestorableEnvelope(Unrestorable.UNKNOWN_STORAGE_ID, LARGE_VALUE);
         var fetch = fetchResponse(ORDERS_TOPIC, singleRecord(unknownStorage));
-        fetch.responses().add(topicFetch(ORDERS_TOPIC, Uuid.ZERO_UUID, 1, oneRecordBatches(0L, 2, envelope)));
+        addPartition(fetch, oneRecordBatches(0L, 2, storedEnvelope()));
 
-        runFetch(limited, fetch);
+        runFetch(filterLimitedTo(1024L, 1), fetch);
 
-        var failed = fetch.responses().get(0).partitions().getFirst();
-        var served = fetch.responses().get(1).partitions().getFirst();
-        assertEquals(Errors.UNKNOWN_SERVER_ERROR.code(), failed.errorCode());
-        assertEquals(List.of(0L), offsets(served));
-        assertArrayEquals(payload, toBytes(collectRecords((MemoryRecords) served.records()).getFirst().value()));
+        assertFailed(firstPartitionOfTopic(fetch, 0), Errors.UNKNOWN_SERVER_ERROR);
+        assertServed(firstPartitionOfTopic(fetch, 1), List.of(0L));
+        assertEveryValueRestored(firstPartitionOfTopic(fetch, 1));
     }
 
     @ParameterizedTest(name = "intervening response has envelopes: {0}")
     @ValueSource(booleans = { true, false })
     void partitionsNoLongerFetchedDoNotKeepTheirTurnsWithoutLimit(boolean interveningResponseHasEnvelopes) {
-        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, bytesOf('M', 200));
-        var limited = newFilter(resolver, store, new FetchLimits(1024L, 1));
-        runFetch(limited, fetchOfPartitions(envelope, IntStream.rangeClosed(0, 1001).toArray()));
+        var envelope = storedEnvelope();
+        var limited = filterLimitedTo(1024L, 1);
+        leaveMorePartitionsWaitingThanAreRemembered(limited, envelope);
         runFetch(limited, interveningResponseHasEnvelopes
                 ? fetchOfPartitions(envelope, 5000)
                 : new FetchResponseData());
@@ -702,8 +657,8 @@ class ClaimCheckFilterTest {
 
     @Test
     void aPartitionLeftOutOfAResponseKeepsItsTurn() {
-        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, bytesOf('M', 200));
-        var limited = newFilter(resolver, store, new FetchLimits(1024L, 1));
+        var envelope = storedEnvelope();
+        var limited = filterLimitedTo(1024L, 1);
         runFetch(limited, fetchOfPartitions(envelope, 0, 1));
         runFetch(limited, fetchOfPartitions(envelope, 2));
 
@@ -716,47 +671,33 @@ class ClaimCheckFilterTest {
     @ParameterizedTest
     @EnumSource(Unrestorable.class)
     void returnsTheBatchesBeforeAnUnrestorableEnvelopeThatIsBeyondTheLimits(Unrestorable unrestorable) {
-        var payload = bytesOf('M', 200);
-        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, payload);
-        var broken = unrestorableEnvelope(unrestorable, payload);
-        var limited = newFilter(resolver, store, new FetchLimits(1024L, 2));
+        var envelope = storedEnvelope();
+        var broken = unrestorableEnvelope(unrestorable, LARGE_VALUE);
+        var limited = filterLimitedTo(1024L, 2);
         var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
-                CompressionType.NONE,
-                new byte[][] { envelope },
-                new byte[][] { envelope },
-                new byte[][] { broken }));
+                CompressionType.NONE, batch(envelope), batch(envelope), batch(broken)));
+        var fromTheBrokenBatch = fetchResponse(ORDERS_TOPIC, oneRecordBatches(2L, 1, broken));
 
         runFetch(limited, fetch);
-
-        var part = firstFetchedPartition(fetch);
-        assertEquals(Errors.NONE.code(), part.errorCode());
-        assertEquals(List.of(0L, 1L), offsets(part));
-
-        var fromTheBrokenBatch = fetchResponse(ORDERS_TOPIC, oneRecordBatches(2L, 1, broken));
         runFetch(limited, fromTheBrokenBatch);
 
-        assertEquals(unrestorable.error.code(), firstFetchedPartition(fromTheBrokenBatch).errorCode());
+        assertServed(firstFetchedPartition(fetch), List.of(0L, 1L));
+        assertFailed(firstFetchedPartition(fromTheBrokenBatch), unrestorable.error);
     }
 
     @ParameterizedTest
     @EnumSource(Unrestorable.class)
     void aPartitionWithAnUnrestorableEnvelopeWithinTheLimitsFailsAndUsesNoneOfTheAllowance(
             Unrestorable unrestorable) {
-        var payload = bytesOf('M', 200);
-        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, payload);
-        var limited = newFilter(resolver, store, new FetchLimits(4096L, 2));
+        var envelope = storedEnvelope();
         var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
-                CompressionType.NONE,
-                new byte[][] { envelope },
-                new byte[][] { unrestorableEnvelope(unrestorable, payload) }));
-        fetch.responses().add(topicFetch(ORDERS_TOPIC, Uuid.ZERO_UUID, 1, oneRecordBatches(0L, 3, envelope)));
+                CompressionType.NONE, batch(envelope), batch(unrestorableEnvelope(unrestorable, LARGE_VALUE))));
+        addPartition(fetch, oneRecordBatches(0L, 3, envelope));
 
-        runFetch(limited, fetch);
+        runFetch(filterLimitedTo(4096L, 2), fetch);
 
-        var failed = fetch.responses().get(0).partitions().getFirst();
-        assertEquals(unrestorable.error.code(), failed.errorCode());
-        assertEquals(0, ((MemoryRecords) failed.records()).sizeInBytes());
-        assertEquals(List.of(0L, 1L), offsets(fetch.responses().get(1).partitions().getFirst()));
+        assertFailed(firstPartitionOfTopic(fetch, 0), unrestorable.error);
+        assertServed(firstPartitionOfTopic(fetch, 1), List.of(0L, 1L));
     }
 
     private enum Unrestorable {
@@ -786,85 +727,67 @@ class ClaimCheckFilterTest {
 
     @Test
     void cutsBeforeABatchWhoseEnvelopesExceedTheRecordLimitEvenWhenOneOfThemIsMalformed() {
-        var payload = bytesOf('M', 200);
-        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, payload);
-        var malformed = unrestorableEnvelope(Unrestorable.MALFORMED, payload);
-        var limited = newFilter(resolver, store, new FetchLimits(1024L, 2));
+        var envelope = storedEnvelope();
+        var malformed = unrestorableEnvelope(Unrestorable.MALFORMED, LARGE_VALUE);
         var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
-                CompressionType.NONE,
-                new byte[][] { envelope },
-                new byte[][] { malformed, envelope }));
+                CompressionType.NONE, batch(envelope), batch(malformed, envelope)));
 
-        runFetch(limited, fetch);
+        runFetch(filterLimitedTo(1024L, 2), fetch);
 
-        var part = firstFetchedPartition(fetch);
-        assertEquals(Errors.NONE.code(), part.errorCode());
-        assertEquals(List.of(0L), offsets(part));
+        assertServed(firstFetchedPartition(fetch), List.of(0L));
     }
 
     @ParameterizedTest
     @ValueSource(longs = { MAX_VALUE_BYTES + 1, Long.MAX_VALUE })
     void cutsBeforeABatchWhoseDeclaredSizesExceedTheByteLimitEvenWhenTheyExceedMaxValueBytes(long declaredSize) {
-        var payload = bytesOf('M', 200);
-        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, payload);
-        var oversized = codec.encode(
-                new ClaimCheckEnvelope(declaredSize, ClaimCheckSupport.sha256(payload), ORDERS_STORAGE_ID));
-        var limited = newFilter(resolver, store, new FetchLimits(300L, 500));
+        var envelope = storedEnvelope();
+        var oversized = envelopeDeclaring(declaredSize);
         var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
-                CompressionType.NONE,
-                new byte[][] { envelope },
-                new byte[][] { oversized, oversized }));
+                CompressionType.NONE, batch(envelope), batch(oversized, oversized)));
 
-        runFetch(limited, fetch);
+        runFetch(filterLimitedTo(300L, 500), fetch);
 
-        var part = firstFetchedPartition(fetch);
-        assertEquals(Errors.NONE.code(), part.errorCode());
-        assertEquals(List.of(0L), offsets(part));
+        assertServed(firstFetchedPartition(fetch), List.of(0L));
     }
 
     @Test
     void aFailedTopicIdLookupFailsItsPartitionOnlyOnceItsBatchIsWithinTheLimits() {
-        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, bytesOf('M', 200));
-        var limited = newFilter(resolver, store, new FetchLimits(1024L, 1));
+        var envelope = storedEnvelope();
+        var limited = filterLimitedTo(1024L, 1);
         var knownId = Uuid.randomUuid();
         var unknownId = Uuid.randomUuid();
         var both = fetchResponse("", knownId, 0, singleRecord(envelope));
         both.responses().add(topicFetch("", unknownId, 0, singleRecord(envelope)));
+        var next = fetchResponse("", unknownId, 0, singleRecord(envelope));
 
         runFetchByTopicId(limited, both, knownId, unknownId);
-
-        var passedOver = both.responses().get(1).partitions().getFirst();
-        assertEquals(Errors.NONE.code(), passedOver.errorCode());
-        assertEquals(0, ((MemoryRecords) passedOver.records()).sizeInBytes());
-
-        var next = fetchResponse("", unknownId, 0, singleRecord(envelope));
         runFetchByTopicId(limited, next, knownId, unknownId);
 
-        assertEquals(Errors.UNKNOWN_SERVER_ERROR.code(), firstFetchedPartition(next).errorCode());
+        assertServed(firstPartitionOfTopic(both, 1), List.of());
+        assertFailed(firstFetchedPartition(next), Errors.UNKNOWN_SERVER_ERROR);
     }
 
     @Test
     void anAdmittedMalformedEnvelopeIsReportedAheadOfAFailedTopicIdLookup() {
-        var malformed = unrestorableEnvelope(Unrestorable.MALFORMED, bytesOf('M', 200));
+        var malformed = unrestorableEnvelope(Unrestorable.MALFORMED, LARGE_VALUE);
         var unknownId = Uuid.randomUuid();
         var fetch = fetchResponse("", unknownId, 0, singleRecord(malformed));
 
         runFetchByTopicId(filter, fetch, Uuid.randomUuid(), unknownId);
 
-        assertEquals(Errors.CORRUPT_MESSAGE.code(), firstFetchedPartition(fetch).errorCode());
+        assertFailed(firstFetchedPartition(fetch), Errors.CORRUPT_MESSAGE);
     }
 
     @Test
     void anAdmittedMalformedEnvelopeIsReportedAheadOfAnEarlierUnknownStorageId() {
-        var payload = bytesOf('M', 200);
         var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
                 CompressionType.NONE,
-                new byte[][] { unrestorableEnvelope(Unrestorable.UNKNOWN_STORAGE_ID, payload) },
-                new byte[][] { unrestorableEnvelope(Unrestorable.MALFORMED, payload) }));
+                batch(unrestorableEnvelope(Unrestorable.UNKNOWN_STORAGE_ID, LARGE_VALUE)),
+                batch(unrestorableEnvelope(Unrestorable.MALFORMED, LARGE_VALUE))));
 
         runFetch(filter, fetch);
 
-        assertEquals(Errors.CORRUPT_MESSAGE.code(), firstFetchedPartition(fetch).errorCode());
+        assertFailed(firstFetchedPartition(fetch), Errors.CORRUPT_MESSAGE);
     }
 
     private ClaimCheckFilter newFilter(StorageResolver customResolver, ObjectStore customStore) {
@@ -875,6 +798,69 @@ class ClaimCheckFilterTest {
             StorageResolver customResolver, ObjectStore customStore, FetchLimits limits) {
         return new ClaimCheckFilter(
                 customResolver, customStore, codec, DEFAULT_THRESHOLD, MAX_VALUE_BYTES, limits, null);
+    }
+
+    private ClaimCheckFilter filterLimitedTo(long maxBytes, int maxRecords) {
+        return newFilter(resolver, store, new FetchLimits(maxBytes, maxRecords));
+    }
+
+    private byte[] storedEnvelope() {
+        return offloadAndGetEnvelope(ORDERS_TOPIC, LARGE_VALUE);
+    }
+
+    private byte[] envelopeDeclaring(long originalSize) {
+        return codec.encode(new ClaimCheckEnvelope(
+                originalSize, ClaimCheckSupport.sha256(LARGE_VALUE), ORDERS_STORAGE_ID));
+    }
+
+    private static byte[][] batch(byte[]... values) {
+        return values;
+    }
+
+    private static void leaveMorePartitionsWaitingThanAreRemembered(ClaimCheckFilter limited, byte[] envelope) {
+        runFetch(limited, fetchOfPartitions(envelope, IntStream.rangeClosed(0, 1001).toArray()));
+    }
+
+    private static FetchResponseData fetchTwoPartitions(ClaimCheckFilter limited, byte[] envelope) {
+        var fetch = twoPartitionFetch(envelope);
+        runFetch(limited, fetch);
+        return fetch;
+    }
+
+    private static void addPartition(FetchResponseData fetch, MemoryRecords records) {
+        fetch.responses().add(topicFetch(ORDERS_TOPIC, Uuid.ZERO_UUID, 1, records));
+    }
+
+    private static FetchResponseData.PartitionData firstPartitionOfTopic(FetchResponseData fetch, int topic) {
+        return fetch.responses().get(topic).partitions().getFirst();
+    }
+
+    private static void assertServed(FetchResponseData.PartitionData partition, List<Long> expectedOffsets) {
+        assertEquals(Errors.NONE.code(), partition.errorCode());
+        assertEquals(expectedOffsets, offsets(partition));
+    }
+
+    private static void assertFailed(FetchResponseData.PartitionData partition, Errors expected) {
+        assertEquals(expected.code(), partition.errorCode());
+        assertEquals(0, ((MemoryRecords) partition.records()).sizeInBytes());
+    }
+
+    private static void assertEveryValueRestored(FetchResponseData.PartitionData partition) {
+        collectRecords((MemoryRecords) partition.records())
+                .forEach(record -> assertArrayEquals(LARGE_VALUE, toBytes(record.value())));
+    }
+
+    private static void assertOneBatchCompressedWith(
+            CompressionType expected, FetchResponseData.PartitionData partition) {
+        var batches = collectBatches((MemoryRecords) partition.records());
+        assertEquals(1, batches.size());
+        assertEquals(expected, batches.getFirst().compressionType());
+    }
+
+    private static void assertEndsWithAControlBatch(int batchCount, FetchResponseData.PartitionData partition) {
+        var batches = collectBatches((MemoryRecords) partition.records());
+        assertEquals(batchCount, batches.size());
+        assertTrue(batches.getLast().isControlBatch());
     }
 
     private static List<Long> offsets(FetchResponseData.PartitionData partition) {
