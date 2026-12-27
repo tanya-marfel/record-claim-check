@@ -121,10 +121,11 @@ tasks.assemble {
 }
 
 val kindE2eTag = "kind-e2e"
+val proxyImageTag = "proxy-image"
 
 tasks.named<Test>("test") {
     useJUnitPlatform {
-        excludeTags(kindE2eTag)
+        excludeTags(kindE2eTag, proxyImageTag)
     }
     dependsOn(assemblePluginDirectory, pluginZip)
     val jvmOptionVariables = setOf("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS")
@@ -155,6 +156,24 @@ tasks.register<Test>("e2eKind") {
     systemProperty("claimcheck.e2e.context", "kind-" + kindClusterName.get())
     systemProperty("jdk.net.hosts.file", layout.projectDirectory.file("deploy/kind/e2e.hosts").asFile.path)
     inputs.dir("deploy/kind").withPropertyName("kindManifests").withPathSensitivity(PathSensitivity.RELATIVE)
+    outputs.upToDateWhen { false }
+    testLogging {
+        events("passed", "failed")
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
+}
+
+tasks.register<Test>("e2eImage") {
+    group = "verification"
+    description = "Builds the proxy image and runs it in containers with Kafka and LocalStack. Needs Docker. Not part of check."
+    dependsOn(assemblePluginDirectory)
+    testClassesDirs = sourceSets["test"].output.classesDirs
+    classpath = sourceSets["test"].runtimeClasspath
+    useJUnitPlatform {
+        includeTags(proxyImageTag)
+    }
+    systemProperty("claimcheck.pluginDirectory", pluginDirectory.get().asFile.path)
+    systemProperty("claimcheck.deployDirectory", layout.projectDirectory.dir("deploy").asFile.path)
     outputs.upToDateWhen { false }
     testLogging {
         events("passed", "failed")

@@ -1,0 +1,28 @@
+clusterDefinitions:
+  - name: kafka
+    bootstrapServers: kafka:9092
+virtualClusters:
+  - name: claim-check
+    target:
+      cluster: kafka
+    gateways:
+      - name: plaintext
+        portIdentifiesNode:
+          bootstrapAddress: 0.0.0.0:9192
+          advertisedBrokerAddressPattern: claim-check-proxy
+    logNetwork: false
+    logFrames: false
+filterDefinitions:
+  - name: claim-check
+    type: ClaimCheck
+    config:
+      mappingSource: FileMappingSource
+      mappingSourceConfig:
+        path: /etc/claim-check/mappings.yaml
+      objectStore: S3ObjectStore
+      objectStoreConfig: ${objectStoreConfig}
+      topicOwnership:
+        - namespace: team-orders
+          topics: ["orders.*"]
+defaultFilters:
+  - claim-check

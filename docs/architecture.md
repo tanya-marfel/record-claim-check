@@ -296,7 +296,9 @@ The plugin reaches the proxy as one directory, `classpath-plugins/claim-check/`,
 libraries the proxy does not supply. Every plugin shares the proxy's classpath, so a library the proxy already brings is
 left out, and the Netty modules the AWS client needs beyond what the proxy supplies are bundled at the proxy's Netty
 version ([ADR 0011](adr/0011-plugin-distribution-layout.md)). `./gradlew pluginZip` builds it and
-`PluginDistributionTest` checks it. `deploy/docker` layers it onto the Kroxylicious 0.25.0 proxy image. In the kind
+`PluginDistributionTest` checks it. `deploy/docker` layers it onto the Kroxylicious 0.25.0 proxy image.
+`./gradlew e2eImage` builds that image and checks that the AWS SDK in it loads `ProxyIdentityTransportGuard`
+([deploy/README.md](../deploy/README.md#check-the-plaintext-guard-in-the-image)). In the kind
 environment in `deploy/kind`, `./gradlew e2eKind` drives that real proxy with Java producers and consumers: round trips,
 the threshold boundary, an unavailable store, a missing or altered object, untrusted references, and a mapping reload
 ([deploy/README.md](../deploy/README.md)). The task is not part of `check`. The cost of first use and of shutdown under

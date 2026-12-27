@@ -93,7 +93,7 @@ file read by `FileMappingSource`, or a separate optional module implementing
 | `io.kroxylicious:kroxylicious-integration-test-support` | `0.25.0` (BOM)                                    | `testImplementation`                                                         | In-VM Kroxylicious proxy and real Kafka producer/consumer integration tests (also brings in Netty, AssertJ, Awaitility, and Testcontainers)                                    |
 | `io.kroxylicious:kroxylicious-runtime`                  | `0.25.0` (BOM)                                    | `testRuntimeOnly` (and transitive test compile via integration test support) | Runs real Kroxylicious plugin discovery (`ServiceBasedPluginFactoryRegistry`, `NettyFilterContext`, `ConfigParser`) and YAML parsing during tests                              |
 | `org.apache.kafka:kafka_2.13`                           | `4.3.1`                                           | `testRuntimeOnly`                                                            | Provides the in-VM KRaft Kafka broker for `InVMKafkaCluster` integration tests (`ClaimCheckFilterIntegrationTest`) without Docker                                              |
-| `org.testcontainers:testcontainers`                     | `2.0.5` (transitive via integration test support) | `testImplementation`                                                         | Runs the disposable LocalStack container (`localstack/localstack:4.9`) behind `S3StoreIntegrationTest`; the core module is used directly, with no LocalStack module dependency |
+| `org.testcontainers:testcontainers`                     | `2.0.5` (transitive via integration test support) | `testImplementation`                                                         | Runs the disposable LocalStack container (`localstack/localstack:4.9`) behind `S3StoreIntegrationTest`, and builds and runs the containers of `e2eImage`; the core module is used directly, with no LocalStack module dependency |
 
 Tests must remain deterministic and must never require production AWS credentials or a personal AWS account.
 
@@ -103,6 +103,10 @@ Tests must remain deterministic and must never require production AWS credential
   AWS settings cannot change a result.
 - **LocalStack:** `S3StoreIntegrationTest` targets a disposable LocalStack container with static test credentials and is
   skipped when no Docker daemon is reachable, so `./gradlew check` passes with or without Docker.
+- **Proxy image:** The classes tagged `proxy-image` run the packaged proxy image with `apache/kafka:4.3.1` and
+  `localstack/localstack:4.9` containers on an internal Docker network, which has no route out. The Kafka clients are the
+  console tools in the broker's container. `check` leaves these classes out; `./gradlew e2eImage` runs only them, needs a
+  reachable Docker daemon, and fails without one. CI runs it in its own job.
 - **Deploy scripts:** `DeployScriptsTest` runs the scripts under `deploy/` (the overlap check, `up.sh`, `smoke.sh`, and
   `measure-first-use.sh`) against stand-in `docker`, `kind`, `kubectl`, and Kafka commands, so it needs neither Docker
   nor a cluster, only `sh`, `unzip`, `join`, `sed`, `awk`, and `perl`. The longer stand-ins are shell scripts under
