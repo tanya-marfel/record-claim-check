@@ -607,6 +607,24 @@ class ClaimCheckFilterTest {
     }
 
     @Test
+    void returnsTheBatchesBeforeItsFirstEnvelopeForAPartitionThatGetsNoneOfTheAllowance() {
+        var envelope = storedEnvelope();
+        var ordinary = bytesOf('S', 10);
+        var records = recordBatches(
+                CompressionType.NONE, batch(ordinary), batch(ordinary, ordinary), batch(envelope), batch(ordinary));
+        var ordinaryBatches = collectBatches(records).subList(0, 2);
+        var fetch = fetchResponse(ORDERS_TOPIC, singleRecord(envelope));
+        addPartition(fetch, records);
+
+        runFetch(filterLimitedTo(1024L, 1), fetch);
+
+        var cut = firstPartitionOfTopic(fetch, 1);
+        assertServed(cut, List.of(0L, 1L, 2L));
+        assertEquals(ordinaryBatches, collectBatches((MemoryRecords) cut.records()));
+        assertEquals(1, store.getCount());
+    }
+
+    @Test
     void cutsAControlBatchThatFollowsTheCut() {
         var envelope = storedEnvelope();
         var cut = fetchResponse(ORDERS_TOPIC, buildTransactionalMultiBatch(envelope, envelope));
