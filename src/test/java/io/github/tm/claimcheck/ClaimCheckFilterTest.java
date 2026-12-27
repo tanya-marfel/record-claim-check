@@ -16,11 +16,13 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.CompletionStage;
 import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -516,33 +518,26 @@ class ClaimCheckFilterTest {
         assertEquals(500, collectRecords((MemoryRecords) firstFetchedPartition(fetch).records()).size());
     }
 
-    @Test
-    void restoresEveryBatchThatFitsExactlyWithinTheLimits() {
-        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, bytesOf('M', 200));
-        var limited = newFilter(resolver, store, new FetchLimits(600L, 3));
-        var fetch = fetchResponse(ORDERS_TOPIC, oneRecordBatches(0L, 3, envelope));
-
-        runFetch(limited, fetch);
-
-        assertEquals(List.of(0L, 1L, 2L), offsets(firstFetchedPartition(fetch)));
-        assertEquals(3, store.getCount());
-    }
-
-    @Test
-    void cutsAPartitionBeforeTheFirstBatchThatExceedsTheByteLimit() {
+    @ParameterizedTest(name = "limits of {0} bytes and {1} records restore {2} of 3 batches")
+    @CsvSource({
+            "600, 3, 3",
+            "599, 500, 2",
+            "600, 2, 2"
+    })
+    void cutsAPartitionBeforeTheFirstBatchThatDoesNotFitWithinTheLimits(long maxBytes, int maxRecords, int restored) {
         var payload = bytesOf('M', 200);
         var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, payload);
-        var limited = newFilter(resolver, store, new FetchLimits(599L, 500));
+        var limited = newFilter(resolver, store, new FetchLimits(maxBytes, maxRecords));
         var fetch = fetchResponse(ORDERS_TOPIC, oneRecordBatches(0L, 3, envelope));
 
         runFetch(limited, fetch);
 
         var part = firstFetchedPartition(fetch);
         assertEquals(Errors.NONE.code(), part.errorCode());
-        assertEquals(List.of(0L, 1L), offsets(part));
+        assertEquals(LongStream.range(0, restored).boxed().toList(), offsets(part));
         collectRecords((MemoryRecords) part.records())
                 .forEach(record -> assertArrayEquals(payload, toBytes(record.value())));
-        assertEquals(2, store.getCount());
+        assertEquals(restored, store.getCount());
     }
 
     @Test
@@ -658,12 +653,15 @@ class ClaimCheckFilterTest {
         assertArrayEquals(payload, toBytes(collectRecords((MemoryRecords) served.records()).getFirst().value()));
     }
 
-    @Test
-    void partitionsNoLongerFetchedDoNotKeepTheirTurnsWithoutLimit() {
+    @ParameterizedTest(name = "intervening response has envelopes: {0}")
+    @ValueSource(booleans = { true, false })
+    void partitionsNoLongerFetchedDoNotKeepTheirTurnsWithoutLimit(boolean interveningResponseHasEnvelopes) {
         var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, bytesOf('M', 200));
         var limited = newFilter(resolver, store, new FetchLimits(1024L, 1));
         runFetch(limited, fetchOfPartitions(envelope, IntStream.rangeClosed(0, 1001).toArray()));
-        runFetch(limited, fetchOfPartitions(envelope, 5000));
+        runFetch(limited, interveningResponseHasEnvelopes
+                ? fetchOfPartitions(envelope, 5000)
+                : new FetchResponseData());
 
         var afterChurn = fetchOfPartitions(envelope, 6000, 1001);
         runFetch(limited, afterChurn);
@@ -682,19 +680,6 @@ class ClaimCheckFilterTest {
         runFetch(limited, returned);
 
         assertEquals(List.of(0, 1), restoredPerPartition(returned));
-    }
-
-    @Test
-    void aResponseWithoutEnvelopesAlsoForgetsPartitionsNoLongerFetched() {
-        var envelope = offloadAndGetEnvelope(ORDERS_TOPIC, bytesOf('M', 200));
-        var limited = newFilter(resolver, store, new FetchLimits(1024L, 1));
-        runFetch(limited, fetchOfPartitions(envelope, IntStream.rangeClosed(0, 1001).toArray()));
-        runFetch(limited, new FetchResponseData());
-
-        var afterChurn = fetchOfPartitions(envelope, 6000, 1001);
-        runFetch(limited, afterChurn);
-
-        assertEquals(List.of(1, 0), restoredPerPartition(afterChurn));
     }
 
     @ParameterizedTest

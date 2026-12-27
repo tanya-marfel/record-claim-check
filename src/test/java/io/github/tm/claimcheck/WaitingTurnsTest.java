@@ -10,10 +10,15 @@ package io.github.tm.claimcheck;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.params.provider.Arguments.argumentSet;
 
 class WaitingTurnsTest {
 
@@ -36,41 +41,33 @@ class WaitingTurnsTest {
         assertEquals(List.of("a", "b"), inTurn("a", "b"));
     }
 
-    @Test
-    void forgetsThePartitionsAbsentLongestBeyondTheLimit() {
-        turns.startWaiting("a");
-        turns.startWaiting("b");
-        turns.startWaiting("c");
-
-        turns.noteResponse(Set.of("b", "c"));
-        turns.noteResponse(Set.of("c"));
-        turns.noteResponse(Set.of());
-
-        assertEquals(List.of("b", "c", "a"), inTurn("a", "b", "c"));
+    static Stream<Arguments> absences() {
+        return Stream.of(
+                argumentSet("forgets the partitions absent longest",
+                        List.of(Set.of("b", "c"), Set.of("c"), Set.of()),
+                        List.of("a", "b", "c"),
+                        List.of("b", "c", "a")),
+                argumentSet("among partitions absent equally long, forgets the latest in line",
+                        List.of(Set.of()),
+                        List.of("c", "b", "a"),
+                        List.of("a", "b", "c")),
+                argumentSet("a partition that returns no longer counts as absent",
+                        List.of(Set.of("b", "c"), Set.of("a", "c"), Set.of("a")),
+                        List.of("c", "b", "a"),
+                        List.of("a", "b", "c")));
     }
 
-    @Test
-    void amongPartitionsAbsentEquallyLongForgetsTheLatestInLine() {
+    @ParameterizedTest
+    @MethodSource("absences")
+    void keepsTheTurnsOfNoMoreAbsentPartitionsThanTheLimit(
+            List<Set<String>> responses, List<String> offered, List<String> expected) {
         turns.startWaiting("a");
         turns.startWaiting("b");
         turns.startWaiting("c");
 
-        turns.noteResponse(Set.of());
+        responses.forEach(turns::noteResponse);
 
-        assertEquals(List.of("a", "b", "c"), inTurn("c", "b", "a"));
-    }
-
-    @Test
-    void aPartitionThatReturnsNoLongerCountsAsAbsent() {
-        turns.startWaiting("a");
-        turns.startWaiting("b");
-        turns.startWaiting("c");
-
-        turns.noteResponse(Set.of("b", "c"));
-        turns.noteResponse(Set.of("a", "c"));
-        turns.noteResponse(Set.of("a"));
-
-        assertEquals(List.of("a", "b", "c"), inTurn("c", "b", "a"));
+        assertEquals(expected, turns.longestWaitingFirst(offered, Function.identity()));
     }
 
     private List<String> inTurn(String... partitions) {
