@@ -173,9 +173,6 @@ final class ClaimCheckSupport {
     }
 
     private static Boolean getIfCompletedNormally(CompletionStage<Boolean> stage) {
-        if (!(stage instanceof CompletableFuture<?>)) {
-            return null;
-        }
         var future = stage.toCompletableFuture();
         if (!future.isDone() || future.isCompletedExceptionally()) {
             return null;

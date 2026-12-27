@@ -17,6 +17,7 @@ import java.util.Collection;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -56,6 +57,7 @@ import io.kroxylicious.kafka.transform.BatchAwareMemoryRecordsBuilder;
 import io.kroxylicious.proxy.filter.FilterContext;
 import io.kroxylicious.proxy.filter.RequestFilterResult;
 import io.kroxylicious.proxy.filter.ResponseFilterResult;
+import io.kroxylicious.proxy.filter.metadata.TopicNameMapping;
 import io.kroxylicious.proxy.filter.metadata.TopicNameMappingException;
 import io.kroxylicious.proxy.internal.filter.RequestFilterResultBuilderImpl;
 import io.kroxylicious.testing.filter.context.MockFilterContext;
@@ -946,6 +948,64 @@ class ClaimCheckFilterTest {
                 CompressionType.NONE,
                 batch(storedEnvelope()),
                 batch(unrestorableEnvelope(Unrestorable.MALFORMED, LARGE_VALUE)));
+    }
+
+    @ParameterizedTest(name = "lookups answered with a CompletableFuture: {0}")
+    @ValueSource(booleans = { true, false })
+    void failsEveryPartitionAcrossThousandsOfLookupRounds(boolean completableFuture) {
+        var unknownStorage = unrestorableEnvelope(Unrestorable.UNKNOWN_STORAGE_ID, LARGE_VALUE);
+        var fetch = fetchOfTopicIds(20_000, unknownStorage);
+        var limited = filterLimitedTo(1024L, 1);
+
+        assertTimeoutPreemptively(Duration.ofSeconds(30),
+                () -> fetchNamingEveryTopicAtOnce(limited, fetch, completableFuture));
+
+        fetch.responses().forEach(topic ->
+                assertFailed(topic.partitions().getFirst(), Errors.UNKNOWN_SERVER_ERROR));
+    }
+
+    private static FetchResponseData fetchOfTopicIds(int topics, byte[] value) {
+        var response = new FetchResponseData();
+        for (int i = 0; i < topics; i++) {
+            response.responses().add(topicFetch("", Uuid.randomUuid(), 0, singleRecord(value)));
+        }
+        return response;
+    }
+
+    private static void fetchNamingEveryTopicAtOnce(
+            ClaimCheckFilter targetFilter, FetchResponseData response, boolean completableFuture) {
+        var header = new ResponseHeaderData().setCorrelationId(6);
+        var context = answeringTopicNames(MockFilterContext.builder(header, response).build(), topicIds -> {
+            var named = CompletableFuture.<TopicNameMapping>completedFuture(new NamedTopics(
+                    topicIds.stream().collect(Collectors.toMap(id -> id, id -> ORDERS_TOPIC))));
+            return completableFuture ? named : asPlainStage(named);
+        });
+        targetFilter.onFetchResponse((short) 13, header, response, context).toCompletableFuture().join();
+    }
+
+    private static Object asPlainStage(CompletionStage<?> stage) {
+        return Proxy.newProxyInstance(
+                CompletionStage.class.getClassLoader(),
+                new Class<?>[] { CompletionStage.class },
+                (proxy, method, args) -> {
+                    var result = method.invoke(stage, args);
+                    return result instanceof CompletionStage<?> next && !method.getName().equals("toCompletableFuture")
+                            ? asPlainStage(next)
+                            : result;
+                });
+    }
+
+    private record NamedTopics(Map<Uuid, String> topicNames) implements TopicNameMapping {
+
+        @Override
+        public boolean anyFailures() {
+            return false;
+        }
+
+        @Override
+        public Map<Uuid, TopicNameMappingException> failures() {
+            return Map.of();
+        }
     }
 
     private record FetchAwaitingTopicNames(Set<Uuid> askedFor, CompletionStage<ResponseFilterResult> result) {
