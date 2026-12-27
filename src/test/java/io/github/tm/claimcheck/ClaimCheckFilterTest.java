@@ -20,6 +20,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 
@@ -866,7 +868,58 @@ class ClaimCheckFilterTest {
     }
 
     @Test
-    void asksForTheNameWhenAnEarlierFailureCouldPutTheMalformedEnvelopeBeyondTheLimits() {
+    void leavesOutTheNameOfAPartitionWhenTheEarlierOneCanOnlyEverTakeItsFirstBatch() {
+        var envelope = storedEnvelope();
+        var earlierTopicId = Uuid.randomUuid();
+        var laterTopicId = Uuid.randomUuid();
+        var fetch = fetchResponse("", earlierTopicId, 0, recordBatches(
+                CompressionType.NONE, batch(envelope, envelope), batch(envelope, envelope, envelope, envelope)));
+        fetch.responses().add(topicFetch("", laterTopicId, 0, restorableThenMalformedBatch()));
+
+        var pending = fetchWhileTopicNamesNeverArrive(filterLimitedTo(4096L, 5), fetch);
+
+        assertEquals(Set.of(earlierTopicId), pending.askedFor());
+    }
+
+    @Test
+    void neverLooksUpAPartitionThatCannotDownloadWhateverHappensToTheEarlierOne() {
+        var envelope = storedEnvelope();
+        var earlierTopicId = Uuid.randomUuid();
+        var laterTopicId = Uuid.randomUuid();
+        var fetch = fetchResponse("", earlierTopicId, 0, recordBatches(
+                CompressionType.NONE, batch(envelope, envelope)));
+        fetch.responses().add(topicFetch("", laterTopicId, 0, restorableThenMalformedBatch()));
+
+        var lookups = fetchAnsweringTopicNames(filterLimitedTo(1024L, 2), fetch, Set.of(earlierTopicId));
+
+        assertEquals(List.of(Set.of(earlierTopicId)), lookups);
+        assertFailed(firstPartitionOfTopic(fetch, 1), Errors.CORRUPT_MESSAGE);
+    }
+
+    @ParameterizedTest
+    @EnumSource(EarlierFailure.class)
+    void looksUpTheNameOfAPartitionThatAnEarlierFailureLetsIn(EarlierFailure failure) {
+        var envelope = storedEnvelope();
+        var earlierTopicId = Uuid.randomUuid();
+        var laterTopicId = Uuid.randomUuid();
+        var earlierValue = failure == EarlierFailure.UNKNOWN_STORAGE_ID
+                ? unrestorableEnvelope(Unrestorable.UNKNOWN_STORAGE_ID, LARGE_VALUE)
+                : envelope;
+        var unresolvable = failure == EarlierFailure.FAILED_LOOKUP
+                ? Set.of(earlierTopicId)
+                : Set.<Uuid>of();
+        var fetch = fetchResponse("", earlierTopicId, 0, singleRecord(earlierValue));
+        fetch.responses().add(topicFetch("", laterTopicId, 0, singleRecord(envelope)));
+
+        var lookups = fetchAnsweringTopicNames(filterLimitedTo(1024L, 1), fetch, unresolvable);
+
+        assertEquals(List.of(Set.of(earlierTopicId), Set.of(laterTopicId)), lookups);
+        assertFailed(firstPartitionOfTopic(fetch, 0), Errors.UNKNOWN_SERVER_ERROR);
+        assertServed(firstPartitionOfTopic(fetch, 1), List.of(0L));
+    }
+
+    @Test
+    void looksUpTheNameOfAPartitionThatAnEarlierFailureMovesBeforeItsMalformedEnvelope() {
         var envelope = storedEnvelope();
         var firstTopicId = Uuid.randomUuid();
         var secondTopicId = Uuid.randomUuid();
@@ -877,9 +930,15 @@ class ClaimCheckFilterTest {
                 CompressionType.NONE, batch(envelope), batch(envelope, envelope, envelope))));
         fetch.responses().add(topicFetch("", thirdTopicId, 0, restorableThenMalformedBatch()));
 
-        var pending = fetchWhileTopicNamesNeverArrive(filterLimitedTo(4096L, 5), fetch);
+        var lookups = fetchAnsweringTopicNames(filterLimitedTo(4096L, 5), fetch, Set.of(firstTopicId));
 
-        assertEquals(Set.of(firstTopicId, secondTopicId, thirdTopicId), pending.askedFor());
+        assertEquals(List.of(Set.of(firstTopicId, secondTopicId), Set.of(thirdTopicId)), lookups);
+        assertServed(firstPartitionOfTopic(fetch, 2), List.of(0L));
+    }
+
+    private enum EarlierFailure {
+        FAILED_LOOKUP,
+        UNKNOWN_STORAGE_ID
     }
 
     private MemoryRecords restorableThenMalformedBatch() {
@@ -897,18 +956,49 @@ class ClaimCheckFilterTest {
         var header = new ResponseHeaderData().setCorrelationId(4);
         var delegate = MockFilterContext.builder(header, response).build();
         var askedFor = new HashSet<Uuid>();
-        var context = (FilterContext) Proxy.newProxyInstance(
+        var context = answeringTopicNames(delegate, topicIds -> {
+            askedFor.addAll(topicIds);
+            return new CompletableFuture<>();
+        });
+        return new FetchAwaitingTopicNames(
+                askedFor, targetFilter.onFetchResponse((short) 13, header, response, context));
+    }
+
+    private static List<Set<Uuid>> fetchAnsweringTopicNames(
+            ClaimCheckFilter targetFilter, FetchResponseData response, Set<Uuid> unresolvable) {
+        var header = new ResponseHeaderData().setCorrelationId(5);
+        var builder = MockFilterContext.builder(header, response);
+        for (var topic : response.responses()) {
+            if (unresolvable.contains(topic.topicId())) {
+                builder.withTopicNameError(
+                        topic.topicId(), new TopicNameMappingException(Errors.UNKNOWN_TOPIC_ID, "unknown"));
+            } else {
+                builder.withTopicName(topic.topicId(), ORDERS_TOPIC);
+            }
+        }
+        var delegate = builder.build();
+        var lookups = new ArrayList<Set<Uuid>>();
+        var context = answeringTopicNames(delegate, topicIds -> {
+            lookups.add(topicIds);
+            return delegate.topicNames(topicIds);
+        });
+        targetFilter.onFetchResponse((short) 13, header, response, context).toCompletableFuture().join();
+        return lookups;
+    }
+
+    private static FilterContext answeringTopicNames(
+            FilterContext delegate, Function<Set<Uuid>, Object> answer) {
+        return (FilterContext) Proxy.newProxyInstance(
                 FilterContext.class.getClassLoader(),
                 new Class<?>[] { FilterContext.class },
                 (proxy, method, args) -> {
                     if (method.getName().equals("topicNames")) {
-                        ((Collection<?>) args[0]).forEach(id -> askedFor.add((Uuid) id));
-                        return new CompletableFuture<>();
+                        return answer.apply(((Collection<?>) args[0]).stream()
+                                .map(Uuid.class::cast)
+                                .collect(Collectors.toSet()));
                     }
                     return method.invoke(delegate, args);
                 });
-        return new FetchAwaitingTopicNames(
-                askedFor, targetFilter.onFetchResponse((short) 13, header, response, context));
     }
 
     private ClaimCheckFilter newFilter(StorageResolver customResolver, ObjectStore customStore) {

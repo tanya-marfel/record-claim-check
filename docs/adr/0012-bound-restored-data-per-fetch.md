@@ -33,9 +33,9 @@ envelopes declare, and at most `maxFetchRestoredRecords` (500 by default) values
 - An envelope that cannot be restored, for example a malformed one or one with an unknown storage ID, fails its
   partition only when its batch is within the limits. Otherwise the batches before the cut are returned, and the error
   appears on the fetch that reaches the envelope. The same holds for a topic ID that cannot be resolved.
-- Topic names are looked up only for partitions that may download. A partition is left out if its first envelope is
-  malformed or oversized, or if such an envelope is within the limits even when every partition before it takes all it
-  can. A failed lookup gives allowance back, so what they take is not known before the lookup.
+- Topic names are looked up only for partitions that would download, taking each one that awaits its name to succeed.
+  A failed lookup or an unusable storage ID then gives allowance back. If that lets in further partitions, their names
+  are looked up next, so such a response can need more than one lookup.
 - Every envelope of a batch counts towards the limits, including one that cannot be restored. A declared size counts even
   if it is over `maxValueBytes`; a malformed envelope declares none.
 - A partition that fails before its downloads uses none of the allowance.

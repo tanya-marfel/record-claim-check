@@ -77,10 +77,10 @@ Every produce failure in these steps rejects the whole request: partitions witho
 2. Malformed envelopes or envelopes whose declared `originalSize > maxValueBytes` fail the affected partition with
    `CORRUPT_MESSAGE` before calling `ObjectStore.get`, if their batch is within the fetch limits (step 5).
 3. When Fetch v13+ provides a `topicId` without a topic name, resolve names asynchronously via
-   `FilterContext.topicNames(...)` (only for partitions that may download: not for one whose first batch with an envelope
-   holds a malformed or oversized one, or that reaches such an envelope within the fetch limits even when every partition
-   before it takes all it can; a failed lookup fails the partition with `UNKNOWN_SERVER_ERROR` once a batch of it is
-   within the limits, and a malformed or oversized envelope within them takes precedence).
+   `FilterContext.topicNames(...)` (only for partitions that would download, with another lookup if a failed one or an
+   unusable storage ID frees allowance for further partitions; a failed lookup fails the partition with
+   `UNKNOWN_SERVER_ERROR` once a batch of it is within the fetch limits, and a malformed or oversized envelope within them
+   takes precedence).
 4. Resolve `(topic, storageId)` via `StorageResolver.resolveForFetch(topic, storageId)` (both `active` and `readOnly`
    mappings qualify):
     - `UnknownStorageId` -> partition error `UNKNOWN_SERVER_ERROR` (transient retry on Java consumer).

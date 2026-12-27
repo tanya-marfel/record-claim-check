@@ -100,13 +100,65 @@ final class FetchRestorer {
             return context.forwardResponse(header, response);
         }
         var plans = waitingPartitions.longestWaitingFirst(scanned, PartitionPlan::id);
+        return lookUpTopicNamesThenProcess(header, response, plans, context);
+    }
 
-        var neededTopicIds = collectUnresolvedTopicIds(plans);
-        if (neededTopicIds.isEmpty()) {
-            return processPlans(header, response, plans, TopicNameMapping.EMPTY, context);
+    private CompletionStage<ResponseFilterResult> lookUpTopicNamesThenProcess(
+            ResponseHeaderData header,
+            FetchResponseData response,
+            List<PartitionPlan> plans,
+            FilterContext context
+    ) {
+        var topicIds = topicIdsToLookUp(plans);
+        if (topicIds.isEmpty()) {
+            return processPlans(header, response, plans, context);
         }
-        return context.topicNames(neededTopicIds)
-                .thenCompose(topicNames -> processPlans(header, response, plans, topicNames, context));
+        return context.topicNames(topicIds).thenCompose(topicNames -> {
+            resolveTopicNames(plans, topicIds, topicNames);
+            return lookUpTopicNamesThenProcess(header, response, plans, context);
+        });
+    }
+
+    /**
+     * The topic IDs of the partitions that would download on what is known so far, taking each
+     * partition that awaits its name to succeed. A name or storage ID that then cannot be used gives
+     * allowance back, which can let in further partitions for the next lookup.
+     */
+    private Set<Uuid> topicIdsToLookUp(List<PartitionPlan> plansInTurnOrder) {
+        var allowance = new FetchAllowance(fetchLimits);
+        var ids = new LinkedHashSet<Uuid>();
+        for (var plan : plansInTurnOrder) {
+            var allowanceWithPlan = new FetchAllowance(allowance);
+            var batches = batchesWithin(plan, allowanceWithPlan);
+            if (batches.isEmpty() || batches.getLast().defect != null) {
+                continue;
+            }
+            if (plan.awaitsTopicName) {
+                ids.add(plan.topicResponse.topicId());
+            } else if (!everyEnvelopeResolves(plan, batches)) {
+                continue;
+            }
+            allowance = allowanceWithPlan;
+        }
+        return ids;
+    }
+
+    private boolean everyEnvelopeResolves(PartitionPlan plan, List<PlannedBatch> batches) {
+        return plan.resolvedTopic != null && batches.stream()
+                .flatMap(batch -> batch.envelopes.stream())
+                .allMatch(ref -> resolver.resolveForFetch(plan.resolvedTopic, ref.envelope().storageId())
+                        instanceof FetchResolution.Found);
+    }
+
+    private static void resolveTopicNames(
+            List<PartitionPlan> plans, Set<Uuid> lookedUp, TopicNameMapping topicNames) {
+        for (var plan : plans) {
+            if (plan.awaitsTopicName && lookedUp.contains(plan.topicResponse.topicId())) {
+                plan.resolvedTopic = ClaimCheckSupport.resolveTopicName(
+                        plan.topicResponse.topic(), plan.topicResponse.topicId(), topicNames);
+                plan.awaitsTopicName = false;
+            }
+        }
     }
 
     private List<PartitionPlan> scanResponse(FetchResponseData response) {
@@ -164,10 +216,8 @@ final class FetchRestorer {
             ResponseHeaderData header,
             FetchResponseData response,
             List<PartitionPlan> plans,
-            TopicNameMapping topicNames,
             FilterContext context
     ) {
-        resolveTopicNames(plans, topicNames);
         var downloadTasks = admitDownloads(plans);
         if (downloadTasks.isEmpty()) {
             applyPlans(plans, context);
@@ -178,13 +228,6 @@ final class FetchRestorer {
                     applyPlans(plans, context);
                     return context.responseFilterResultBuilder().forward(header, response).build();
                 });
-    }
-
-    private void resolveTopicNames(List<PartitionPlan> plans, TopicNameMapping topicNames) {
-        for (var plan : plans) {
-            plan.resolvedTopic = ClaimCheckSupport.resolveTopicName(
-                    plan.topicResponse.topic(), plan.topicResponse.topicId(), topicNames);
-        }
     }
 
     private List<DownloadTask> admitDownloads(List<PartitionPlan> plansInTurnOrder) {
@@ -375,38 +418,6 @@ final class FetchRestorer {
         return Errors.UNKNOWN_SERVER_ERROR;
     }
 
-    /**
-     * The topic IDs of the partitions that may download. A lookup that fails gives allowance back, so
-     * what earlier partitions take is not known yet. A partition is left out only if it cannot
-     * download even when each of them takes all it can.
-     */
-    private Set<Uuid> collectUnresolvedTopicIds(List<PartitionPlan> plansInTurnOrder) {
-        var mostTakenBefore = new FetchAllowance(fetchLimits);
-        var ids = new LinkedHashSet<Uuid>();
-        for (var plan : plansInTurnOrder) {
-            if (neverDownloads(plan, mostTakenBefore)) {
-                continue;
-            }
-            for (var batch : plan.batches.values()) {
-                if (batch.defect == null) {
-                    mostTakenBefore.take(batch.declaredBytes, batch.envelopeCount);
-                }
-            }
-            if (ClaimCheckSupport.needsTopicNameLookup(plan.topicResponse.topic(), plan.topicResponse.topicId())) {
-                ids.add(plan.topicResponse.topicId());
-            }
-        }
-        return ids;
-    }
-
-    private static boolean neverDownloads(PartitionPlan plan, FetchAllowance mostTakenBefore) {
-        if (plan.startsWithADefect()) {
-            return true;
-        }
-        var admitted = batchesWithin(plan, new FetchAllowance(mostTakenBefore));
-        return !admitted.isEmpty() && admitted.getLast().defect != null;
-    }
-
     private record EnvelopeRef(int recordIndex, ClaimCheckEnvelope envelope) {
     }
 
@@ -471,6 +482,7 @@ final class FetchRestorer {
         final SequencedMap<Long, PlannedBatch> batches = new LinkedHashMap<>();
         final Map<Integer, byte[]> restoredValues = new HashMap<>();
         String resolvedTopic;
+        boolean awaitsTopicName;
         Errors error;
         long restoredBytesTotal;
         Long cutOffset;
@@ -484,6 +496,10 @@ final class FetchRestorer {
             this.topicResponse = topicResponse;
             this.partitionData = partitionData;
             this.memoryRecords = memoryRecords;
+            this.awaitsTopicName = ClaimCheckSupport.needsTopicNameLookup(
+                    topicResponse.topic(), topicResponse.topicId());
+            this.resolvedTopic = ClaimCheckSupport.resolveTopicName(
+                    topicResponse.topic(), topicResponse.topicId(), TopicNameMapping.EMPTY);
         }
 
         int partitionIndex() {
@@ -497,10 +513,6 @@ final class FetchRestorer {
 
         boolean hasDefectBefore(long batchOffset) {
             return latestBatch != null && latestBatch.defect != null && latestBatch.lastOffset != batchOffset;
-        }
-
-        boolean startsWithADefect() {
-            return batches.firstEntry().getValue().defect != null;
         }
 
         void cutAfter(int takenBatches) {

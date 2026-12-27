@@ -37,12 +37,8 @@ final class FetchAllowance {
         if (!firstBatch && !fits) {
             return false;
         }
-        take(batchBytes, batchRecords);
-        return true;
-    }
-
-    void take(long batchBytes, int batchRecords) {
         takenBytes += batchBytes;
         takenRecords += batchRecords;
+        return true;
     }
 }
