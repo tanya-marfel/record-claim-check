@@ -31,7 +31,7 @@ Key architectural principles:
 flowchart LR
     Producer["Kafka Producer"] --> ChainIn["Filter Chain (validation, encryption, claim-check)"]
     ChainIn -->|" Small values and KRC1 envelopes "| Broker["Kafka Broker"]
-    ChainIn -->|" Offload (over thresholdBytes) "| S3["Team S3 Buckets (per-mapping IAM role)"]
+    ChainIn -->|" Offload (over thresholdBytes, or starts with KRC1) "| S3["Team S3 Buckets (per-mapping IAM role)"]
     Broker -->|" Records and KRC1 envelopes "| ChainOut["Filter Chain reverse (claim-check, decryption)"]
     S3 -->|" Restore and verify size + SHA-256 "| ChainOut
     ChainOut --> Consumer["Kafka Consumer"]
@@ -54,11 +54,12 @@ plaintext) and fetch restores ciphertext before decryption (see [Filter order](f
     - `Unmapped` -> pass the batch through unchanged.
     - `Conflict` (two or more `active` mappings cover the topic) -> fail closed with `REQUEST_TIMED_OUT`.
     - `Found(mapping)` -> evaluate each non-control record value in the batch via `RecordStream`.
-3. Leave keys, headers, timestamps, nulls/tombstones, empty values, values `<= thresholdBytes`, control batches,
-   transaction markers, compression, and idempotent/transactional producer fields unchanged
+3. Leave keys, headers, timestamps, nulls/tombstones, empty values, values `<= thresholdBytes` that do not start with
+   `KRC1`, control batches, transaction markers, compression, and idempotent/transactional producer fields unchanged
    ([ADR 0001](adr/0001-offload-record-values-only.md)).
 4. Reject values `> maxValueBytes` with `MESSAGE_TOO_LARGE` before any upload.
-5. For values strictly greater than the effective `thresholdBytes`, compute SHA-256, derive object key
+5. For values strictly greater than the effective `thresholdBytes`, and for any value that starts with `KRC1`, compute
+   SHA-256, derive object key
    `{keyPrefix}{topic}/{sha256hex}` ([ADR 0003](adr/0003-content-addressed-object-keys.md)), upload asynchronously via
    `ObjectStore` (dispatching completions back to `FilterDispatchExecutor`), and rewrite partitions with `RecordStream`
    replacing offloaded values with a `KRC1` binary envelope containing the mapping's storage ID
@@ -199,7 +200,7 @@ sequenceDiagram
     Client ->> F: ProduceRequest
     F ->> R: resolveForProduce(topic)
     R -->> F: mapping (no I/O)
-    Note over F: Value over thresholdBytes?<br/>SHA-256, derive the object key
+    Note over F: Value over thresholdBytes, or starts with KRC1?<br/>SHA-256, derive the object key
     F ->> S: put(target, key, bytes)
     Note over S: S3Clients supplies the region's client<br/>and the role's credentials,<br/>cached, built on first use
     S ->> A: PutObject (assumed-role credentials)

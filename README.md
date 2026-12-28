@@ -46,7 +46,8 @@ Not done yet:
 The filter runs in a Kroxylicious proxy between Kafka clients and brokers:
 
 1. On produce, store a record value strictly larger than the topic's threshold in the bucket its team registered (keyed
-   by `{keyPrefix}{topic}/{sha256hex}`), and replace it with a `KRC1` binary envelope.
+   by `{keyPrefix}{topic}/{sha256hex}`), and replace it with a `KRC1` binary envelope. A value that already starts with
+   `KRC1` is stored the same way at any size, so that it is not mistaken for an envelope on fetch.
 2. Write the record containing that envelope to Kafka. Keys, headers, timestamps, tombstones, empty values, control
    batches, compression, and producer fields stay on the record.
 3. On fetch, retrieve the object from storage, verify its size and SHA-256 against the envelope, and replace the

@@ -60,6 +60,7 @@ envelopes declare, and at most `maxFetchRestoredRecords` (500 by default) values
 - The limits bound restored values, not the rest of the memory the filter uses. Before it decides what to restore, it
   holds state for the envelopes in the response, including those beyond a cut, so that state grows with their number.
   Compression lets a small response hold many.
-- A producer that writes many envelope-shaped values into one batch can still make the proxy restore more than the
-  limits, because a batch is never split. Values at or below the offload threshold reach the broker unchanged, including
-  values that look like envelopes.
+- A batch of envelopes can still make the proxy restore more than the limits, because a batch is never split. Produce
+  offloads an envelope-shaped value on a topic with an `active` mapping ([ADR 0001](0001-offload-record-values-only.md)),
+  so such a batch takes a write made directly to the broker, or through the proxy to a topic with only a `readOnly`
+  mapping.

@@ -260,6 +260,50 @@ class ClaimCheckFilterTest {
     }
 
     @Test
+    void offloadsEveryValueThatStartsLikeAnEnvelopeWhateverItsSize() {
+        var magicOnly = utf8("KRC1");
+        var text = utf8("KRC1 is only how this text starts");
+        var envelope = codec.encode(new ClaimCheckEnvelope(
+                LARGE_VALUE.length, ClaimCheckSupport.sha256(LARGE_VALUE), ORDERS_STORAGE_ID));
+        var atThreshold = bytesOf('A', (int) DEFAULT_THRESHOLD);
+        System.arraycopy(magicOnly, 0, atThreshold, 0, magicOnly.length);
+        var values = List.of(magicOnly, text, envelope, atThreshold);
+        var produce = produceRequest(ORDERS_TOPIC, records(values.stream()
+                .map(value -> new SimpleRecord(1L, null, value))
+                .toArray(SimpleRecord[]::new)));
+
+        assertFalse(runProduce(filter, produce).shortCircuitResponse());
+
+        assertEquals(values.size(), store.putCount());
+        var produced = firstProducedRecords(produce);
+        var stored = collectRecords(produced);
+        for (int i = 0; i < values.size(); i++) {
+            var reference = codec.decode(toBytes(stored.get(i).value())).orElseThrow();
+            assertArrayEquals(ClaimCheckSupport.sha256(values.get(i)), reference.sha256());
+        }
+
+        var fetch = fetchResponse(ORDERS_TOPIC, produced);
+        runFetch(filter, fetch);
+
+        var part = firstFetchedPartition(fetch);
+        assertEquals(Errors.NONE.code(), part.errorCode());
+        var restored = collectRecords((MemoryRecords) part.records());
+        for (int i = 0; i < values.size(); i++) {
+            assertArrayEquals(values.get(i), toBytes(restored.get(i).value()));
+        }
+    }
+
+    @Test
+    void keepsAValueShorterThanTheMagicInTheRecord() {
+        var produce = produceRequest(ORDERS_TOPIC, singleRecord(utf8("KRC")));
+
+        assertFalse(runProduce(filter, produce).shortCircuitResponse());
+
+        assertEquals(0, store.putCount());
+        assertArrayEquals(utf8("KRC"), toBytes(collectRecords(firstProducedRecords(produce)).getFirst().value()));
+    }
+
+    @Test
     void conflictingActiveMappingsFailProduceWithRequestTimedOut() {
         try (var conflictResolver = createResolver(
                 List.of(

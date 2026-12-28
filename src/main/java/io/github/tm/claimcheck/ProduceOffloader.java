@@ -184,7 +184,8 @@ final class ProduceOffloader {
                     plan.topic, plan.partitionIndex(), size);
             return;
         }
-        if (size <= topic.effectiveThreshold()) {
+        // A value that starts like an envelope is offloaded at any size, because fetch would read it as one.
+        if (size <= topic.effectiveThreshold() && !envelopeCodec.hasMagic(valueBuf)) {
             return;
         }
 

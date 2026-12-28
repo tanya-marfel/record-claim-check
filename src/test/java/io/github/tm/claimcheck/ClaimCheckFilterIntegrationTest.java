@@ -184,6 +184,19 @@ class ClaimCheckFilterIntegrationTest {
     }
 
     @Test
+    void smallValueThatStartsLikeAnEnvelopeRoundTripsThroughTheProxy() throws Exception {
+        var topic = createUniqueTopic("orders.magic");
+        var value = utf8("KRC1 is only how this text starts");
+
+        produce(new ProducerRecord<>(topic, utf8("magic"), value));
+
+        var direct = consumeDirectFromBroker(topic, 1);
+        var reference = new EnvelopeCodec().decode(direct.getFirst().value()).orElseThrow();
+        assertEquals(value.length, reference.originalSize());
+        assertArrayEquals(value, consumeViaProxy(topic, "group-magic-" + topic, 1).getFirst().value());
+    }
+
+    @Test
     void transientStoreFailureOnFetchRetriesAndSucceedsWithRealJavaConsumer() throws Exception {
         var topic = createUniqueTopic("orders.transient");
         var largePayload = filledBytes('T', 4096);
