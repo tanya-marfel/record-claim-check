@@ -104,6 +104,7 @@ When creating commits, use the Conventional Commits format:
   this workflow.
 - After creating or updating the PR, inspect the saved title, body, base branch, and head branch to confirm they match
   the intended change. Preserve human-authored content when updating an existing description.
+- Do not add AI attribution lines to review replies, commit messages, or pull request descriptions.
 
 ## Tests and verification
 
