@@ -29,6 +29,8 @@ import io.github.tm.claimcheck.spi.ObjectStoreFactory;
  * @param topicOwnership      namespace-to-topic ownership rules enforced on every mapping
  * @param thresholdBytes      default offload threshold in bytes (defaults to 1 MiB)
  * @param maxValueBytes       maximum record value size allowed in bytes (defaults to 16 MiB)
+ * @param maxFetchRestoredBytes   most bytes one fetch response restores (defaults to 64 MiB)
+ * @param maxFetchRestoredRecords most record values one fetch response restores (defaults to 500)
  */
 public record ClaimCheckConfig(
         @PluginImplName(MappingSourceFactory.class) @JsonProperty(required = true) String mappingSource,
@@ -37,7 +39,9 @@ public record ClaimCheckConfig(
         @PluginImplConfig(implNameProperty = "objectStore") Object objectStoreConfig,
         @JsonProperty(required = true) List<TopicOwnership> topicOwnership,
         @JsonProperty Long thresholdBytes,
-        @JsonProperty Long maxValueBytes
+        @JsonProperty Long maxValueBytes,
+        @JsonProperty Long maxFetchRestoredBytes,
+        @JsonProperty Integer maxFetchRestoredRecords
 ) {
 
     public static final long DEFAULT_THRESHOLD_BYTES = 1_048_576L;
@@ -57,6 +61,18 @@ public record ClaimCheckConfig(
         thresholdBytes = thresholdBytes == null ? DEFAULT_THRESHOLD_BYTES : thresholdBytes;
         maxValueBytes = maxValueBytes == null ? DEFAULT_MAX_VALUE_BYTES : maxValueBytes;
         ClaimCheckSupport.validateSizeBounds(thresholdBytes, "thresholdBytes", maxValueBytes);
+
+        maxFetchRestoredBytes = maxFetchRestoredBytes == null
+                ? FetchLimits.DEFAULT_MAX_RESTORED_BYTES
+                : maxFetchRestoredBytes;
+        maxFetchRestoredRecords = maxFetchRestoredRecords == null
+                ? FetchLimits.DEFAULT_MAX_RESTORED_RECORDS
+                : maxFetchRestoredRecords;
+        new FetchLimits(maxFetchRestoredBytes, maxFetchRestoredRecords);
+    }
+
+    FetchLimits fetchLimits() {
+        return new FetchLimits(maxFetchRestoredBytes, maxFetchRestoredRecords);
     }
 
     @Override
@@ -65,6 +81,8 @@ public record ClaimCheckConfig(
         return "ClaimCheckConfig[mappingSource=" + mappingSource
                 + ", objectStore=" + objectStore
                 + ", thresholdBytes=" + thresholdBytes
-                + ", maxValueBytes=" + maxValueBytes + "]";
+                + ", maxValueBytes=" + maxValueBytes
+                + ", maxFetchRestoredBytes=" + maxFetchRestoredBytes
+                + ", maxFetchRestoredRecords=" + maxFetchRestoredRecords + "]";
     }
 }

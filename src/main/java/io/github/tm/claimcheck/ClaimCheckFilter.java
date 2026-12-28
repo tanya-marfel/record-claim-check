@@ -40,16 +40,18 @@ public final class ClaimCheckFilter implements ProduceRequestFilter, FetchRespon
             EnvelopeCodec envelopeCodec,
             long defaultThresholdBytes,
             long maxValueBytes,
+            FetchLimits fetchLimits,
             FilterDispatchExecutor dispatchExecutor
     ) {
         Objects.requireNonNull(resolver, "resolver");
         Objects.requireNonNull(objectStore, "objectStore");
         Objects.requireNonNull(envelopeCodec, "envelopeCodec");
         ClaimCheckSupport.validateSizeBounds(defaultThresholdBytes, "defaultThresholdBytes", maxValueBytes);
+        Objects.requireNonNull(fetchLimits, "fetchLimits");
         this.produceOffloader = new ProduceOffloader(
                 resolver, objectStore, envelopeCodec, defaultThresholdBytes, maxValueBytes, dispatchExecutor);
         this.fetchRestorer = new FetchRestorer(
-                resolver, objectStore, envelopeCodec, maxValueBytes, dispatchExecutor);
+                resolver, objectStore, envelopeCodec, maxValueBytes, fetchLimits, dispatchExecutor);
     }
 
     @Override

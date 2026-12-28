@@ -26,7 +26,7 @@ Before production traffic:
 
 Not done yet:
 
-- Bounds on in-flight work across partitions, and metrics.
+- A bound on in-flight work across connections, and metrics.
 - Building AWS clients off the filter thread.
 - Invalidating cached clients and credentials when a mapping reload no longer names them.
 
@@ -50,7 +50,8 @@ The filter runs in a Kroxylicious proxy between Kafka clients and brokers:
 2. Write the record containing that envelope to Kafka. Keys, headers, timestamps, tombstones, empty values, control
    batches, compression, and producer fields stay on the record.
 3. On fetch, retrieve the object from storage, verify its size and SHA-256 against the envelope, and replace the
-   envelope with the original value before returning the record to the consumer.
+   envelope with the original value before returning the record to the consumer. One fetch response restores a
+   [limited amount](docs/filter.md#fetch-limits), and the consumer fetches the rest next.
 
 Producers and consumers connect through the proxy without changes to application code or serializers. A client that
 reads the broker directly sees `KRC1` envelopes.

@@ -159,7 +159,7 @@ A failure covers the whole produce request. Nothing in it reaches the broker, in
 | The object is shorter than the envelope declares, or its digest does not match | `CORRUPT_MESSAGE` |
 | The storage ID names a mapping that does not cover the topic | `CORRUPT_MESSAGE` |
 
-A failure covers one partition. The proxy sets the error on it and clears its records. Other partitions in the same fetch may succeed.
+A failure covers one partition. The proxy sets the error on it and clears its records. Other partitions in the same fetch may succeed. A failure in a record that the [fetch limits](#fetch-limits) left out appears on the later fetch that reaches it.
 
 The two codes look different to an application:
 
@@ -176,6 +176,20 @@ Never use `INVALID_RECORD`, `REQUEST_TIMED_OUT`, or `KAFKA_STORAGE_ERROR` on fet
 ### What failures reveal
 
 Error messages do not include payloads, object keys, or credentials. The filter completes a filter stage exceptionally only when the message cannot be rewritten, because that closes the connection.
+
+## Fetch limits
+
+One fetch response restores at most `maxFetchRestoredBytes`, counted from the original sizes that its envelopes declare, and at most `maxFetchRestoredRecords` values ([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)).
+
+- The filter takes whole record batches, one partition at a time: partitions that are waiting for a turn first, then the others in response order.
+- It cuts a partition before the first batch that does not fit and sets no error. Every later batch of that partition is left out too, including control batches and batches without offloaded values. The consumer fetches the rest next.
+- A response looks up topic names only once. If a failed partition frees room for one whose name was not looked up, that one is cut before its first batch that holds an envelope, also without an error.
+- The first batch that holds an envelope is restored whole, even if it alone is over a limit.
+- A partition that is cut without any restored batch is served first in the next response on the same connection. If a response does not include it, it keeps its turn. A connection remembers at most 1,000 absent partitions and forgets those absent longest first.
+
+The limits cover one response. They do not bound the total across connections, and the proxy holds about twice the restored size while it rewrites the records. Before it decides what to restore, it also holds state for the envelopes in the response, including those beyond a cut, which the limits do not bound. A producer that writes many envelopes into one batch can exceed the limits, because a batch is never split.
+
+Downloads within a response run one at a time. Kroxylicious 0.25.0 closes the connection when restoring one response takes longer than 20 seconds, and no setting changes that time. The consumer then repeats the same fetch and makes no progress while the downloads stay that slow. Lower `maxFetchRestoredRecords` or `maxFetchRestoredBytes` so that one response finishes well within 20 seconds. This does not help when a single batch takes longer, because the first batch is restored whole.
 
 ## Retention
 
@@ -213,8 +227,12 @@ defaultFilters:
 | `topicOwnership` | yes | | List of `namespace` and `topics` patterns that say which topics each namespace may register |
 | `thresholdBytes` | no | `1048576` | Threshold for mappings that do not set their own |
 | `maxValueBytes` | no | `16777216` | Reject values on mapped topics larger than this (16 MiB). A mapping cannot raise it |
+| `maxFetchRestoredBytes` | no | `67108864` | Most bytes one fetch response restores (64 MiB). See [Fetch limits](#fetch-limits) |
+| `maxFetchRestoredRecords` | no | `500` | Most values one fetch response restores |
 
 An unknown implementation name fails proxy startup and lists the known names.
+
+Versions of the filter without fetch limits do not know `maxFetchRestoredBytes` or `maxFetchRestoredRecords`, and fail to start when the configuration sets either one. Remove both before you roll back to such a version. It restores every value of a response, without a limit.
 
 `FileMappingSource` settings:
 
@@ -230,7 +248,7 @@ An unknown implementation name fails proxy startup and lists the known names.
 | `pathStyleAccess` | no | `false` | Path-style addressing for that endpoint. Test and development only |
 | `allowPlaintextEndpoint` | no | `false` | Accept an `http` S3 or STS endpoint. Local testing only |
 
-The envelope, object keys, ownership rule, error codes, size limits, and the rule that the filter never deletes are fixed. No plugin can change them. A store reports a failure as not found, access denied, throttled or unavailable, timeout, or other, and the filter chooses the error code.
+The envelope, object keys, ownership rule, error codes, how the size and fetch limits apply, and the rule that the filter never deletes are fixed. No plugin can change them. A store reports a failure as not found, access denied, throttled or unavailable, timeout, or other, and the filter chooses the error code.
 
 ### Invalid configuration
 
@@ -240,6 +258,7 @@ Proxy startup fails on:
 - a missing or unreadable mapping file
 - `thresholdBytes <= 0`
 - `maxValueBytes < thresholdBytes`, or `maxValueBytes` above 2147483647
+- `maxFetchRestoredBytes <= 0` or above 2147483647, or `maxFetchRestoredRecords <= 0`
 - an invalid `topicOwnership` pattern
 - an `http` S3 or STS endpoint without `allowPlaintextEndpoint: true`, whether it comes from `endpointOverride` or from the AWS SDK's own settings ([Credentials and transport](#credentials-and-transport)). The error does not repeat the endpoint
 - an endpoint, from `endpointOverride` or the AWS SDK's own settings, that is not an `http` or `https` URL with a host and a port from 1 to 65535, or one in those settings that the SDK cannot use
@@ -305,3 +324,4 @@ Broker-side checks see the envelope too. A topic with broker-side schema validat
 - [Assume one role per storage mapping](adr/0009-assume-one-role-per-storage-mapping.md)
 - [Pluggable mapping source and object store](adr/0010-pluggable-mapping-source-and-object-store.md)
 - [Plugin distribution layout](adr/0011-plugin-distribution-layout.md)
+- [Bound restored data per fetch response](adr/0012-bound-restored-data-per-fetch.md)

@@ -13,6 +13,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -20,12 +21,15 @@ import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.KafkaException;
@@ -67,6 +71,7 @@ class ClaimCheckFilterIntegrationTest {
     private static final String ORDERS_STORAGE_ID = "orders-large-payloads";
     private static final long THRESHOLD_BYTES = 1024L;
     private static final long MAX_VALUE_BYTES = 65_536L;
+    private static final int MAX_FETCH_RESTORED_RECORDS = 3;
 
     @TempDir
     static Path tempDir;
@@ -109,7 +114,9 @@ class ClaimCheckFilterIntegrationTest {
                 new InMemoryObjectStoreConfig(storeId),
                 List.of(new TopicOwnership("team-orders", List.of("orders.*"))),
                 THRESHOLD_BYTES,
-                MAX_VALUE_BYTES
+                MAX_VALUE_BYTES,
+                null,
+                MAX_FETCH_RESTORED_RECORDS
         );
 
         var proxyConfig = KroxyliciousConfigUtils.proxy(cluster)
@@ -230,9 +237,115 @@ class ClaimCheckFilterIntegrationTest {
         assertEquals(putsBefore, store.putCount());
     }
 
+    @Test
+    void consumerReadsEveryRecordOnceAndInOrderAcrossLimitedFetches() throws Exception {
+        var topic = createUniqueTopic("orders.limited", 2);
+        var produced = produceAlternatingBetweenTwoPartitions(topic, 24);
+        int getsBefore = store.getCount();
+
+        var polls = pollsUntilCount(
+                subscribeViaProxy(topic, "group-limited-" + topic), 24, Duration.ofSeconds(30));
+
+        assertEquals(produced, fingerprintsByPartition(polls));
+        assertNoPollExceeds(MAX_FETCH_RESTORED_RECORDS, polls);
+        assertEquals(24, store.getCount() - getsBefore);
+    }
+
+    @Test
+    void readCommittedConsumerSkipsAbortedRecordsWhenTransactionsSpanLimitedFetches() throws Exception {
+        var topic = createUniqueTopic("orders.transactions");
+        var producer = transactionalProducer("limited-" + topic);
+        var firstCommitted = commitTransaction(producer, topic, 0);
+        abortTransaction(producer, topic, 10);
+        var lastCommitted = commitTransaction(producer, topic, 20);
+        var committed = Stream.concat(firstCommitted.stream(), lastCommitted.stream()).toList();
+
+        var consumed = pollUntilCount(subscribeReadCommittedViaProxy(topic), committed.size());
+
+        assertEquals(committed, fingerprints(consumed));
+    }
+
+    private Map<Integer, List<String>> produceAlternatingBetweenTwoPartitions(String topic, int count)
+            throws Exception {
+        var producer = tester.producer(
+                Serdes.ByteArray(), Serdes.ByteArray(), Map.of(ProducerConfig.BATCH_SIZE_CONFIG, 0));
+        var produced = new HashMap<Integer, List<String>>();
+        for (int i = 0; i < count; i++) {
+            produced.computeIfAbsent(i % 2, ignored -> new ArrayList<>())
+                    .add(sendNumbered(producer, topic, i % 2, i));
+        }
+        return produced;
+    }
+
+    private Producer<byte[], byte[]> transactionalProducer(String transactionalId) {
+        var producer = tester.producer(
+                Serdes.ByteArray(),
+                Serdes.ByteArray(),
+                Map.of(
+                        ProducerConfig.BATCH_SIZE_CONFIG, 0,
+                        ProducerConfig.TRANSACTIONAL_ID_CONFIG, transactionalId
+                )
+        );
+        producer.initTransactions();
+        return producer;
+    }
+
+    private static List<String> commitTransaction(
+            Producer<byte[], byte[]> producer, String topic, int firstNumber) throws Exception {
+        producer.beginTransaction();
+        var sent = sendSevenNumbered(producer, topic, firstNumber);
+        producer.commitTransaction();
+        return sent;
+    }
+
+    private static void abortTransaction(
+            Producer<byte[], byte[]> producer, String topic, int firstNumber) throws Exception {
+        producer.beginTransaction();
+        sendSevenNumbered(producer, topic, firstNumber);
+        producer.abortTransaction();
+    }
+
+    private static List<String> sendSevenNumbered(
+            Producer<byte[], byte[]> producer, String topic, int firstNumber) throws Exception {
+        var sent = new ArrayList<String>();
+        for (int i = 0; i < 7; i++) {
+            sent.add(sendNumbered(producer, topic, 0, firstNumber + i));
+        }
+        return sent;
+    }
+
+    private static String sendNumbered(
+            Producer<byte[], byte[]> producer, String topic, int partition, int number) throws Exception {
+        var payload = numberedPayload(number);
+        producer.send(new ProducerRecord<>(topic, partition, utf8("k"), payload)).get(10, TimeUnit.SECONDS);
+        return fingerprint(payload);
+    }
+
+    private static Map<Integer, List<String>> fingerprintsByPartition(
+            List<List<ConsumerRecord<byte[], byte[]>>> polls) {
+        return polls.stream()
+                .flatMap(List::stream)
+                .collect(Collectors.groupingBy(
+                        ConsumerRecord::partition,
+                        Collectors.mapping(record -> fingerprint(record.value()), Collectors.toList())));
+    }
+
+    private static List<String> fingerprints(List<ConsumerRecord<byte[], byte[]>> records) {
+        return records.stream().map(record -> fingerprint(record.value())).toList();
+    }
+
+    private static void assertNoPollExceeds(int limit, List<List<ConsumerRecord<byte[], byte[]>>> polls) {
+        int largestPoll = polls.stream().mapToInt(List::size).max().orElse(0);
+        assertTrue(largestPoll <= limit, "one fetch restored " + largestPoll + " records");
+    }
+
     private String createUniqueTopic(String prefix) throws Exception {
+        return createUniqueTopic(prefix, 1);
+    }
+
+    private String createUniqueTopic(String prefix, int partitions) throws Exception {
         var topic = prefix + "." + UUID.randomUUID().toString().substring(0, 8);
-        tester.admin().createTopics(List.of(new NewTopic(topic, 1, (short) 1)))
+        tester.admin().createTopics(List.of(new NewTopic(topic, partitions, (short) 1)))
                 .all().get(10, TimeUnit.SECONDS);
         return topic;
     }
@@ -292,18 +405,50 @@ class ClaimCheckFilterIntegrationTest {
         }
     }
 
+    private Consumer<byte[], byte[]> subscribeReadCommittedViaProxy(String topic) {
+        var consumer = tester.consumer(
+                Serdes.ByteArray(),
+                Serdes.ByteArray(),
+                Map.of(
+                        ConsumerConfig.GROUP_ID_CONFIG, "group-committed-" + topic,
+                        ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest",
+                        ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_committed"
+                )
+        );
+        consumer.subscribe(List.of(topic));
+        return consumer;
+    }
+
     private static List<ConsumerRecord<byte[], byte[]>> pollUntilCount(
             Consumer<byte[], byte[]> consumer, int expectedCount) {
-        var collected = new ArrayList<ConsumerRecord<byte[], byte[]>>();
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
-        while (collected.size() < expectedCount && System.nanoTime() < deadline) {
-            var records = consumer.poll(Duration.ofMillis(250));
-            for (var rec : records) {
-                collected.add(rec);
-            }
+        return pollsUntilCount(consumer, expectedCount, Duration.ofSeconds(15)).stream()
+                .flatMap(List::stream)
+                .toList();
+    }
+
+    private static List<List<ConsumerRecord<byte[], byte[]>>> pollsUntilCount(
+            Consumer<byte[], byte[]> consumer, int expectedCount, Duration timeout) {
+        var polls = new ArrayList<List<ConsumerRecord<byte[], byte[]>>>();
+        int collected = 0;
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (collected < expectedCount && System.nanoTime() < deadline) {
+            var poll = new ArrayList<ConsumerRecord<byte[], byte[]>>();
+            consumer.poll(Duration.ofMillis(250)).forEach(poll::add);
+            collected += poll.size();
+            polls.add(poll);
         }
-        assertEquals(expectedCount, collected.size(), "timed out waiting for expected Kafka records");
-        return collected;
+        assertEquals(expectedCount, collected, "timed out waiting for expected Kafka records");
+        return polls;
+    }
+
+    private static byte[] numberedPayload(int number) {
+        var bytes = filledBytes('N', 4096);
+        bytes[0] = (byte) number;
+        return bytes;
+    }
+
+    private static String fingerprint(byte[] value) {
+        return HexFormat.of().formatHex(ClaimCheckSupport.sha256(value));
     }
 
     private static byte[] utf8(String text) {

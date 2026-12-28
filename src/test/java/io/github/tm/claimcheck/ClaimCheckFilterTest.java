@@ -10,17 +10,30 @@ package io.github.tm.claimcheck;
 import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import io.kroxylicious.kafka.common.Uuid;
 import io.kroxylicious.kafka.common.compress.Compression;
@@ -68,12 +81,16 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ClaimCheckFilterTest {
 
     private static final long DEFAULT_THRESHOLD = 100L;
     private static final long MAX_VALUE_BYTES = 1024L;
+    private static final FetchLimits DEFAULT_LIMITS = new FetchLimits(
+            FetchLimits.DEFAULT_MAX_RESTORED_BYTES, FetchLimits.DEFAULT_MAX_RESTORED_RECORDS);
+    private static final byte[] LARGE_VALUE = "M".repeat(200).getBytes(StandardCharsets.UTF_8);
     private static final String ORDERS_TOPIC = "orders.large";
     private static final String PAYMENTS_TOPIC = "payments.large";
     private static final String UNMAPPED_TOPIC = "small.events";
@@ -501,8 +518,722 @@ class ClaimCheckFilterTest {
         assertArrayEquals(payload, toBytes(collectRecords(restored).getFirst().value()));
     }
 
+    @Test
+    void oneFetchResponseRestoresNoMoreThanFiveHundredRecordsByDefault() {
+        var fetch = fetchResponse(ORDERS_TOPIC, oneRecordBatches(0L, 501, storedEnvelope()));
+
+        runFetch(filter, fetch);
+
+        assertEquals(500, store.getCount());
+        assertEquals(500, offsets(firstFetchedPartition(fetch)).size());
+    }
+
+    @ParameterizedTest(name = "limits of {0} bytes and {1} records restore {2} of 3 batches")
+    @CsvSource({
+            "600, 3, 3",
+            "599, 500, 2",
+            "600, 2, 2"
+    })
+    void cutsAPartitionBeforeTheFirstBatchThatDoesNotFitWithinTheLimits(long maxBytes, int maxRecords, int restored) {
+        var fetch = fetchResponse(ORDERS_TOPIC, oneRecordBatches(0L, 3, storedEnvelope()));
+
+        runFetch(filterLimitedTo(maxBytes, maxRecords), fetch);
+
+        var part = firstFetchedPartition(fetch);
+        assertServed(part, LongStream.range(0, restored).boxed().toList());
+        assertEveryValueRestored(part);
+        assertEquals(restored, store.getCount());
+    }
+
+    @ParameterizedTest
+    @ValueSource(bytes = { RecordBatch.MAGIC_VALUE_V0, RecordBatch.MAGIC_VALUE_V1 })
+    void cutsBetweenCompressedBatchesOfALegacyFormat(byte magic) {
+        var envelope = storedEnvelope();
+        var fetch = fetchResponse(ORDERS_TOPIC, legacyBatches(magic, batch(envelope, envelope), batch(envelope)));
+
+        runFetch(filterLimitedTo(1024L, 2), fetch);
+
+        var part = firstFetchedPartition(fetch);
+        assertServed(part, List.of(0L, 1L));
+        assertEveryValueRestored(part);
+        assertEquals(2, store.getCount());
+    }
+
+    @Test
+    void scansALargeCompressedLegacyBatchWithoutDecompressingItForEveryRecord() {
+        var values = new byte[20_000][];
+        Arrays.fill(values, bytesOf('S', 10));
+        var fetch = fetchResponse(ORDERS_TOPIC, legacyBatches(RecordBatch.MAGIC_VALUE_V1, values));
+
+        assertTimeoutPreemptively(Duration.ofSeconds(10), () -> runFetch(filter, fetch));
+    }
+
+    @Test
+    void restoresAWholeFirstBatchThatAloneExceedsBothLimits() {
+        var envelope = storedEnvelope();
+        var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
+                CompressionType.NONE, batch(envelope, envelope, envelope), batch(envelope)));
+
+        runFetch(filterLimitedTo(1L, 1), fetch);
+
+        assertServed(firstFetchedPartition(fetch), List.of(0L, 1L, 2L));
+        assertEquals(3, store.getCount());
+    }
+
+    @Test
+    void keepsCompressionAndOffsetsOfTheBatchesBeforeTheCut() {
+        var envelope = storedEnvelope();
+        var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
+                CompressionType.GZIP, batch(envelope, envelope), batch(envelope)));
+
+        runFetch(filterLimitedTo(1024L, 2), fetch);
+
+        var part = firstFetchedPartition(fetch);
+        assertServed(part, List.of(0L, 1L));
+        assertOneBatchCompressedWith(CompressionType.GZIP, part);
+        assertEveryValueRestored(part);
+    }
+
+    @Test
+    void keepsRecordsWithoutEnvelopesThatComeBeforeTheCut() {
+        var envelope = storedEnvelope();
+        var small = bytesOf('S', 10);
+        var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
+                CompressionType.NONE, batch(envelope), batch(small), batch(envelope), batch(small)));
+
+        runFetch(filterLimitedTo(1024L, 1), fetch);
+
+        assertServed(firstFetchedPartition(fetch), List.of(0L, 1L));
+    }
+
+    @Test
+    void returnsTheBatchesBeforeItsFirstEnvelopeForAPartitionThatGetsNoneOfTheAllowance() {
+        var envelope = storedEnvelope();
+        var ordinary = bytesOf('S', 10);
+        var records = recordBatches(
+                CompressionType.NONE, batch(ordinary), batch(ordinary, ordinary), batch(envelope), batch(ordinary));
+        var ordinaryBatches = collectBatches(records).subList(0, 2);
+        var fetch = fetchResponse(ORDERS_TOPIC, singleRecord(envelope));
+        addPartition(fetch, records);
+
+        runFetch(filterLimitedTo(1024L, 1), fetch);
+
+        var cut = firstPartitionOfTopic(fetch, 1);
+        assertServed(cut, List.of(0L, 1L, 2L));
+        assertEquals(ordinaryBatches, collectBatches((MemoryRecords) cut.records()));
+        assertEquals(1, store.getCount());
+    }
+
+    @Test
+    void cutsAControlBatchThatFollowsTheCut() {
+        var envelope = storedEnvelope();
+        var cut = fetchResponse(ORDERS_TOPIC, buildTransactionalMultiBatch(envelope, envelope));
+        var whole = fetchResponse(ORDERS_TOPIC, buildTransactionalMultiBatch(envelope, envelope));
+
+        runFetch(filterLimitedTo(1024L, 1), cut);
+        runFetch(filterLimitedTo(1024L, 2), whole);
+
+        assertServed(firstFetchedPartition(cut), List.of(0L));
+        assertEndsWithAControlBatch(3, firstFetchedPartition(whole));
+    }
+
+    @Test
+    void sharesTheLimitsBetweenPartitionsAndServesAPassedOverPartitionFirstNextTime() {
+        var envelope = storedEnvelope();
+        var limited = filterLimitedTo(1024L, 1);
+
+        var first = fetchTwoPartitions(limited, envelope);
+        var second = fetchTwoPartitions(limited, envelope);
+        var third = fetchTwoPartitions(limited, envelope);
+
+        assertEquals(List.of(1, 0), restoredPerPartition(first));
+        assertEquals(Errors.NONE.code(), first.responses().getFirst().partitions().get(1).errorCode());
+        assertEquals(List.of(0, 1), restoredPerPartition(second));
+        assertEquals(List.of(1, 0), restoredPerPartition(third));
+    }
+
+    @Test
+    void aPartitionThatFailsResolutionUsesNoneOfTheAllowance() {
+        var unknownStorage = unrestorableEnvelope(Unrestorable.UNKNOWN_STORAGE_ID, LARGE_VALUE);
+        var fetch = fetchResponse(ORDERS_TOPIC, singleRecord(unknownStorage));
+        addPartition(fetch, oneRecordBatches(0L, 2, storedEnvelope()));
+
+        runFetch(filterLimitedTo(1024L, 1), fetch);
+
+        assertFailed(firstPartitionOfTopic(fetch, 0), Errors.UNKNOWN_SERVER_ERROR);
+        assertServed(firstPartitionOfTopic(fetch, 1), List.of(0L));
+        assertEveryValueRestored(firstPartitionOfTopic(fetch, 1));
+    }
+
+    @ParameterizedTest(name = "intervening response has envelopes: {0}")
+    @ValueSource(booleans = { true, false })
+    void partitionsNoLongerFetchedDoNotKeepTheirTurnsWithoutLimit(boolean interveningResponseHasEnvelopes) {
+        var envelope = storedEnvelope();
+        var limited = filterLimitedTo(1024L, 1);
+        leaveMorePartitionsWaitingThanAreRemembered(limited, envelope);
+        runFetch(limited, interveningResponseHasEnvelopes
+                ? fetchOfPartitions(envelope, 5000)
+                : new FetchResponseData());
+
+        var afterChurn = fetchOfPartitions(envelope, 6000, 1001);
+        runFetch(limited, afterChurn);
+
+        assertEquals(List.of(1, 0), restoredPerPartition(afterChurn));
+    }
+
+    @Test
+    void aPartitionLeftOutOfAResponseKeepsItsTurn() {
+        var envelope = storedEnvelope();
+        var limited = filterLimitedTo(1024L, 1);
+        runFetch(limited, fetchOfPartitions(envelope, 0, 1));
+        runFetch(limited, fetchOfPartitions(envelope, 2));
+
+        var returned = fetchOfPartitions(envelope, 3, 1);
+        runFetch(limited, returned);
+
+        assertEquals(List.of(0, 1), restoredPerPartition(returned));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Unrestorable.class)
+    void returnsTheBatchesBeforeAnUnrestorableEnvelopeThatIsBeyondTheLimits(Unrestorable unrestorable) {
+        var envelope = storedEnvelope();
+        var broken = unrestorableEnvelope(unrestorable, LARGE_VALUE);
+        var limited = filterLimitedTo(1024L, 2);
+        var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
+                CompressionType.NONE, batch(envelope), batch(envelope), batch(broken)));
+        var fromTheBrokenBatch = fetchResponse(ORDERS_TOPIC, oneRecordBatches(2L, 1, broken));
+
+        runFetch(limited, fetch);
+        runFetch(limited, fromTheBrokenBatch);
+
+        assertServed(firstFetchedPartition(fetch), List.of(0L, 1L));
+        assertFailed(firstFetchedPartition(fromTheBrokenBatch), unrestorable.error);
+    }
+
+    @ParameterizedTest
+    @EnumSource(Unrestorable.class)
+    void aPartitionWithAnUnrestorableEnvelopeWithinTheLimitsFailsAndUsesNoneOfTheAllowance(
+            Unrestorable unrestorable) {
+        var envelope = storedEnvelope();
+        var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
+                CompressionType.NONE, batch(envelope), batch(unrestorableEnvelope(unrestorable, LARGE_VALUE))));
+        addPartition(fetch, oneRecordBatches(0L, 3, envelope));
+
+        runFetch(filterLimitedTo(4096L, 2), fetch);
+
+        assertFailed(firstPartitionOfTopic(fetch, 0), unrestorable.error);
+        assertServed(firstPartitionOfTopic(fetch, 1), List.of(0L, 1L));
+    }
+
+    private enum Unrestorable {
+        MALFORMED(Errors.CORRUPT_MESSAGE),
+        LARGER_THAN_MAX_VALUE_BYTES(Errors.CORRUPT_MESSAGE),
+        UNKNOWN_STORAGE_ID(Errors.UNKNOWN_SERVER_ERROR),
+        STORAGE_ID_OF_ANOTHER_TOPIC(Errors.CORRUPT_MESSAGE);
+
+        private final Errors error;
+
+        Unrestorable(Errors error) {
+            this.error = error;
+        }
+    }
+
+    private byte[] unrestorableEnvelope(Unrestorable unrestorable, byte[] payload) {
+        var digest = ClaimCheckSupport.sha256(payload);
+        return switch (unrestorable) {
+            case MALFORMED -> new byte[] { 'K', 'R', 'C', '1', 0x09 };
+            case LARGER_THAN_MAX_VALUE_BYTES ->
+                    codec.encode(new ClaimCheckEnvelope(MAX_VALUE_BYTES + 1, digest, ORDERS_STORAGE_ID));
+            case UNKNOWN_STORAGE_ID -> codec.encode(new ClaimCheckEnvelope(200, digest, "unknown-store"));
+            case STORAGE_ID_OF_ANOTHER_TOPIC ->
+                    codec.encode(new ClaimCheckEnvelope(200, digest, PAYMENTS_STORAGE_ID));
+        };
+    }
+
+    @Test
+    void cutsBeforeABatchWhoseEnvelopesExceedTheRecordLimitEvenWhenOneOfThemIsMalformed() {
+        var envelope = storedEnvelope();
+        var malformed = unrestorableEnvelope(Unrestorable.MALFORMED, LARGE_VALUE);
+        var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
+                CompressionType.NONE, batch(envelope), batch(malformed, envelope)));
+
+        runFetch(filterLimitedTo(1024L, 2), fetch);
+
+        assertServed(firstFetchedPartition(fetch), List.of(0L));
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = { MAX_VALUE_BYTES + 1, Long.MAX_VALUE })
+    void cutsBeforeABatchWhoseDeclaredSizesExceedTheByteLimitEvenWhenTheyExceedMaxValueBytes(long declaredSize) {
+        var envelope = storedEnvelope();
+        var oversized = envelopeDeclaring(declaredSize);
+        var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
+                CompressionType.NONE, batch(envelope), batch(oversized, oversized)));
+
+        runFetch(filterLimitedTo(300L, 500), fetch);
+
+        assertServed(firstFetchedPartition(fetch), List.of(0L));
+    }
+
+    @Test
+    void aFailedTopicIdLookupFailsItsPartitionOnlyOnceItsBatchIsWithinTheLimits() {
+        var envelope = storedEnvelope();
+        var limited = filterLimitedTo(1024L, 1);
+        var knownId = Uuid.randomUuid();
+        var unknownId = Uuid.randomUuid();
+        var both = fetchResponse("", knownId, 0, singleRecord(envelope));
+        both.responses().add(topicFetch("", unknownId, 0, singleRecord(envelope)));
+        var next = fetchResponse("", unknownId, 0, singleRecord(envelope));
+
+        runFetchByTopicId(limited, both, knownId, unknownId);
+        runFetchByTopicId(limited, next, knownId, unknownId);
+
+        assertServed(firstPartitionOfTopic(both, 1), List.of());
+        assertFailed(firstFetchedPartition(next), Errors.UNKNOWN_SERVER_ERROR);
+    }
+
+    @Test
+    void anAdmittedMalformedEnvelopeIsReportedAheadOfAFailedTopicIdLookup() {
+        var malformed = unrestorableEnvelope(Unrestorable.MALFORMED, LARGE_VALUE);
+        var unknownId = Uuid.randomUuid();
+        var fetch = fetchResponse("", unknownId, 0, singleRecord(malformed));
+
+        runFetchByTopicId(filter, fetch, Uuid.randomUuid(), unknownId);
+
+        assertFailed(firstFetchedPartition(fetch), Errors.CORRUPT_MESSAGE);
+    }
+
+    @Test
+    void anAdmittedMalformedEnvelopeIsReportedAheadOfAnEarlierUnknownStorageId() {
+        var fetch = fetchResponse(ORDERS_TOPIC, recordBatches(
+                CompressionType.NONE,
+                batch(unrestorableEnvelope(Unrestorable.UNKNOWN_STORAGE_ID, LARGE_VALUE)),
+                batch(unrestorableEnvelope(Unrestorable.MALFORMED, LARGE_VALUE))));
+
+        runFetch(filter, fetch);
+
+        assertFailed(firstFetchedPartition(fetch), Errors.CORRUPT_MESSAGE);
+    }
+
+    @ParameterizedTest(name = "{0}, after a restorable batch: {1}")
+    @CsvSource({
+            "MALFORMED, false",
+            "MALFORMED, true",
+            "LARGER_THAN_MAX_VALUE_BYTES, false",
+            "LARGER_THAN_MAX_VALUE_BYTES, true"
+    })
+    void failsAPartitionThatCanOnlyFailWithoutAskingForItsTopicName(
+            Unrestorable unrestorable, boolean afterARestorableBatch) {
+        var broken = unrestorableEnvelope(unrestorable, LARGE_VALUE);
+        var records = afterARestorableBatch
+                ? recordBatches(CompressionType.NONE, batch(storedEnvelope()), batch(broken))
+                : singleRecord(broken);
+        var fetch = fetchResponse("", Uuid.randomUuid(), 0, records);
+
+        var pending = fetchWhileTopicNamesNeverArrive(filter, fetch);
+
+        assertEquals(Set.of(), pending.askedFor());
+        assertTrue(pending.result().toCompletableFuture().isDone());
+        assertFailed(firstFetchedPartition(fetch), unrestorable.error);
+    }
+
+    @Test
+    void asksOnlyForTheNamesOfPartitionsThatMayDownload() {
+        var brokenTopicId = Uuid.randomUuid();
+        var downloadableTopicId = Uuid.randomUuid();
+        var broken = unrestorableEnvelope(Unrestorable.MALFORMED, LARGE_VALUE);
+        var fetch = fetchResponse("", brokenTopicId, 0, singleRecord(broken));
+        fetch.responses().add(topicFetch("", downloadableTopicId, 0, singleRecord(storedEnvelope())));
+
+        var pending = fetchWhileTopicNamesNeverArrive(filter, fetch);
+
+        assertEquals(Set.of(downloadableTopicId), pending.askedFor());
+    }
+
+    @Test
+    void asksForTheTopicNameWhenTheUnrestorableEnvelopeIsBeyondTheLimits() {
+        var topicId = Uuid.randomUuid();
+        var broken = unrestorableEnvelope(Unrestorable.MALFORMED, LARGE_VALUE);
+        var fetch = fetchResponse("", topicId, 0, recordBatches(
+                CompressionType.NONE, batch(storedEnvelope()), batch(broken)));
+
+        var pending = fetchWhileTopicNamesNeverArrive(filterLimitedTo(1024L, 1), fetch);
+
+        assertEquals(Set.of(topicId), pending.askedFor());
+    }
+
+    @Test
+    void leavesOutTheNameOfAPartitionThatFailsWithinWhatIsLeftForIt() {
+        var failingTopicId = Uuid.randomUuid();
+        var healthyTopicId = Uuid.randomUuid();
+        var fetch = fetchResponse("", failingTopicId, 0, restorableThenMalformedBatch());
+        fetch.responses().add(topicFetch("", healthyTopicId, 0, singleRecord(storedEnvelope())));
+
+        var pending = fetchWhileTopicNamesNeverArrive(filterLimitedTo(1024L, 2), fetch);
+
+        assertEquals(Set.of(healthyTopicId), pending.askedFor());
+    }
+
+    @Test
+    void asksForTheNameWhenAnEarlierPartitionPutsTheMalformedEnvelopeBeyondTheLimits() {
+        var earlierTopicId = Uuid.randomUuid();
+        var laterTopicId = Uuid.randomUuid();
+        var fetch = fetchResponse("", earlierTopicId, 0, singleRecord(storedEnvelope()));
+        fetch.responses().add(topicFetch("", laterTopicId, 0, restorableThenMalformedBatch()));
+
+        var pending = fetchWhileTopicNamesNeverArrive(filterLimitedTo(1024L, 2), fetch);
+
+        assertEquals(Set.of(earlierTopicId, laterTopicId), pending.askedFor());
+    }
+
+    @Test
+    void leavesOutTheNameOfAPartitionWhenTheEarlierOneCanOnlyEverTakeItsFirstBatch() {
+        var envelope = storedEnvelope();
+        var earlierTopicId = Uuid.randomUuid();
+        var laterTopicId = Uuid.randomUuid();
+        var fetch = fetchResponse("", earlierTopicId, 0, recordBatches(
+                CompressionType.NONE, batch(envelope, envelope), batch(envelope, envelope, envelope, envelope)));
+        fetch.responses().add(topicFetch("", laterTopicId, 0, restorableThenMalformedBatch()));
+
+        var pending = fetchWhileTopicNamesNeverArrive(filterLimitedTo(4096L, 5), fetch);
+
+        assertEquals(Set.of(earlierTopicId), pending.askedFor());
+    }
+
+    @Test
+    void neverLooksUpAPartitionThatCannotDownloadWhateverHappensToTheEarlierOne() {
+        var envelope = storedEnvelope();
+        var earlierTopicId = Uuid.randomUuid();
+        var laterTopicId = Uuid.randomUuid();
+        var fetch = fetchResponse("", earlierTopicId, 0, recordBatches(
+                CompressionType.NONE, batch(envelope, envelope)));
+        fetch.responses().add(topicFetch("", laterTopicId, 0, restorableThenMalformedBatch()));
+
+        var lookups = fetchAnsweringTopicNames(filterLimitedTo(1024L, 2), fetch, Set.of(earlierTopicId));
+
+        assertEquals(List.of(Set.of(earlierTopicId)), lookups);
+        assertFailed(firstPartitionOfTopic(fetch, 1), Errors.CORRUPT_MESSAGE);
+    }
+
+    @ParameterizedTest
+    @EnumSource(EarlierFailure.class)
+    void servesAPartitionThatAnEarlierFailureLetsInFromTheNextResponse(EarlierFailure failure) {
+        var envelope = storedEnvelope();
+        var earlierTopicId = Uuid.randomUuid();
+        var laterTopicId = Uuid.randomUuid();
+        var earlierValue = failure == EarlierFailure.UNKNOWN_STORAGE_ID
+                ? unrestorableEnvelope(Unrestorable.UNKNOWN_STORAGE_ID, LARGE_VALUE)
+                : envelope;
+        var unresolvable = failure == EarlierFailure.FAILED_LOOKUP
+                ? Set.of(earlierTopicId)
+                : Set.<Uuid>of();
+        var limited = filterLimitedTo(1024L, 1);
+        var first = fetchOfTwoTopics(
+                earlierTopicId, singleRecord(earlierValue), laterTopicId, singleRecord(envelope));
+        var second = fetchOfTwoTopics(
+                earlierTopicId, singleRecord(earlierValue), laterTopicId, singleRecord(envelope));
+
+        var firstLookups = fetchAnsweringTopicNames(limited, first, unresolvable);
+        var secondLookups = fetchAnsweringTopicNames(limited, second, unresolvable);
+
+        assertEquals(List.of(Set.of(earlierTopicId)), firstLookups);
+        assertFailed(firstPartitionOfTopic(first, 0), Errors.UNKNOWN_SERVER_ERROR);
+        assertServed(firstPartitionOfTopic(first, 1), List.of());
+        assertEquals(List.of(Set.of(laterTopicId)), secondLookups);
+        assertServed(firstPartitionOfTopic(second, 1), List.of(0L));
+        assertEveryValueRestored(firstPartitionOfTopic(second, 1));
+    }
+
+    @Test
+    void passesOverAPartitionThatAnEarlierFailureMovesBeforeItsMalformedEnvelope() {
+        var envelope = storedEnvelope();
+        var firstTopicId = Uuid.randomUuid();
+        var secondTopicId = Uuid.randomUuid();
+        var thirdTopicId = Uuid.randomUuid();
+        var fetch = fetchResponse("", firstTopicId, 0, recordBatches(
+                CompressionType.NONE, batch(envelope, envelope)));
+        fetch.responses().add(topicFetch("", secondTopicId, 0, recordBatches(
+                CompressionType.NONE, batch(envelope), batch(envelope, envelope, envelope))));
+        fetch.responses().add(topicFetch("", thirdTopicId, 0, restorableThenMalformedBatch()));
+
+        var lookups = fetchAnsweringTopicNames(filterLimitedTo(4096L, 5), fetch, Set.of(firstTopicId));
+
+        assertEquals(List.of(Set.of(firstTopicId, secondTopicId)), lookups);
+        assertServed(firstPartitionOfTopic(fetch, 2), List.of());
+    }
+
+    private enum EarlierFailure {
+        FAILED_LOOKUP,
+        UNKNOWN_STORAGE_ID
+    }
+
+    private MemoryRecords restorableThenMalformedBatch() {
+        return recordBatches(
+                CompressionType.NONE,
+                batch(storedEnvelope()),
+                batch(unrestorableEnvelope(Unrestorable.MALFORMED, LARGE_VALUE)));
+    }
+
+    @Test
+    void looksUpTopicNamesOnceHoweverManyTopicsAFailureCouldLetIn() {
+        var unknownStorage = unrestorableEnvelope(Unrestorable.UNKNOWN_STORAGE_ID, LARGE_VALUE);
+        var fetch = fetchOfTopicIds(20_000, unknownStorage);
+
+        var lookups = fetchAnsweringTopicNames(filterLimitedTo(1024L, 1), fetch, Set.of());
+
+        assertEquals(1, lookups.size());
+        assertFailed(firstPartitionOfTopic(fetch, 0), Errors.UNKNOWN_SERVER_ERROR);
+        assertServed(firstPartitionOfTopic(fetch, 19_999), List.of());
+    }
+
+    private static FetchResponseData fetchOfTopicIds(int topics, byte[] value) {
+        var response = new FetchResponseData();
+        for (int i = 0; i < topics; i++) {
+            response.responses().add(topicFetch("", Uuid.randomUuid(), 0, singleRecord(value)));
+        }
+        return response;
+    }
+
+    private static FetchResponseData fetchOfTwoTopics(
+            Uuid firstTopicId, MemoryRecords firstRecords, Uuid secondTopicId, MemoryRecords secondRecords) {
+        var response = fetchResponse("", firstTopicId, 0, firstRecords);
+        response.responses().add(topicFetch("", secondTopicId, 0, secondRecords));
+        return response;
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 1, 20_000 })
+    void offloadsAndRestoresThroughStoreStagesThatCannotBeConvertedToFutures(int recordCount) {
+        var restricted = newFilter(
+                resolver, withUnconvertibleStages(store), new FetchLimits(Integer.MAX_VALUE, recordCount));
+        var produce = produceRequest(ORDERS_TOPIC, largeRecords(recordCount));
+        runProduce(restricted, produce);
+        var fetch = fetchResponse(ORDERS_TOPIC, firstProducedRecords(produce));
+
+        runFetch(restricted, fetch);
+
+        assertEquals(Errors.NONE.code(), firstFetchedPartition(fetch).errorCode());
+        assertEquals(recordCount, offsets(firstFetchedPartition(fetch)).size());
+        assertEveryValueRestored(firstFetchedPartition(fetch));
+    }
+
+    private static MemoryRecords largeRecords(int count) {
+        return records(Collections.nCopies(count, new SimpleRecord(LARGE_VALUE)).toArray(SimpleRecord[]::new));
+    }
+
+    @Test
+    void waitsForPendingStoreStagesThatCannotBeConvertedToFutures() {
+        var fetch = fetchResponse(ORDERS_TOPIC, oneRecordBatches(0L, 2, storedEnvelope()));
+        var restricted = newFilter(resolver, withUnconvertibleStages(store));
+        var header = new ResponseHeaderData().setCorrelationId(7);
+        store.delayGets(true);
+
+        var pending = restricted.onFetchResponse(
+                (short) 12, header, fetch, MockFilterContext.builder(header, fetch).build());
+
+        assertTrue(store.completeNextPendingGet());
+        assertTrue(store.completeNextPendingGet());
+        pending.toCompletableFuture().join();
+        assertServed(firstFetchedPartition(fetch), List.of(0L, 1L));
+        assertEveryValueRestored(firstFetchedPartition(fetch));
+    }
+
+    private static ObjectStore withUnconvertibleStages(ObjectStore delegate) {
+        return (ObjectStore) Proxy.newProxyInstance(
+                ObjectStore.class.getClassLoader(),
+                new Class<?>[] { ObjectStore.class },
+                (proxy, method, args) -> {
+                    var result = method.invoke(delegate, args);
+                    return result instanceof CompletionStage<?> stage ? asUnconvertibleStage(stage) : result;
+                });
+    }
+
+    private static Object asUnconvertibleStage(CompletionStage<?> stage) {
+        return Proxy.newProxyInstance(
+                CompletionStage.class.getClassLoader(),
+                new Class<?>[] { CompletionStage.class },
+                (proxy, method, args) -> {
+                    if (method.getName().equals("toCompletableFuture")) {
+                        throw new UnsupportedOperationException("this stage does not interoperate");
+                    }
+                    var result = method.invoke(stage, args);
+                    return result instanceof CompletionStage<?> next ? asUnconvertibleStage(next) : result;
+                });
+    }
+
+    private record FetchAwaitingTopicNames(Set<Uuid> askedFor, CompletionStage<ResponseFilterResult> result) {
+    }
+
+    private static FetchAwaitingTopicNames fetchWhileTopicNamesNeverArrive(
+            ClaimCheckFilter targetFilter, FetchResponseData response) {
+        var header = new ResponseHeaderData().setCorrelationId(4);
+        var delegate = MockFilterContext.builder(header, response).build();
+        var askedFor = new HashSet<Uuid>();
+        var context = answeringTopicNames(delegate, topicIds -> {
+            askedFor.addAll(topicIds);
+            return new CompletableFuture<>();
+        });
+        return new FetchAwaitingTopicNames(
+                askedFor, targetFilter.onFetchResponse((short) 13, header, response, context));
+    }
+
+    private static List<Set<Uuid>> fetchAnsweringTopicNames(
+            ClaimCheckFilter targetFilter, FetchResponseData response, Set<Uuid> unresolvable) {
+        var header = new ResponseHeaderData().setCorrelationId(5);
+        var builder = MockFilterContext.builder(header, response);
+        for (var topic : response.responses()) {
+            if (unresolvable.contains(topic.topicId())) {
+                builder.withTopicNameError(
+                        topic.topicId(), new TopicNameMappingException(Errors.UNKNOWN_TOPIC_ID, "unknown"));
+            } else {
+                builder.withTopicName(topic.topicId(), ORDERS_TOPIC);
+            }
+        }
+        var delegate = builder.build();
+        var lookups = new ArrayList<Set<Uuid>>();
+        var context = answeringTopicNames(delegate, topicIds -> {
+            lookups.add(topicIds);
+            return delegate.topicNames(topicIds);
+        });
+        targetFilter.onFetchResponse((short) 13, header, response, context).toCompletableFuture().join();
+        return lookups;
+    }
+
+    private static FilterContext answeringTopicNames(
+            FilterContext delegate, Function<Set<Uuid>, Object> answer) {
+        return (FilterContext) Proxy.newProxyInstance(
+                FilterContext.class.getClassLoader(),
+                new Class<?>[] { FilterContext.class },
+                (proxy, method, args) -> {
+                    if (method.getName().equals("topicNames")) {
+                        return answer.apply(((Collection<?>) args[0]).stream()
+                                .map(Uuid.class::cast)
+                                .collect(Collectors.toSet()));
+                    }
+                    return method.invoke(delegate, args);
+                });
+    }
+
     private ClaimCheckFilter newFilter(StorageResolver customResolver, ObjectStore customStore) {
-        return new ClaimCheckFilter(customResolver, customStore, codec, DEFAULT_THRESHOLD, MAX_VALUE_BYTES, null);
+        return newFilter(customResolver, customStore, DEFAULT_LIMITS);
+    }
+
+    private ClaimCheckFilter newFilter(
+            StorageResolver customResolver, ObjectStore customStore, FetchLimits limits) {
+        return new ClaimCheckFilter(
+                customResolver, customStore, codec, DEFAULT_THRESHOLD, MAX_VALUE_BYTES, limits, null);
+    }
+
+    private ClaimCheckFilter filterLimitedTo(long maxBytes, int maxRecords) {
+        return newFilter(resolver, store, new FetchLimits(maxBytes, maxRecords));
+    }
+
+    private byte[] storedEnvelope() {
+        return offloadAndGetEnvelope(ORDERS_TOPIC, LARGE_VALUE);
+    }
+
+    private byte[] envelopeDeclaring(long originalSize) {
+        return codec.encode(new ClaimCheckEnvelope(
+                originalSize, ClaimCheckSupport.sha256(LARGE_VALUE), ORDERS_STORAGE_ID));
+    }
+
+    private static byte[][] batch(byte[]... values) {
+        return values;
+    }
+
+    private static void leaveMorePartitionsWaitingThanAreRemembered(ClaimCheckFilter limited, byte[] envelope) {
+        runFetch(limited, fetchOfPartitions(envelope, IntStream.rangeClosed(0, 1001).toArray()));
+    }
+
+    private static FetchResponseData fetchTwoPartitions(ClaimCheckFilter limited, byte[] envelope) {
+        var fetch = twoPartitionFetch(envelope);
+        runFetch(limited, fetch);
+        return fetch;
+    }
+
+    private static void addPartition(FetchResponseData fetch, MemoryRecords records) {
+        fetch.responses().add(topicFetch(ORDERS_TOPIC, Uuid.ZERO_UUID, 1, records));
+    }
+
+    private static FetchResponseData.PartitionData firstPartitionOfTopic(FetchResponseData fetch, int topic) {
+        return fetch.responses().get(topic).partitions().getFirst();
+    }
+
+    private static void assertServed(FetchResponseData.PartitionData partition, List<Long> expectedOffsets) {
+        assertEquals(Errors.NONE.code(), partition.errorCode());
+        assertEquals(expectedOffsets, offsets(partition));
+    }
+
+    private static void assertFailed(FetchResponseData.PartitionData partition, Errors expected) {
+        assertEquals(expected.code(), partition.errorCode());
+        assertEquals(0, ((MemoryRecords) partition.records()).sizeInBytes());
+    }
+
+    private static void assertEveryValueRestored(FetchResponseData.PartitionData partition) {
+        collectRecords((MemoryRecords) partition.records())
+                .forEach(record -> assertArrayEquals(LARGE_VALUE, toBytes(record.value())));
+    }
+
+    private static void assertOneBatchCompressedWith(
+            CompressionType expected, FetchResponseData.PartitionData partition) {
+        var batches = collectBatches((MemoryRecords) partition.records());
+        assertEquals(1, batches.size());
+        assertEquals(expected, batches.getFirst().compressionType());
+    }
+
+    private static void assertEndsWithAControlBatch(int batchCount, FetchResponseData.PartitionData partition) {
+        var batches = collectBatches((MemoryRecords) partition.records());
+        assertEquals(batchCount, batches.size());
+        assertTrue(batches.getLast().isControlBatch());
+    }
+
+    private static List<Long> offsets(FetchResponseData.PartitionData partition) {
+        return collectRecords((MemoryRecords) partition.records()).stream().map(Record::offset).toList();
+    }
+
+    private static List<Integer> restoredPerPartition(FetchResponseData response) {
+        return response.responses().getFirst().partitions().stream()
+                .map(partition -> offsets(partition).size())
+                .toList();
+    }
+
+    private static FetchResponseData twoPartitionFetch(byte[] envelope) {
+        var response = fetchResponse(ORDERS_TOPIC, oneRecordBatches(0L, 2, envelope));
+        response.responses().getFirst().partitions().add(
+                new FetchResponseData.PartitionData()
+                        .setPartitionIndex(1)
+                        .setErrorCode(Errors.NONE.code())
+                        .setRecords(oneRecordBatches(0L, 2, envelope)));
+        return response;
+    }
+
+    private static FetchResponseData fetchOfPartitions(byte[] envelope, int... partitions) {
+        var topic = new FetchResponseData.FetchableTopicResponse().setTopic(ORDERS_TOPIC).setTopicId(Uuid.ZERO_UUID);
+        for (int partition : partitions) {
+            topic.partitions().add(
+                    new FetchResponseData.PartitionData()
+                            .setPartitionIndex(partition)
+                            .setErrorCode(Errors.NONE.code())
+                            .setRecords(singleRecord(envelope)));
+        }
+        var response = new FetchResponseData();
+        response.responses().add(topic);
+        return response;
+    }
+
+    private static MemoryRecords recordBatches(CompressionType compressionType, byte[][]... batches) {
+        var builder = new BatchAwareMemoryRecordsBuilder(new ByteBufferOutputStream(2048));
+        long offset = 0L;
+        for (var values : batches) {
+            builder.addBatch(RecordBatch.CURRENT_MAGIC_VALUE, Compression.of(compressionType).build(),
+                    TimestampType.CREATE_TIME, offset, RecordBatch.NO_TIMESTAMP,
+                    -1L, (short) -1, -1, false, false, 0, RecordBatch.NO_TIMESTAMP);
+            for (var value : values) {
+                builder.appendWithOffset(offset++, 1L, null, value, Record.EMPTY_HEADERS);
+            }
+        }
+        return builder.build();
     }
 
     private void assertFetchError(String topic, byte[] rawValue, Errors expectedError) {
@@ -531,6 +1262,16 @@ class ClaimCheckFilterTest {
         return targetFilter.onFetchResponse(
                 (short) 12, header, response, MockFilterContext.builder(header, response).build()
         ).toCompletableFuture().join();
+    }
+
+    private static void runFetchByTopicId(
+            ClaimCheckFilter targetFilter, FetchResponseData response, Uuid knownId, Uuid unknownId) {
+        var header = new ResponseHeaderData().setCorrelationId(3);
+        var context = MockFilterContext.builder(header, response)
+                .withTopicName(knownId, ORDERS_TOPIC)
+                .withTopicNameError(unknownId, new TopicNameMappingException(Errors.UNKNOWN_TOPIC_ID, "unknown"))
+                .build();
+        targetFilter.onFetchResponse((short) 13, header, response, context).toCompletableFuture().join();
     }
 
     private static FilterContext realResultContext(RequestHeaderData header, ProduceRequestData request) {
@@ -654,6 +1395,31 @@ class ClaimCheckFilterTest {
         long offset = 0L;
         for (var rec : records) {
             builder.appendWithOffset(offset++, rec.timestamp(), rec.key(), rec.value(), rec.headers());
+        }
+        return builder.build();
+    }
+
+    private static MemoryRecords legacyBatches(byte magic, byte[][]... batches) {
+        var buffer = ByteBuffer.allocate(1 << 20);
+        long offset = 0L;
+        for (var values : batches) {
+            var builder = MemoryRecords.builder(buffer, magic, Compression.of(CompressionType.GZIP).build(),
+                    TimestampType.CREATE_TIME, offset);
+            for (var value : values) {
+                builder.appendWithOffset(offset++, 1L, null, value);
+            }
+            builder.close();
+        }
+        return MemoryRecords.readableRecords(buffer.flip());
+    }
+
+    private static MemoryRecords oneRecordBatches(long firstOffset, int count, byte[] value) {
+        var builder = new BatchAwareMemoryRecordsBuilder(new ByteBufferOutputStream(2048));
+        for (int i = 0; i < count; i++) {
+            long offset = firstOffset + i;
+            builder.addBatch(RecordBatch.CURRENT_MAGIC_VALUE, Compression.NONE, TimestampType.CREATE_TIME,
+                    offset, RecordBatch.NO_TIMESTAMP, -1L, (short) -1, -1, false, false, 0, RecordBatch.NO_TIMESTAMP);
+            builder.appendWithOffset(offset, 1L, null, value, Record.EMPTY_HEADERS);
         }
         return builder.build();
     }

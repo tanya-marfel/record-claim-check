@@ -53,7 +53,8 @@ public final class ClaimCheck implements FilterFactory<ClaimCheckConfig, ClaimCh
                 objectStore,
                 new EnvelopeCodec(),
                 config.thresholdBytes(),
-                config.maxValueBytes()
+                config.maxValueBytes(),
+                config.fetchLimits()
         );
     }
 
@@ -67,6 +68,7 @@ public final class ClaimCheck implements FilterFactory<ClaimCheckConfig, ClaimCh
                 resources.envelopeCodec(),
                 resources.defaultThresholdBytes(),
                 resources.maxValueBytes(),
+                resources.fetchLimits(),
                 context.filterDispatchExecutor()
         );
     }
@@ -175,12 +177,14 @@ public final class ClaimCheck implements FilterFactory<ClaimCheckConfig, ClaimCh
             ObjectStore objectStore,
             EnvelopeCodec envelopeCodec,
             long defaultThresholdBytes,
-            long maxValueBytes
+            long maxValueBytes,
+            FetchLimits fetchLimits
     ) {
         public Resources {
             Objects.requireNonNull(resolver, "resolver");
             Objects.requireNonNull(objectStore, "objectStore");
             Objects.requireNonNull(envelopeCodec, "envelopeCodec");
+            Objects.requireNonNull(fetchLimits, "fetchLimits");
         }
     }
 }

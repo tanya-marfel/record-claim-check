@@ -75,10 +75,11 @@ Every produce failure in these steps rejects the whole request: partitions witho
 1. Inspect each non-control record value with a zero-copy `KRC1` magic prefix check followed by `EnvelopeCodec.decode`.
    Values that do not begin with `KRC1` pass through unchanged.
 2. Malformed envelopes or envelopes whose declared `originalSize > maxValueBytes` fail the affected partition with
-   `CORRUPT_MESSAGE` before calling `ObjectStore.get`.
+   `CORRUPT_MESSAGE` before calling `ObjectStore.get`, if their batch is within the fetch limits (step 5).
 3. When Fetch v13+ provides a `topicId` without a topic name, resolve names asynchronously via
-   `FilterContext.topicNames(...)` (only for topics containing `KRC1` envelopes; failing lookup fails the partition with
-   `UNKNOWN_SERVER_ERROR`).
+   `FilterContext.topicNames(...)` (one call per response, for the partitions that would download if every partition
+   before them succeeded; a failed lookup fails the partition with `UNKNOWN_SERVER_ERROR` once a batch of it is within
+   the fetch limits, and a malformed or oversized envelope within them takes precedence).
 4. Resolve `(topic, storageId)` via `StorageResolver.resolveForFetch(topic, storageId)` (both `active` and `readOnly`
    mappings qualify):
     - `UnknownStorageId` -> partition error `UNKNOWN_SERVER_ERROR` (transient retry on Java consumer).
@@ -86,11 +87,18 @@ Every produce failure in these steps rejects the whole request: partitions witho
       substitution, [ADR 0006](adr/0006-resolve-references-within-configured-storage.md)).
     - `Found(mapping)` -> derive `{keyPrefix}{topic}/{sha256hex}` and download asynchronously via `ObjectStore`, passing
       the envelope's `originalSize` as the largest payload the store may accept.
-5. Verify downloaded byte length and SHA-256 against the envelope before rewriting the partition via `RecordStream`;
+5. Before downloading, and before an envelope of steps 2 and 4 fails its partition, `FetchAllowance` takes whole record batches until the response reaches `maxFetchRestoredBytes`
+   or `maxFetchRestoredRecords`. Partitions waiting for a turn are taken first, then the
+   others in response order. Each is cut before the first batch that does not fit, apart from the first batch with an
+   envelope that the response takes, which is taken whatever its size. If a failure lets in a partition whose topic name
+   was not looked up, that partition is cut before its first batch with an envelope instead. Partitions cut without any
+   restored batch go first in the next response on the connection. Kroxylicious allows the whole restore 20 s and then closes
+   the connection, which the limits do not guard against ([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)).
+6. Verify downloaded byte length and SHA-256 against the envelope before rewriting the partition via `RecordStream`;
    mismatches or missing objects (`NOT_FOUND`) fail the affected partition with `CORRUPT_MESSAGE`, while transient/auth
    store errors and an object larger than the envelope declares fail it with `UNKNOWN_SERVER_ERROR`.
-6. Clear records (`MemoryRecords.EMPTY`) only on failed partitions; unrelated partitions in the same fetch response may
-   still succeed.
+7. Clear the records of failed partitions. Shorten each cut partition to the batches before the cut, without an error.
+   Unrelated partitions in the same fetch response may still succeed.
 
 ## Component Interactions
 
@@ -231,6 +239,10 @@ Objects within one request are moved one at a time. On produce, the first failed
 fails the request. On fetch, a failed download fails only its own partition and skips that partition's remaining
 objects; the other partitions in the response are still restored.
 
+One fetch response restores a limited amount ([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)). `FetchRestorer`
+keeps, for its connection, the partitions that are waiting for a turn in `WaitingTurns`, which remembers a limited number
+of absent ones. Nothing limits the total across connections.
+
 ## Package Structure and Implementation Status
 
 | Package                            | Responsibility                                                                                                                                                    | Status                                                                               |
@@ -259,7 +271,7 @@ objects; the other partitions in the response are still restored.
     - under `src/test` only: `InMemoryObjectStore`, `InMemoryObjectStoreConfig`
 - **`io.github.tm.claimcheck`:** `ClaimCheck` (`FilterFactory`), `ClaimCheckConfig`, `ClaimCheckFilter`
   (`ProduceRequestFilter`, `FetchResponseFilter`), plus package-private `ProduceOffloader`, `FetchRestorer`,
-  `RecordValueRewriter`, `ClaimCheckSupport`
+  `RecordValueRewriter`, `ClaimCheckSupport`, `FetchAllowance`, `WaitingTurns`, and the public `FetchLimits`
 
 ## Plugin and Extension Architecture
 
@@ -494,5 +506,5 @@ nor can make it.
 - [Filter implementation rules](implementation-rules.md)
 - [Set up claim check for a team's topics](guides/set-up-claim-check.md)
 - [Technology stack and dependencies](tech-stack.md)
-- [Architecture Decision Records (0001-0011)](adr)
+- [Architecture Decision Records (0001-0012)](adr)
 - [Binary arithmetic guide for the envelope codec](guides/binary-arithmetic.md)

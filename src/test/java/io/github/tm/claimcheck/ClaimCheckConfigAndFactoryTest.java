@@ -26,6 +26,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -115,11 +116,14 @@ class ClaimCheckConfigAndFactoryTest {
                 new InMemoryObjectStoreConfig("secret-store-id"),
                 ORDERS_OWNERSHIP,
                 null,
+                null,
+                null,
                 null
         );
 
         assertEquals(ClaimCheckConfig.DEFAULT_THRESHOLD_BYTES, config.thresholdBytes());
         assertEquals(ClaimCheckConfig.DEFAULT_MAX_VALUE_BYTES, config.maxValueBytes());
+        assertEquals(new FetchLimits(67_108_864L, 500), config.fetchLimits());
 
         var text = config.toString();
         assertFalse(text.contains("/secret/path/mappings.yaml"));
@@ -131,9 +135,9 @@ class ClaimCheckConfigAndFactoryTest {
     @ValueSource(strings = { "   " })
     void rejectsBlankPluginNames(String blank) {
         assertThrows(IllegalArgumentException.class, () -> new ClaimCheckConfig(
-                blank, null, "InMemoryObjectStore", null, ORDERS_OWNERSHIP, 1024L, 4096L));
+                blank, null, "InMemoryObjectStore", null, ORDERS_OWNERSHIP, 1024L, 4096L, null, null));
         assertThrows(IllegalArgumentException.class, () -> new ClaimCheckConfig(
-                "FileMappingSource", null, blank, null, ORDERS_OWNERSHIP, 1024L, 4096L));
+                "FileMappingSource", null, blank, null, ORDERS_OWNERSHIP, 1024L, 4096L, null, null));
     }
 
     @Test
@@ -253,14 +257,14 @@ class ClaimCheckConfigAndFactoryTest {
         var factory = new ClaimCheck();
 
         var badMapping = new ClaimCheckConfig(
-                "UnknownMappingSource", null, "InMemoryObjectStore", null, ORDERS_OWNERSHIP, 1024L, 4096L);
+                "UnknownMappingSource", null, "InMemoryObjectStore", null, ORDERS_OWNERSHIP, 1024L, 4096L, null, null);
         var mappingEx = assertThrows(
                 UnknownPluginInstanceException.class, () -> factory.initialize(context, badMapping));
         assertTrue(mappingEx.getMessage().contains("FileMappingSource"));
 
         var badStore = new ClaimCheckConfig(
                 "FileMappingSource", new FileMappingSourceConfig("/tmp/unused.yaml"),
-                "UnknownObjectStore", null, ORDERS_OWNERSHIP, 1024L, 4096L);
+                "UnknownObjectStore", null, ORDERS_OWNERSHIP, 1024L, 4096L, null, null);
         var storeEx = assertThrows(
                 UnknownPluginInstanceException.class, () -> factory.initialize(context, badStore));
         assertTrue(storeEx.getMessage().contains("InMemoryObjectStore"));
@@ -277,7 +281,7 @@ class ClaimCheckConfigAndFactoryTest {
         );
 
         var config = new ClaimCheckConfig(
-                "FakeMapping", null, "FailingStore", null, ORDERS_OWNERSHIP, 1024L, 4096L);
+                "FakeMapping", null, "FailingStore", null, ORDERS_OWNERSHIP, 1024L, 4096L, null, null);
 
         assertThrows(IllegalStateException.class, () -> new ClaimCheck().initialize(context, config));
         assertTrue(sourceClosed.get());
@@ -295,11 +299,35 @@ class ClaimCheckConfigAndFactoryTest {
 
         var factory = new ClaimCheck();
         var config = new ClaimCheckConfig(
-                "FakeMapping", null, "FakeStore", null, ORDERS_OWNERSHIP, 1024L, 4096L);
+                "FakeMapping", null, "FakeStore", null, ORDERS_OWNERSHIP, 1024L, 4096L, null, null);
         var resources = factory.initialize(context, config);
 
         assertThrows(IllegalStateException.class, () -> factory.close(resources));
         assertTrue(storeClosed.get());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "0, 500, maxFetchRestoredBytes",
+            "-1, 500, maxFetchRestoredBytes",
+            "2147483648, 500, maxFetchRestoredBytes",
+            "1024, 0, maxFetchRestoredRecords",
+            "1024, -1, maxFetchRestoredRecords"
+    })
+    void rejectsFetchLimitsOutOfRange(long maxBytes, int maxRecords, String property) {
+        var rejected = assertThrows(IllegalArgumentException.class, () -> new ClaimCheckConfig(
+                "FileMappingSource", null, "InMemoryObjectStore", null, ORDERS_OWNERSHIP,
+                1024L, 4096L, maxBytes, maxRecords));
+
+        assertTrue(rejected.getMessage().startsWith(property));
+    }
+
+    @Test
+    void acceptsFetchLimitsBelowTheLargestValueAllowed() {
+        var config = new ClaimCheckConfig(
+                "FileMappingSource", null, "InMemoryObjectStore", null, ORDERS_OWNERSHIP, 1024L, 4096L, 1L, 1);
+
+        assertEquals(new FetchLimits(1L, 1), config.fetchLimits());
     }
 
     private static ClaimCheckConfig configWith(
@@ -308,7 +336,7 @@ class ClaimCheckConfigAndFactoryTest {
             Long maxValueBytes
     ) {
         return new ClaimCheckConfig(
-                "FileMappingSource", null, "InMemoryObjectStore", null, ownership, thresholdBytes, maxValueBytes);
+                "FileMappingSource", null, "InMemoryObjectStore", null, ownership, thresholdBytes, maxValueBytes, null, null);
     }
 
     private FilterFactoryContext serviceLoaderContext() {
