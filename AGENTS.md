@@ -14,6 +14,8 @@ during produce and restores them during fetch, without requiring changes to prod
 - Use JUnit Jupiter and the existing Kroxylicious test-support dependencies for tests.
 - Follow the existing code style and package structure as implementation is added. Prefer small, focused changes and
   avoid unrelated refactoring.
+- Do not add inline comments. Code that needs one to be understood is not clean yet: rename, or extract a variable or
+  method whose name says it.
 - Preserve unrelated local changes. Do not commit generated output, caches, IDE metadata, or credentials.
 
 ## Conventional commits
@@ -116,6 +118,8 @@ When creating commits, use the Conventional Commits format:
   this requirement with assertions that merely duplicate the implementation.
 - Put unit tests in `src/test/java` and fixtures in `src/test/resources`, following the production package structure.
   Keep tests deterministic and independent of execution order.
+- Write each test so that it reads as a sequence of steps. Move value definitions, setup, and multi-line assertions into
+  methods whose names say what the step does.
 - Use isolated fakes or mocks for unit tests. Add integration tests when correctness depends on Kafka, Kroxylicious, or
   S3 interactions; use disposable local services or containers and document their prerequisites.
 - Tests must not require production credentials, contact production resources, or depend on a developer's personal AWS
