@@ -261,46 +261,23 @@ class ClaimCheckFilterTest {
 
     @Test
     void offloadsEveryValueThatStartsLikeAnEnvelopeWhateverItsSize() {
-        var magicOnly = utf8("KRC1");
-        var text = utf8("KRC1 is only how this text starts");
-        var envelope = codec.encode(new ClaimCheckEnvelope(
-                LARGE_VALUE.length, ClaimCheckSupport.sha256(LARGE_VALUE), ORDERS_STORAGE_ID));
-        var atThreshold = bytesOf('A', (int) DEFAULT_THRESHOLD);
-        System.arraycopy(magicOnly, 0, atThreshold, 0, magicOnly.length);
-        var values = List.of(magicOnly, text, envelope, atThreshold);
-        var produce = produceRequest(ORDERS_TOPIC, records(values.stream()
-                .map(value -> new SimpleRecord(1L, null, value))
-                .toArray(SimpleRecord[]::new)));
+        var values = valuesThatStartLikeAnEnvelope();
 
-        assertFalse(runProduce(filter, produce).shortCircuitResponse());
+        var produced = produceOrders(values);
+        assertEachStoredAsReference(values, produced);
 
-        assertEquals(values.size(), store.putCount());
-        var produced = firstProducedRecords(produce);
-        var stored = collectRecords(produced);
-        for (int i = 0; i < values.size(); i++) {
-            var reference = codec.decode(toBytes(stored.get(i).value())).orElseThrow();
-            assertArrayEquals(ClaimCheckSupport.sha256(values.get(i)), reference.sha256());
-        }
-
-        var fetch = fetchResponse(ORDERS_TOPIC, produced);
-        runFetch(filter, fetch);
-
-        var part = firstFetchedPartition(fetch);
-        assertEquals(Errors.NONE.code(), part.errorCode());
-        var restored = collectRecords((MemoryRecords) part.records());
-        for (int i = 0; i < values.size(); i++) {
-            assertArrayEquals(values.get(i), toBytes(restored.get(i).value()));
-        }
+        var fetched = fetchOrders(produced);
+        assertValues(values, fetched);
     }
 
     @Test
     void keepsAValueShorterThanTheMagicInTheRecord() {
-        var produce = produceRequest(ORDERS_TOPIC, singleRecord(utf8("KRC")));
+        var values = List.of(utf8("KRC"));
 
-        assertFalse(runProduce(filter, produce).shortCircuitResponse());
+        var produced = produceOrders(values);
 
         assertEquals(0, store.putCount());
-        assertArrayEquals(utf8("KRC"), toBytes(collectRecords(firstProducedRecords(produce)).getFirst().value()));
+        assertValues(values, produced);
     }
 
     @Test
@@ -1286,6 +1263,52 @@ class ClaimCheckFilterTest {
         var part = firstFetchedPartition(fetch);
         assertEquals(expectedError.code(), part.errorCode());
         assertEquals(0, ((MemoryRecords) part.records()).sizeInBytes());
+    }
+
+    private List<byte[]> valuesThatStartLikeAnEnvelope() {
+        return List.of(
+                utf8("KRC1"),
+                utf8("KRC1 is only how this text starts"),
+                envelopeDeclaring(LARGE_VALUE.length),
+                startingWithMagic((int) DEFAULT_THRESHOLD));
+    }
+
+    private static byte[] startingWithMagic(int length) {
+        return utf8("KRC1" + "x".repeat(length - "KRC1".length()));
+    }
+
+    private MemoryRecords produceOrders(List<byte[]> values) {
+        var simpleRecords = values.stream()
+                .map(value -> new SimpleRecord(1L, null, value))
+                .toArray(SimpleRecord[]::new);
+        var produce = produceRequest(ORDERS_TOPIC, records(simpleRecords));
+        assertFalse(runProduce(filter, produce).shortCircuitResponse());
+        return firstProducedRecords(produce);
+    }
+
+    private MemoryRecords fetchOrders(MemoryRecords stored) {
+        var fetch = fetchResponse(ORDERS_TOPIC, stored);
+        runFetch(filter, fetch);
+        var partition = firstFetchedPartition(fetch);
+        assertEquals(Errors.NONE.code(), partition.errorCode());
+        return (MemoryRecords) partition.records();
+    }
+
+    private void assertEachStoredAsReference(List<byte[]> values, MemoryRecords stored) {
+        var expectedDigests = values.stream().map(ClaimCheckSupport::sha256).toArray();
+        var referencedDigests = valuesOf(stored).stream()
+                .map(value -> codec.decode(value).orElseThrow().sha256())
+                .toArray();
+        assertEquals(values.size(), store.putCount());
+        assertArrayEquals(expectedDigests, referencedDigests);
+    }
+
+    private static void assertValues(List<byte[]> expected, MemoryRecords records) {
+        assertArrayEquals(expected.toArray(), valuesOf(records).toArray());
+    }
+
+    private static List<byte[]> valuesOf(MemoryRecords records) {
+        return collectRecords(records).stream().map(record -> toBytes(record.value())).toList();
     }
 
     private byte[] offloadAndGetEnvelope(String topic, byte[] payload) {

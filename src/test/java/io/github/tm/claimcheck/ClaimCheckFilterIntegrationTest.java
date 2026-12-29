@@ -190,10 +190,8 @@ class ClaimCheckFilterIntegrationTest {
 
         produce(new ProducerRecord<>(topic, utf8("magic"), value));
 
-        var direct = consumeDirectFromBroker(topic, 1);
-        var reference = new EnvelopeCodec().decode(direct.getFirst().value()).orElseThrow();
-        assertEquals(value.length, reference.originalSize());
-        assertArrayEquals(value, consumeViaProxy(topic, "group-magic-" + topic, 1).getFirst().value());
+        assertBrokerHoldsReferenceTo(topic, value);
+        assertProxyReturns(topic, value);
     }
 
     @Test
@@ -350,6 +348,16 @@ class ClaimCheckFilterIntegrationTest {
     private static void assertNoPollExceeds(int limit, List<List<ConsumerRecord<byte[], byte[]>>> polls) {
         int largestPoll = polls.stream().mapToInt(List::size).max().orElse(0);
         assertTrue(largestPoll <= limit, "one fetch restored " + largestPoll + " records");
+    }
+
+    private void assertBrokerHoldsReferenceTo(String topic, byte[] value) {
+        var stored = consumeDirectFromBroker(topic, 1).getFirst().value();
+        var reference = new EnvelopeCodec().decode(stored).orElseThrow();
+        assertArrayEquals(ClaimCheckSupport.sha256(value), reference.sha256());
+    }
+
+    private void assertProxyReturns(String topic, byte[] value) {
+        assertArrayEquals(value, consumeViaProxy(topic, "group-magic-" + topic, 1).getFirst().value());
     }
 
     private String createUniqueTopic(String prefix) throws Exception {
