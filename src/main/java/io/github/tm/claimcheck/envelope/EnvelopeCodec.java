@@ -106,11 +106,7 @@ public class EnvelopeCodec {
      * Whether {@code value} starts with the envelope magic, so that {@link #decodeBuffer} would read it as an
      * envelope, well-formed or not. Does not mutate the buffer's position or limit.
      */
-    public boolean hasMagic(ByteBuffer value) {
-        return startsWithMagic(value);
-    }
-
-    private static boolean startsWithMagic(ByteBuffer value) {
+    public static boolean startsWithMagic(ByteBuffer value) {
         if (value == null || value.remaining() < MAGIC.length) {
             return false;
         }

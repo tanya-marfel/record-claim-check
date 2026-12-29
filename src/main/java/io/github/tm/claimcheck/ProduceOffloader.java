@@ -185,7 +185,7 @@ final class ProduceOffloader {
             return;
         }
         // A value that starts like an envelope is offloaded at any size, because fetch would read it as one.
-        if (size <= topic.effectiveThreshold() && !envelopeCodec.hasMagic(valueBuf)) {
+        if (size <= topic.effectiveThreshold() && !EnvelopeCodec.startsWithMagic(valueBuf)) {
             return;
         }
 
