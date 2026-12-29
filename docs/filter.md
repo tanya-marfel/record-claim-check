@@ -87,7 +87,11 @@ The whole file is rejected, not single entries, when it cannot be parsed:
 
 ## What is offloaded
 
-On produce, a record value larger than the mapping's `thresholdBytes` is uploaded to the mapping's bucket and replaced with an envelope. The default threshold is 1 MiB (`1048576`). A value of exactly `thresholdBytes` stays in the record. On a topic with an `active` mapping, a value larger than `maxValueBytes` fails the produce. On other topics the limit does not apply, and the broker applies its own ([ADR 0008](adr/0008-team-owned-storage-mappings.md)).
+On produce, a record value larger than the mapping's `thresholdBytes` is uploaded to the mapping's bucket and replaced with an envelope. The default threshold is 1 MiB (`1048576`). A value of exactly `thresholdBytes` stays in the record.
+
+On a topic with an `active` mapping, a value that starts with `KRC1` is uploaded whatever its size, because fetch would read it as an [envelope](#envelope). The consumer gets the value back byte for byte. This includes a real envelope: a tool that copies envelopes read from the broker back through the proxy stores each one as an ordinary value, and its consumers receive the envelope bytes, not the value they reference.
+
+On a topic with an `active` mapping, a value larger than `maxValueBytes` fails the produce. On other topics the limit does not apply, and the broker applies its own ([ADR 0008](adr/0008-team-owned-storage-mappings.md)).
 
 These stay in the Kafka record:
 
@@ -116,7 +120,7 @@ An offloaded value is a big-endian buffer:
 
 The storage ID is 1 to 253 characters: lowercase letters, digits, `-`, and `.`. It names a storage mapping. The bucket, region, role, and key prefix are not stored in the envelope, and neither is the object key. The proxy derives them from the mapping.
 
-A value that does not start with `KRC1` is a normal record. On fetch it is returned unchanged. A value that starts with `KRC1` but has a bad version, a truncated header, a negative size, a storage ID length of 0 or one that does not match the remaining bytes, or an invalid storage ID fails the fetch. So does a digest or size that does not match the downloaded object.
+A value that does not start with `KRC1` is a normal record. On fetch it is returned unchanged. Fetch reads every value that does start with `KRC1` as an envelope, on every topic. Produce offloads such a value only on a topic with an `active` mapping. On an unmapped topic, on a topic with only a `readOnly` mapping, and for writes made directly to the broker, it reaches the log unchanged. A value that starts with `KRC1` but has a bad version, a truncated header, a negative size, a storage ID length of 0 or one that does not match the remaining bytes, or an invalid storage ID fails the fetch. So does a digest or size that does not match the downloaded object.
 
 ## Object keys
 

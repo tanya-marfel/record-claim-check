@@ -184,7 +184,8 @@ final class ProduceOffloader {
                     plan.topic, plan.partitionIndex(), size);
             return;
         }
-        if (size <= topic.effectiveThreshold()) {
+        var wouldBeReadAsEnvelope = EnvelopeCodec.startsWithMagic(valueBuf);
+        if (size <= topic.effectiveThreshold() && !wouldBeReadAsEnvelope) {
             return;
         }
 

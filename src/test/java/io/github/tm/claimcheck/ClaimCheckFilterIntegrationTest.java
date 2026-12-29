@@ -184,6 +184,17 @@ class ClaimCheckFilterIntegrationTest {
     }
 
     @Test
+    void smallValueThatStartsLikeAnEnvelopeRoundTripsThroughTheProxy() throws Exception {
+        var topic = createUniqueTopic("orders.magic");
+        var value = utf8("KRC1 is only how this text starts");
+
+        produce(new ProducerRecord<>(topic, utf8("magic"), value));
+
+        assertBrokerHoldsReferenceTo(topic, value);
+        assertProxyReturns(topic, value);
+    }
+
+    @Test
     void transientStoreFailureOnFetchRetriesAndSucceedsWithRealJavaConsumer() throws Exception {
         var topic = createUniqueTopic("orders.transient");
         var largePayload = filledBytes('T', 4096);
@@ -337,6 +348,16 @@ class ClaimCheckFilterIntegrationTest {
     private static void assertNoPollExceeds(int limit, List<List<ConsumerRecord<byte[], byte[]>>> polls) {
         int largestPoll = polls.stream().mapToInt(List::size).max().orElse(0);
         assertTrue(largestPoll <= limit, "one fetch restored " + largestPoll + " records");
+    }
+
+    private void assertBrokerHoldsReferenceTo(String topic, byte[] value) {
+        var stored = consumeDirectFromBroker(topic, 1).getFirst().value();
+        var reference = new EnvelopeCodec().decode(stored).orElseThrow();
+        assertArrayEquals(ClaimCheckSupport.sha256(value), reference.sha256());
+    }
+
+    private void assertProxyReturns(String topic, byte[] value) {
+        assertArrayEquals(value, consumeViaProxy(topic, "group-magic-" + topic, 1).getFirst().value());
     }
 
     private String createUniqueTopic(String prefix) throws Exception {

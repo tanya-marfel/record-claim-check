@@ -194,7 +194,7 @@ The proxy logs these messages at `WARN`. A store failure logs only its `reason`,
 | What you see | Likely cause | What to do |
 | --- | --- | --- |
 | No object in the bucket, and `Rejected storage mapping` | A field is invalid, the namespace does not own a topic, or the storage ID is used twice | Fix the reason given in the log line |
-| No object in the bucket, and no warning | No `active` mapping covers the topic, or the value is not larger than the threshold | Check `topics`, `state`, and `thresholdBytes`. A large value on an unmapped topic goes to the broker, which applies its own size limit; `maxValueBytes` does not apply to it |
+| No object in the bucket, and no warning | No `active` mapping covers the topic, or the value is not larger than the threshold and does not start with `KRC1` | Check `topics`, `state`, and `thresholdBytes`. A large value on an unmapped topic goes to the broker, which applies its own size limit; `maxValueBytes` does not apply to it |
 | `Failed to reload storage mappings` | The mapping file is missing or cannot be parsed. The previous mappings stay in use | Fix the [mapping file](../filter.md#mapping-file) |
 | `Conflicting active mappings` | Two `active` mappings cover the topic | Set one to `readOnly` or narrow its topics |
 | `Rejecting produce record exceeding maxValueBytes` | The value is too large | Send smaller values, or raise `maxValueBytes` |

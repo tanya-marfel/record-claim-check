@@ -260,6 +260,27 @@ class ClaimCheckFilterTest {
     }
 
     @Test
+    void offloadsEveryValueThatStartsLikeAnEnvelopeWhateverItsSize() {
+        var values = valuesThatStartLikeAnEnvelope();
+
+        var produced = produceOrders(values);
+        assertEachStoredAsReference(values, produced);
+
+        var fetched = fetchOrders(produced);
+        assertValues(values, fetched);
+    }
+
+    @Test
+    void keepsAValueShorterThanTheMagicInTheRecord() {
+        var values = List.of(utf8("KRC"));
+
+        var produced = produceOrders(values);
+
+        assertEquals(0, store.putCount());
+        assertValues(values, produced);
+    }
+
+    @Test
     void conflictingActiveMappingsFailProduceWithRequestTimedOut() {
         try (var conflictResolver = createResolver(
                 List.of(
@@ -1242,6 +1263,52 @@ class ClaimCheckFilterTest {
         var part = firstFetchedPartition(fetch);
         assertEquals(expectedError.code(), part.errorCode());
         assertEquals(0, ((MemoryRecords) part.records()).sizeInBytes());
+    }
+
+    private List<byte[]> valuesThatStartLikeAnEnvelope() {
+        return List.of(
+                utf8("KRC1"),
+                utf8("KRC1 is only how this text starts"),
+                envelopeDeclaring(LARGE_VALUE.length),
+                startingWithMagic((int) DEFAULT_THRESHOLD));
+    }
+
+    private static byte[] startingWithMagic(int length) {
+        return utf8("KRC1" + "x".repeat(length - "KRC1".length()));
+    }
+
+    private MemoryRecords produceOrders(List<byte[]> values) {
+        var simpleRecords = values.stream()
+                .map(value -> new SimpleRecord(1L, null, value))
+                .toArray(SimpleRecord[]::new);
+        var produce = produceRequest(ORDERS_TOPIC, records(simpleRecords));
+        assertFalse(runProduce(filter, produce).shortCircuitResponse());
+        return firstProducedRecords(produce);
+    }
+
+    private MemoryRecords fetchOrders(MemoryRecords stored) {
+        var fetch = fetchResponse(ORDERS_TOPIC, stored);
+        runFetch(filter, fetch);
+        var partition = firstFetchedPartition(fetch);
+        assertEquals(Errors.NONE.code(), partition.errorCode());
+        return (MemoryRecords) partition.records();
+    }
+
+    private void assertEachStoredAsReference(List<byte[]> values, MemoryRecords stored) {
+        var expectedDigests = values.stream().map(ClaimCheckSupport::sha256).toArray();
+        var referencedDigests = valuesOf(stored).stream()
+                .map(value -> codec.decode(value).orElseThrow().sha256())
+                .toArray();
+        assertEquals(values.size(), store.putCount());
+        assertArrayEquals(expectedDigests, referencedDigests);
+    }
+
+    private static void assertValues(List<byte[]> expected, MemoryRecords records) {
+        assertArrayEquals(expected.toArray(), valuesOf(records).toArray());
+    }
+
+    private static List<byte[]> valuesOf(MemoryRecords records) {
+        return collectRecords(records).stream().map(record -> toBytes(record.value())).toList();
     }
 
     private byte[] offloadAndGetEnvelope(String topic, byte[] payload) {
