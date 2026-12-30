@@ -28,7 +28,8 @@ import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
@@ -87,18 +88,19 @@ class S3StoreCallTimeoutTest {
         serverThread.shutdownNow();
     }
 
-    @Test
-    void anUploadThatGetsNoAnswerIsAbandonedAtTheCallersTimeout() throws InterruptedException {
-        assertTimesOut(store.put(ORDERS, OBJECT_KEY, new byte[] { 1 }, CALLER_TIMEOUT));
+    @ParameterizedTest
+    @EnumSource(S3Operation.class)
+    void aStalledCallIsAbandonedAtTheCallersTimeout(S3Operation operation) throws InterruptedException {
+        assertTimesOut(start(operation));
 
         assertConnectionDropped();
     }
 
-    @Test
-    void aDownloadWhoseBodyStopsArrivingIsAbandonedAtTheCallersTimeout() throws InterruptedException {
-        assertTimesOut(store.get(ORDERS, OBJECT_KEY, MAX_BYTES, CALLER_TIMEOUT));
-
-        assertConnectionDropped();
+    private CompletionStage<?> start(S3Operation operation) {
+        return switch (operation) {
+            case PUT -> store.put(ORDERS, OBJECT_KEY, new byte[] { 1 }, CALLER_TIMEOUT);
+            case GET -> store.get(ORDERS, OBJECT_KEY, MAX_BYTES, CALLER_TIMEOUT);
+        };
     }
 
     private static void assertTimesOut(CompletionStage<?> call) {

@@ -29,6 +29,8 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
@@ -155,13 +157,21 @@ class S3StoreCredentialBlockingTest {
         }
     }
 
-    @Test
-    void timeSpentSettingUpTheClientIsNotWaitedAgainForCredentials() {
+    @ParameterizedTest
+    @EnumSource(S3Operation.class)
+    void timeSpentSettingUpTheClientIsNotWaitedAgainForCredentials(S3Operation operation) {
         try (var store = new S3Store(new HeldClients(SETUP_TIME))) {
-            var stage = store.get(ORDERS, OBJECT_KEY, MAX_BYTES, SETUP_TIME);
+            var stage = start(store, operation, SETUP_TIME);
 
             assertEquals(Reason.TIMEOUT, reasonWithin(PROMPTLY, stage));
         }
+    }
+
+    private static CompletionStage<?> start(S3Store store, S3Operation operation, Duration timeout) {
+        return switch (operation) {
+            case PUT -> store.put(ORDERS, OBJECT_KEY, VALUE, timeout);
+            case GET -> store.get(ORDERS, OBJECT_KEY, MAX_BYTES, timeout);
+        };
     }
 
     @Test

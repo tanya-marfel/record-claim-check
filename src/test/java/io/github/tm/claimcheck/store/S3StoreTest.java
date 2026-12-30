@@ -118,12 +118,13 @@ class S3StoreTest {
         assertCallTimeoutIsJustUnder(TIMEOUT, requestSentFor(operation));
     }
 
-    @Test
-    void sendsNoRequestOnceLessThanAMillisecondIsLeft() {
+    @ParameterizedTest
+    @EnumSource(S3Operation.class)
+    void sendsNoRequestOnceLessThanAMillisecondIsLeft(S3Operation operation) {
         var spent = Duration.ofNanos(1);
 
-        assertEquals(Reason.TIMEOUT, reasonOf(store.get(ORDERS, OBJECT_KEY, MAX_BYTES, spent)));
-        assertEquals(List.of(), supplier.client().getRequests());
+        assertEquals(Reason.TIMEOUT, reasonOf(perform(operation, ORDERS, spent)));
+        assertEquals(List.of(), requestsSentFor(operation));
     }
 
     @Test
@@ -297,9 +298,20 @@ class S3StoreTest {
     }
 
     private CompletionStage<?> perform(S3Operation operation, StorageTarget target) {
+        return perform(operation, target, TIMEOUT);
+    }
+
+    private CompletionStage<?> perform(S3Operation operation, StorageTarget target, Duration timeout) {
         return switch (operation) {
-            case PUT -> store.put(target, OBJECT_KEY, ANY_VALUE, TIMEOUT);
-            case GET -> store.get(target, OBJECT_KEY, MAX_BYTES, TIMEOUT);
+            case PUT -> store.put(target, OBJECT_KEY, ANY_VALUE, timeout);
+            case GET -> store.get(target, OBJECT_KEY, MAX_BYTES, timeout);
+        };
+    }
+
+    private List<? extends AwsRequest> requestsSentFor(S3Operation operation) {
+        return switch (operation) {
+            case PUT -> supplier.client().putRequests();
+            case GET -> supplier.client().getRequests();
         };
     }
 
