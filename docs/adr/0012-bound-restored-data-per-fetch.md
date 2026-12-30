@@ -68,3 +68,22 @@ envelopes declare, and at most `maxFetchRestoredRecords` (500 by default) values
   on a topic with an `active` mapping ([ADR 0001](0001-offload-record-values-only.md)), so such an envelope reaches the
   log through a direct write to the broker, through the proxy to a topic with only a `readOnly` mapping, or from before
   produce offloaded it.
+
+## Amendment 2026-12-29
+
+Kroxylicious 0.25.0 gives a filter 20 seconds for one request or response, then closes the connection. The consumer
+repeated the same fetch, and the producer the same request, and neither made progress while the store stayed that slow.
+This replaces the consequence above that downloads run one at a time.
+
+- The store calls of one produce request or fetch response share 15 seconds. Up to 8 run at a time, and each gets what
+  is left as its timeout. An `ObjectStore` ends a call within that time.
+- On fetch, each partition is cut before the first batch that was not restored in full, without an error. A partition
+  that restored nothing is served first in the next response.
+- A later response would give the response's first batch no more time. If that batch is not restored and nothing comes
+  before it in its partition, the partition fails with `UNKNOWN_SERVER_ERROR`.
+- On produce, the request fails with `REQUEST_TIMED_OUT`.
+- Neither number is configurable. The time only has to stay below a limit that is not configurable either, and an
+  earlier version of the filter would fail to start on a new setting.
+
+A batch that cannot be restored within the time stays at its offset, and a request whose uploads cannot fit fails on
+every retry. Keeping downloaded values between retries, or splitting a batch, would change that and is not done here.

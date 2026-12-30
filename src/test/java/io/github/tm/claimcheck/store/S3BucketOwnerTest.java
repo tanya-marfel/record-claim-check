@@ -58,6 +58,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
  */
 class S3BucketOwnerTest {
 
+    private static final Duration TIMEOUT = Duration.ofSeconds(10);
     private static final StorageTarget ORDERS = TestTargets.ORDERS;
     private static final String OBJECT_KEY = "orders.large/0f1e2d3c";
     private static final byte[] VALUE = "a claim-checked value".getBytes(StandardCharsets.UTF_8);
@@ -116,7 +117,7 @@ class S3BucketOwnerTest {
     @Test
     void putSendsTheMappingsAccountAsTheExpectedBucketOwner() {
         try (var store = new S3Store(new StubClients())) {
-            store.put(ORDERS, OBJECT_KEY, VALUE).toCompletableFuture().join();
+            store.put(ORDERS, OBJECT_KEY, VALUE, TIMEOUT).toCompletableFuture().join();
         }
 
         assertEquals(List.of("PUT " + TestTargets.ORDERS_ACCOUNT_ID), ownersSeen,
@@ -127,7 +128,7 @@ class S3BucketOwnerTest {
     void getSendsTheMappingsAccountAsTheExpectedBucketOwner() {
         byte[] restored;
         try (var store = new S3Store(new StubClients())) {
-            restored = store.get(ORDERS, OBJECT_KEY, MAX_BYTES).toCompletableFuture().join();
+            restored = store.get(ORDERS, OBJECT_KEY, MAX_BYTES, TIMEOUT).toCompletableFuture().join();
         }
 
         assertEquals(List.of("GET " + TestTargets.ORDERS_ACCOUNT_ID), ownersSeen);
@@ -139,7 +140,7 @@ class S3BucketOwnerTest {
         status = HttpStatusCode.FORBIDDEN;
         try (var store = new S3Store(new StubClients())) {
             var failure = assertThrows(CompletionException.class,
-                    () -> store.get(ORDERS, OBJECT_KEY, MAX_BYTES).toCompletableFuture().join());
+                    () -> store.get(ORDERS, OBJECT_KEY, MAX_BYTES, TIMEOUT).toCompletableFuture().join());
 
             var denied = assertInstanceOf(ObjectStoreException.class, failure.getCause());
             assertEquals(Reason.ACCESS_DENIED, denied.reason(),

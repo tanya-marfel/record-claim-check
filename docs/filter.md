@@ -142,6 +142,7 @@ The filter fails closed: it never stores the original value on the broker after 
 | Two `active` mappings cover the topic | `REQUEST_TIMED_OUT` |
 | The topic name cannot be resolved from its topic ID | `REQUEST_TIMED_OUT` |
 | A value on a mapped topic is larger than `maxValueBytes` | `MESSAGE_TOO_LARGE` |
+| The uploads of a request do not finish within the [time limit](#time-limit) | `REQUEST_TIMED_OUT` |
 
 `REQUEST_TIMED_OUT` is retriable and does not make clients refresh metadata.
 
@@ -158,6 +159,7 @@ A failure covers the whole produce request. Nothing in it reaches the broker, in
 | No mapping has the envelope's storage ID | `UNKNOWN_SERVER_ERROR` |
 | The topic name cannot be resolved from its topic ID | `UNKNOWN_SERVER_ERROR` |
 | The object is larger than the envelope declares | `UNKNOWN_SERVER_ERROR` |
+| A response's first batch is not restored within the [time limit](#time-limit) | `UNKNOWN_SERVER_ERROR` |
 | The envelope is malformed, or declares more than `maxValueBytes` | `CORRUPT_MESSAGE` |
 | The object is missing | `CORRUPT_MESSAGE` |
 | The object is shorter than the envelope declares, or its digest does not match | `CORRUPT_MESSAGE` |
@@ -175,7 +177,7 @@ Never use `INVALID_RECORD`, `REQUEST_TIMED_OUT`, or `KAFKA_STORAGE_ERROR` on fet
 ### Download bounds
 
 - An object larger than the envelope declares is refused while it arrives, so the proxy never buffers it whole.
-- The client's call timeout covers the body, not only the response headers. A body that stops arriving ends the fetch.
+- The timeout of each download is what is left of the [time limit](#time-limit). It covers the body, not only the response headers, so a body that stops arriving ends the download.
 
 ### What failures reveal
 
@@ -193,7 +195,15 @@ One fetch response restores at most `maxFetchRestoredBytes`, counted from the or
 
 The limits cover one response. They do not bound the total across connections, and the proxy holds about twice the restored size while it rewrites the records. Before it decides what to restore, it also holds state for the envelopes in the response, including those beyond a cut, which the limits do not bound. A producer that writes many envelopes into one batch can exceed the limits, because a batch is never split.
 
-Downloads within a response run one at a time. Kroxylicious 0.25.0 closes the connection when restoring one response takes longer than 20 seconds, and no setting changes that time. The consumer then repeats the same fetch and makes no progress while the downloads stay that slow. Lower `maxFetchRestoredRecords` or `maxFetchRestoredBytes` so that one response finishes well within 20 seconds. This does not help when a single batch takes longer, because the first batch is restored whole.
+## Time limit
+
+Kroxylicious 0.25.0 closes the connection when a filter takes longer than 20 seconds over one request or response, and no setting changes that time. The filter therefore gives the store calls of each produce request and each fetch response 15 seconds between them ([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)). It makes up to 8 calls at a time and gives each what is left of the 15 seconds as its timeout. Neither number is configurable.
+
+When the time runs out on a fetch, the filter cuts each partition before its first batch that was not restored in full, and sets no error. The consumer fetches the rest next. A partition that restored nothing is served first in the next response on the same connection.
+
+A later response would give a response's first batch no more time. So if that batch is not restored and nothing comes before it in its partition, the partition fails with `UNKNOWN_SERVER_ERROR`. The consumer retries, and stays at that offset until the batch can be restored within the limit. Lowering `maxFetchRestoredRecords` does not help, because the first batch is restored whole.
+
+When the time runs out on a produce request, the whole request fails with `REQUEST_TIMED_OUT`, and nothing reaches the broker. A retry uploads every value again. A request whose uploads never fit in 15 seconds keeps failing until the producer gives up, and smaller producer requests (`batch.size`, `max.request.size`) help.
 
 ## Retention
 
@@ -252,7 +262,7 @@ Versions of the filter without fetch limits do not know `maxFetchRestoredBytes` 
 | `pathStyleAccess` | no | `false` | Path-style addressing for that endpoint. Test and development only |
 | `allowPlaintextEndpoint` | no | `false` | Accept an `http` S3 or STS endpoint. Local testing only |
 
-The envelope, object keys, ownership rule, error codes, how the size and fetch limits apply, and the rule that the filter never deletes are fixed. No plugin can change them. A store reports a failure as not found, access denied, throttled or unavailable, timeout, or other, and the filter chooses the error code.
+The envelope, object keys, ownership rule, error codes, how the size, fetch, and time limits apply, and the rule that the filter never deletes are fixed. No plugin can change them. A store reports a failure as not found, access denied, throttled or unavailable, timeout, or other, and the filter chooses the error code. A store also ends each call within the timeout the filter gives it.
 
 ### Invalid configuration
 

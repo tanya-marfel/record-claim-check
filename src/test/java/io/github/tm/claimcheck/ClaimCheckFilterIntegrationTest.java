@@ -22,6 +22,7 @@ import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import org.apache.kafka.clients.admin.NewTopic;
@@ -195,6 +196,31 @@ class ClaimCheckFilterIntegrationTest {
     }
 
     @Test
+    void uploadsThatWouldOutlastTheProxyLimitOneByOneRunSideBySide() throws Exception {
+        var topic = createUniqueTopic("orders.slow-produce");
+
+        store.slowPuts(Duration.ofSeconds(8));
+        var produced = produceOneBatch(topic, 3);
+        store.clearFaults();
+
+        assertProxyReturnsInOrder(topic, produced);
+    }
+
+    @Test
+    void aFetchThatRunsOutOfTimeReturnsWhatIsReadyAndTheRestFollows() throws Exception {
+        var topic = createUniqueTopic("orders.slow-fetch");
+        var quick = numberedPayload(1);
+        var slow = numberedPayload(2);
+        produceAsSeparateBatches(topic, quick, slow);
+        makeTheDownloadOutlastTheTimeBudget(topic, slow);
+        var consumer = subscribeViaProxy(topic, "group-slow-" + topic);
+
+        assertNextRecordIs(quick, consumer);
+        store.clearFaults();
+        assertNextRecordIs(slow, consumer);
+    }
+
+    @Test
     void transientStoreFailureOnFetchRetriesAndSucceedsWithRealJavaConsumer() throws Exception {
         var topic = createUniqueTopic("orders.transient");
         var largePayload = filledBytes('T', 4096);
@@ -215,8 +241,7 @@ class ClaimCheckFilterIntegrationTest {
         var largePayload = filledBytes('C', 4096);
         produce(new ProducerRecord<>(topic, utf8("k"), largePayload));
 
-        var objectKey = "claim-checks/" + topic + "/"
-                + HexFormat.of().formatHex(ClaimCheckSupport.sha256(largePayload));
+        var objectKey = objectKey(topic, largePayload);
         assertTrue(store.contains(ORDERS_BUCKET, objectKey));
 
         var corrupted = largePayload.clone();
@@ -274,6 +299,46 @@ class ClaimCheckFilterIntegrationTest {
         var consumed = pollUntilCount(subscribeReadCommittedViaProxy(topic), committed.size());
 
         assertEquals(committed, fingerprints(consumed));
+    }
+
+    private List<String> produceOneBatch(String topic, int count) throws Exception {
+        var producer = tester.producer(
+                Serdes.ByteArray(), Serdes.ByteArray(), Map.of(ProducerConfig.LINGER_MS_CONFIG, 1000));
+        var payloads = IntStream.range(0, count)
+                .mapToObj(ClaimCheckFilterIntegrationTest::numberedPayload)
+                .toList();
+        var sends = payloads.stream()
+                .map(payload -> producer.send(new ProducerRecord<>(topic, utf8("k"), payload)))
+                .toList();
+        producer.flush();
+        for (var send : sends) {
+            send.get(30, TimeUnit.SECONDS);
+        }
+        return payloads.stream().map(ClaimCheckFilterIntegrationTest::fingerprint).toList();
+    }
+
+    private void produceAsSeparateBatches(String topic, byte[] first, byte[] second) throws Exception {
+        produce(
+                new ProducerRecord<>(topic, utf8("first"), first),
+                new ProducerRecord<>(topic, utf8("second"), second));
+    }
+
+    private static void makeTheDownloadOutlastTheTimeBudget(String topic, byte[] value) {
+        store.slowGet(ORDERS_BUCKET, objectKey(topic, value), Duration.ofSeconds(60));
+    }
+
+    private void assertProxyReturnsInOrder(String topic, List<String> expected) {
+        var consumed = consumeViaProxy(topic, "group-slow-" + topic, expected.size());
+        assertEquals(expected, fingerprints(consumed));
+    }
+
+    private static void assertNextRecordIs(byte[] expected, Consumer<byte[], byte[]> consumer) {
+        var polls = pollsUntilCount(consumer, 1, Duration.ofSeconds(40));
+        assertArrayEquals(expected, polls.getLast().getFirst().value());
+    }
+
+    private static String objectKey(String topic, byte[] value) {
+        return "claim-checks/" + topic + "/" + fingerprint(value);
     }
 
     private Map<Integer, List<String>> produceAlternatingBetweenTwoPartitions(String topic, int count)

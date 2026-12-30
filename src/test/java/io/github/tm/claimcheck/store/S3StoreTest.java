@@ -7,6 +7,7 @@
 
 package io.github.tm.claimcheck.store;
 
+import java.time.Duration;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
@@ -53,6 +54,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class S3StoreTest {
 
+    private static final Duration TIMEOUT = Duration.ofSeconds(10);
     /** Generous bound for cases that are not about the size limit itself. */
     private static final long MAX_BYTES = 64 * 1024;
 
@@ -70,7 +72,7 @@ class S3StoreTest {
     void putSendsBucketKeyAndExpectedBucketOwner() {
         var value = "large-record-value".getBytes(StandardCharsets.UTF_8);
 
-        assertNull(join(store.put(ORDERS, OBJECT_KEY, value)));
+        assertNull(join(store.put(ORDERS, OBJECT_KEY, value, TIMEOUT)));
 
         var request = supplier.client().putRequests().getFirst();
         assertEquals(ORDERS_BUCKET, request.bucket());
@@ -108,12 +110,28 @@ class S3StoreTest {
                 "the attached provider must not render the access key id");
     }
 
+    @ParameterizedTest
+    @EnumSource(S3Operation.class)
+    void everyRequestCarriesTheCallersTimeoutAsItsCallTimeout(S3Operation operation) {
+        perform(operation);
+
+        assertCallTimeoutIsJustUnder(TIMEOUT, requestSentFor(operation));
+    }
+
+    @Test
+    void sendsNoRequestOnceLessThanAMillisecondIsLeft() {
+        var spent = Duration.ofNanos(1);
+
+        assertEquals(Reason.TIMEOUT, reasonOf(store.get(ORDERS, OBJECT_KEY, MAX_BYTES, spent)));
+        assertEquals(List.of(), supplier.client().getRequests());
+    }
+
     @Test
     void getReturnsTheStoredBytes() {
         var stored = "restored-record-value".getBytes(StandardCharsets.UTF_8);
         supplier.client().storedObject(stored);
 
-        assertArrayEquals(stored, join(store.get(ORDERS, OBJECT_KEY, MAX_BYTES)));
+        assertArrayEquals(stored, join(store.get(ORDERS, OBJECT_KEY, MAX_BYTES, TIMEOUT)));
 
         var request = supplier.client().getRequests().getFirst();
         assertEquals(ORDERS_BUCKET, request.bucket());
@@ -123,8 +141,8 @@ class S3StoreTest {
 
     @Test
     void eachTargetIsResolvedSeparately() {
-        store.put(ORDERS, OBJECT_KEY, "a".getBytes(StandardCharsets.UTF_8));
-        store.put(PAYMENTS, OBJECT_KEY, "b".getBytes(StandardCharsets.UTF_8));
+        store.put(ORDERS, OBJECT_KEY, "a".getBytes(StandardCharsets.UTF_8), TIMEOUT);
+        store.put(PAYMENTS, OBJECT_KEY, "b".getBytes(StandardCharsets.UTF_8), TIMEOUT);
 
         assertEquals(2, supplier.clientRequests().size());
         assertEquals(PAYMENTS_ACCOUNT_ID, supplier.client().putRequests().get(1).expectedBucketOwner());
@@ -200,22 +218,22 @@ class S3StoreTest {
 
     @Test
     void rejectsNullValue() {
-        assertThrows(NullPointerException.class, () -> store.put(ORDERS, OBJECT_KEY, null));
+        assertThrows(NullPointerException.class, () -> store.put(ORDERS, OBJECT_KEY, null, TIMEOUT));
     }
 
     @ParameterizedTest
     @NullAndEmptySource
     @ValueSource(strings = {"   ", "\t"})
     void rejectsBlankObjectKey(String objectKey) {
-        assertThrows(IllegalArgumentException.class, () -> store.put(ORDERS, objectKey, ANY_VALUE));
-        assertThrows(IllegalArgumentException.class, () -> store.get(ORDERS, objectKey, MAX_BYTES));
+        assertThrows(IllegalArgumentException.class, () -> store.put(ORDERS, objectKey, ANY_VALUE, TIMEOUT));
+        assertThrows(IllegalArgumentException.class, () -> store.get(ORDERS, objectKey, MAX_BYTES, TIMEOUT));
     }
 
     @Test
     void rejectsAnObjectLargerThanTheRecordClaims() {
         supplier.client().storedObject(new byte[OVERSIZED_OBJECT]);
 
-        var failure = failureOf(store.get(ORDERS, OBJECT_KEY, SMALL_LIMIT));
+        var failure = failureOf(store.get(ORDERS, OBJECT_KEY, SMALL_LIMIT, TIMEOUT));
 
         assertEquals(Reason.OTHER, failure.reason(),
                 "an oversized object is a storage problem, not a record the consumer should disown");
@@ -226,7 +244,7 @@ class S3StoreTest {
         supplier.client().storedObject(new byte[OVERSIZED_OBJECT]);
         supplier.client().declaredContentLength((long) SMALL_LIMIT);
 
-        assertEquals(Reason.OTHER, reasonOf(store.get(ORDERS, OBJECT_KEY, SMALL_LIMIT)),
+        assertEquals(Reason.OTHER, reasonOf(store.get(ORDERS, OBJECT_KEY, SMALL_LIMIT, TIMEOUT)),
                 "the bound is enforced on the bytes as they arrive, not on what the response claims");
     }
 
@@ -235,14 +253,14 @@ class S3StoreTest {
         var stored = new byte[SMALL_LIMIT];
         supplier.client().storedObject(stored);
 
-        assertArrayEquals(stored, join(store.get(ORDERS, OBJECT_KEY, stored.length)));
+        assertArrayEquals(stored, join(store.get(ORDERS, OBJECT_KEY, stored.length, TIMEOUT)));
     }
 
     @Test
     void theOversizeFailureNamesNeitherTheKeyNorTheBucket() {
         supplier.client().storedObject(new byte[SMALL_LIMIT]);
 
-        var message = failureOf(store.get(ORDERS, OBJECT_KEY, SMALL_LIMIT / 2)).getMessage();
+        var message = failureOf(store.get(ORDERS, OBJECT_KEY, SMALL_LIMIT / 2, TIMEOUT)).getMessage();
 
         assertFalse(message.contains(OBJECT_KEY));
         assertFalse(message.contains(ORDERS_BUCKET));
@@ -251,7 +269,7 @@ class S3StoreTest {
 
     @Test
     void rejectsANegativeSizeLimit() {
-        assertThrows(IllegalArgumentException.class, () -> store.get(ORDERS, OBJECT_KEY, -1));
+        assertThrows(IllegalArgumentException.class, () -> store.get(ORDERS, OBJECT_KEY, -1, TIMEOUT));
     }
 
     @Test
@@ -267,14 +285,21 @@ class S3StoreTest {
         return provider.resolveIdentity(ResolveIdentityRequest.builder().build()).join();
     }
 
+    private static void assertCallTimeoutIsJustUnder(Duration callersTimeout, AwsRequest request) {
+        var callTimeout = request.overrideConfiguration().orElseThrow().apiCallTimeout().orElseThrow();
+        assertTrue(callTimeout.compareTo(callersTimeout) <= 0, "longer than the caller waits: " + callTimeout);
+        assertTrue(callTimeout.compareTo(callersTimeout.minusSeconds(1)) > 0,
+                "far shorter than asked: " + callTimeout);
+    }
+
     private CompletionStage<?> perform(S3Operation operation) {
         return perform(operation, ORDERS);
     }
 
     private CompletionStage<?> perform(S3Operation operation, StorageTarget target) {
         return switch (operation) {
-            case PUT -> store.put(target, OBJECT_KEY, ANY_VALUE);
-            case GET -> store.get(target, OBJECT_KEY, MAX_BYTES);
+            case PUT -> store.put(target, OBJECT_KEY, ANY_VALUE, TIMEOUT);
+            case GET -> store.get(target, OBJECT_KEY, MAX_BYTES, TIMEOUT);
         };
     }
 

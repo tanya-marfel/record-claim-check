@@ -52,7 +52,8 @@ The filter runs in a Kroxylicious proxy between Kafka clients and brokers:
    batches, compression, and producer fields stay on the record.
 3. On fetch, retrieve the object from storage, verify its size and SHA-256 against the envelope, and replace the
    envelope with the original value before returning the record to the consumer. One fetch response restores a
-   [limited amount](docs/filter.md#fetch-limits), and the consumer fetches the rest next.
+   [limited amount](docs/filter.md#fetch-limits) in a [limited time](docs/filter.md#time-limit), and the consumer fetches
+   the rest next.
 
 Producers and consumers connect through the proxy without changes to application code or serializers. A client that
 reads the broker directly sees `KRC1` envelopes.

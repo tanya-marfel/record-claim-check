@@ -7,6 +7,7 @@
 
 package io.github.tm.claimcheck;
 
+import java.time.Duration;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
@@ -393,12 +394,12 @@ class ClaimCheckConfigAndFactoryTest {
     private static ObjectStore stubObjectStore(Runnable onClose) {
         return new ObjectStore() {
             @Override
-            public CompletionStage<Void> put(StorageTarget target, String objectKey, byte[] value) {
+            public CompletionStage<Void> put(StorageTarget target, String objectKey, byte[] value, Duration timeout) {
                 return CompletableFuture.completedStage(null);
             }
 
             @Override
-            public CompletionStage<byte[]> get(StorageTarget target, String objectKey, long maxBytes) {
+            public CompletionStage<byte[]> get(StorageTarget target, String objectKey, long maxBytes, Duration timeout) {
                 return CompletableFuture.completedStage(new byte[0]);
             }
 

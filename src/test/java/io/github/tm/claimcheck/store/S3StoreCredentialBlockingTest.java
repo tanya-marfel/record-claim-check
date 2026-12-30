@@ -70,6 +70,7 @@ import static org.junit.jupiter.api.Assertions.fail;
  */
 class S3StoreCredentialBlockingTest {
 
+    private static final Duration TIMEOUT = Duration.ofSeconds(10);
     private static final StorageTarget ORDERS = TestTargets.ORDERS;
     private static final String OBJECT_KEY = "orders.large/0f1e2d3c";
     private static final byte[] VALUE = "a claim-checked value".getBytes(StandardCharsets.UTF_8);
@@ -126,28 +127,35 @@ class S3StoreCredentialBlockingTest {
 
     @Test
     void putReturnsBeforeItsCredentialsDo() {
-        assertReturnsBeforeCredentials(store -> store.put(ORDERS, OBJECT_KEY, VALUE));
+        assertReturnsBeforeCredentials(store -> store.put(ORDERS, OBJECT_KEY, VALUE, TIMEOUT));
     }
 
     @Test
     void getReturnsBeforeItsCredentialsDo() {
-        assertReturnsBeforeCredentials(store -> store.get(ORDERS, OBJECT_KEY, MAX_BYTES));
+        assertReturnsBeforeCredentials(store -> store.get(ORDERS, OBJECT_KEY, MAX_BYTES, TIMEOUT));
     }
 
     @Test
     void putGivesUpOnCredentialsThatNeverArrive() {
-        assertEquals(Reason.TIMEOUT, reasonOfFailing(store -> store.put(ORDERS, OBJECT_KEY, VALUE)));
+        assertEquals(Reason.TIMEOUT, reasonOfFailing(store -> store.put(ORDERS, OBJECT_KEY, VALUE, TIMEOUT)));
     }
 
     @Test
     void getGivesUpOnCredentialsThatNeverArrive() {
-        assertEquals(Reason.TIMEOUT, reasonOfFailing(store -> store.get(ORDERS, OBJECT_KEY, MAX_BYTES)));
+        assertEquals(Reason.TIMEOUT, reasonOfFailing(store -> store.get(ORDERS, OBJECT_KEY, MAX_BYTES, TIMEOUT)));
+    }
+
+    @Test
+    void waitsForCredentialsNoLongerThanTheCallersTimeout() {
+        try (var store = new S3Store(new HeldClients(), PATIENCE.multipliedBy(2))) {
+            assertEquals(Reason.TIMEOUT, reasonOf(store.get(ORDERS, OBJECT_KEY, MAX_BYTES, SHORT_DEADLINE)));
+        }
     }
 
     @Test
     void credentialsArrivingAfterTheDeadlineStartNoRequest() throws Exception {
         try (var store = new S3Store(new HeldClients(), SHORT_DEADLINE)) {
-            var reason = reasonOf(store.put(ORDERS, OBJECT_KEY, VALUE));
+            var reason = reasonOf(store.put(ORDERS, OBJECT_KEY, VALUE, TIMEOUT));
             assertEquals(Reason.TIMEOUT, reason);
 
             credentials.release();
@@ -161,7 +169,7 @@ class S3StoreCredentialBlockingTest {
     @Test
     void aDownloadStillArrivesOnceItsCredentialsDo() throws Exception {
         try (var store = new S3Store(new HeldClients())) {
-            var restored = stageReturnedBeforeCredentials(store, s -> s.get(ORDERS, OBJECT_KEY, MAX_BYTES));
+            var restored = stageReturnedBeforeCredentials(store, s -> s.get(ORDERS, OBJECT_KEY, MAX_BYTES, TIMEOUT));
 
             credentials.release();
 

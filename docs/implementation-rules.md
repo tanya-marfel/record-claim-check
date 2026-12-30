@@ -23,6 +23,7 @@ These rules bind the implementation. They are for people who change the filter's
 - Bound anything that can queue behind a slow dependency, and shed rather than accumulate.
 - Bound what one fetch response restores before downloading anything. Leave out whole record batches only, and always restore the first one, so the limits alone never stop a consumer.
 - Kroxylicious closes the connection when a filter's deferred work takes longer than 20 s. Plan the time a response takes against that limit, not against the client's request timeout.
+- Give every store call what is left of one budget below that limit, and carry on only when every call that started has ended.
 
 ## Logging
 
