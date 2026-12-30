@@ -7,10 +7,16 @@
 
 package io.github.tm.claimcheck.store;
 
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.Reader;
+import java.io.Writer;
 import java.net.InetAddress;
-import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CountDownLatch;
@@ -22,9 +28,6 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-
-import com.sun.net.httpserver.HttpExchange;
-import com.sun.net.httpserver.HttpServer;
 
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
@@ -41,6 +44,7 @@ import io.github.tm.claimcheck.spi.StorageTarget;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Checks against a loopback stub that the SDK abandons a call when the caller's timeout runs out,
@@ -53,44 +57,47 @@ class S3StoreCallTimeoutTest {
     private static final long MAX_BYTES = 1024;
     private static final Duration CALLER_TIMEOUT = Duration.ofMillis(500);
     private static final Duration WELL_BEFORE_THE_CLIENT_GIVES_UP = Duration.ofSeconds(5);
+    private static final String START_OF_A_DOWNLOAD =
+            "HTTP/1.1 200 OK\r\nContent-Length: " + MAX_BYTES + "\r\n\r\nx";
     private static final AwsBasicCredentials CREDENTIALS =
             AwsBasicCredentials.create("test-access-key", "test-secret-key");
 
-    private final CountDownLatch testOver = new CountDownLatch(1);
+    private final CountDownLatch connectionDropped = new CountDownLatch(1);
 
-    private HttpServer server;
-    private ExecutorService serverThreads;
+    private ServerSocket server;
+    private ExecutorService serverThread;
     private S3AsyncClient client;
     private S3Store store;
 
     @BeforeEach
     void startStubS3() throws IOException {
-        serverThreads = Executors.newCachedThreadPool();
-        server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
-        server.setExecutor(serverThreads);
-        server.createContext("/", this::stall);
-        server.start();
+        server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+        serverThread = Executors.newSingleThreadExecutor();
+        serverThread.submit(this::stallOneCall);
         client = stubClient();
         store = new S3Store(clientsOf(client));
     }
 
     @AfterEach
-    void stopStubS3() {
-        testOver.countDown();
+    void stopStubS3() throws IOException {
         store.close();
         client.close();
-        server.stop(0);
-        serverThreads.shutdownNow();
+        server.close();
+        serverThread.shutdownNow();
     }
 
     @Test
-    void anUploadThatGetsNoAnswerEndsWithTheCallersTimeout() {
+    void anUploadThatGetsNoAnswerIsAbandonedAtTheCallersTimeout() throws InterruptedException {
         assertTimesOut(store.put(ORDERS, OBJECT_KEY, new byte[] { 1 }, CALLER_TIMEOUT));
+
+        assertConnectionDropped();
     }
 
     @Test
-    void aDownloadWhoseBodyStopsArrivingEndsWithTheCallersTimeout() {
+    void aDownloadWhoseBodyStopsArrivingIsAbandonedAtTheCallersTimeout() throws InterruptedException {
         assertTimesOut(store.get(ORDERS, OBJECT_KEY, MAX_BYTES, CALLER_TIMEOUT));
+
+        assertConnectionDropped();
     }
 
     private static void assertTimesOut(CompletionStage<?> call) {
@@ -100,26 +107,50 @@ class S3StoreCallTimeoutTest {
         assertEquals(Reason.TIMEOUT, cause.reason());
     }
 
-    private void stall(HttpExchange exchange) throws IOException {
-        exchange.getRequestBody().readAllBytes();
-        if ("GET".equals(exchange.getRequestMethod())) {
-            exchange.sendResponseHeaders(200, MAX_BYTES);
-            exchange.getResponseBody().write(1);
-            exchange.getResponseBody().flush();
+    private void assertConnectionDropped() throws InterruptedException {
+        assertTrue(connectionDropped.await(WELL_BEFORE_THE_CLIENT_GIVES_UP.toSeconds(), TimeUnit.SECONDS),
+                "the call failed but its connection stayed open");
+    }
+
+    private Void stallOneCall() throws IOException {
+        try (var connection = server.accept();
+                var request = new BufferedReader(
+                        new InputStreamReader(connection.getInputStream(), StandardCharsets.ISO_8859_1))) {
+            var requestLine = request.readLine();
+            skipHeaders(request);
+            if (requestLine.startsWith("GET ")) {
+                sendStartOfADownload(connection.getOutputStream());
+            }
+            readUntilDisconnected(request);
+            connectionDropped.countDown();
         }
+        return null;
+    }
+
+    private static void skipHeaders(BufferedReader request) throws IOException {
+        var line = request.readLine();
+        while (line != null && !line.isEmpty()) {
+            line = request.readLine();
+        }
+    }
+
+    private static void sendStartOfADownload(OutputStream response) throws IOException {
+        response.write(START_OF_A_DOWNLOAD.getBytes(StandardCharsets.ISO_8859_1));
+        response.flush();
+    }
+
+    private static void readUntilDisconnected(Reader request) {
         try {
-            testOver.await();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+            request.transferTo(Writer.nullWriter());
+        } catch (IOException aResetIsADisconnectToo) {
         }
-        exchange.close();
     }
 
     private S3AsyncClient stubClient() {
         return S3AsyncClient.builder()
                 .region(Region.of(ORDERS.region()))
-                .endpointOverride(URI.create("http://" + server.getAddress().getHostString()
-                        + ":" + server.getAddress().getPort()))
+                .endpointOverride(URI.create("http://" + server.getInetAddress().getHostAddress()
+                        + ":" + server.getLocalPort()))
                 .credentialsProvider(StaticCredentialsProvider.create(CREDENTIALS))
                 .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build())
                 .overrideConfiguration(override -> override
