@@ -225,6 +225,41 @@ class AsyncCredentialsProviderTest {
         calls.forEach(call -> assertTrue(call.isCompletedExceptionally(), "no call may be left waiting"));
     }
 
+    @Test
+    void aClosedProviderDoesNotCallTheDelegateWhenTheQueuedLookupRuns() {
+        var lookups = new ArrayDeque<Runnable>();
+        var resolves = new AtomicInteger();
+        var provider = new AsyncCredentialsProvider(
+                () -> {
+                    resolves.incrementAndGet();
+                    return CREDENTIALS;
+                },
+                lookups::add);
+        var call = askForCredentials(provider);
+
+        provider.close();
+        runNext(lookups);
+
+        assertTrue(call.isCompletedExceptionally(), "closing must fail the pending call");
+        assertEquals(0, resolves.get(), "a closed provider must not invoke its delegate when the queue drains");
+    }
+
+    @Test
+    void rejectsExcessCallersWhenTooManyShareALookup() {
+        var lookups = new ArrayDeque<Runnable>();
+        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, lookups::add, 2);
+
+        var admitted = askForCredentials(provider, 2);
+        var rejected = askForCredentials(provider);
+
+        var failure = assertThrows(CompletionException.class, rejected::join).getCause();
+        var storeException = assertInstanceOf(ObjectStoreException.class, failure);
+        assertEquals(Reason.THROTTLED_OR_UNAVAILABLE, storeException.reason(),
+                "excess waiters must be shed retriably rather than accumulating without bound");
+        runNext(lookups);
+        admitted.forEach(call -> assertEquals(CREDENTIALS, call.getNow(null)));
+    }
+
     private static CompletableFuture<? extends AwsCredentialsIdentity> askForCredentials(
             AsyncCredentialsProvider provider) {
         return provider.resolveIdentity(ResolveIdentityRequest.builder().build());

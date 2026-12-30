@@ -8,9 +8,12 @@
 package io.github.tm.claimcheck.store;
 
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
@@ -53,15 +56,27 @@ import io.github.tm.claimcheck.spi.ObjectStoreException.Reason;
  */
 final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsIdentity>, AutoCloseable {
 
+    static final int DEFAULT_MAX_WAITERS = 256;
+
     private final AwsCredentialsProvider delegate;
     private final Executor executor;
-    private final AtomicReference<CompletableFuture<AwsCredentialsIdentity>> underWay = new AtomicReference<>();
+    private final int maxWaiters;
+    private final AtomicReference<PendingResolution> underWay = new AtomicReference<>();
+    private final Set<CompletableFuture<AwsCredentialsIdentity>> outstanding = ConcurrentHashMap.newKeySet();
 
     private volatile boolean closed;
 
     AsyncCredentialsProvider(AwsCredentialsProvider delegate, Executor executor) {
+        this(delegate, executor, DEFAULT_MAX_WAITERS);
+    }
+
+    AsyncCredentialsProvider(AwsCredentialsProvider delegate, Executor executor, int maxWaiters) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.executor = Objects.requireNonNull(executor, "executor");
+        if (maxWaiters < 1) {
+            throw new IllegalArgumentException("maxWaiters must be at least 1");
+        }
+        this.maxWaiters = maxWaiters;
     }
 
     @Override
@@ -74,55 +89,94 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
         if (closed) {
             return providerClosed();
         }
-        var resolution = new CompletableFuture<AwsCredentialsIdentity>();
-        var shared = underWay.compareAndExchange(null, resolution);
+        var pending = new PendingResolution(maxWaiters);
+        var shared = underWay.compareAndExchange(null, pending);
         if (shared != null) {
-            return shared.copy();
+            return join(shared);
         }
-        start(resolution);
-        return resolution.copy();
+        outstanding.add(pending.future);
+        if (closed) {
+            abandon(pending);
+            return pending.future.copy();
+        }
+        start(pending);
+        return pending.future.copy();
+    }
+
+    private static CompletableFuture<AwsCredentialsIdentity> join(PendingResolution shared) {
+        if (!shared.admitWaiter()) {
+            return tooManyWaiters();
+        }
+        return shared.future.copy();
     }
 
     /**
-     * Abandons {@code resolution} when this provider has closed in the meantime, so that a close
+     * Abandons {@code pending} when this provider has closed in the meantime, so that a close
      * racing a resolution cannot leave one outstanding.
      */
-    private void start(CompletableFuture<AwsCredentialsIdentity> resolution) {
+    private void start(PendingResolution pending) {
         try {
-            CompletableFuture.supplyAsync(delegate::resolveCredentials, executor)
-                    .whenComplete((identity, error) -> settle(resolution, identity, error));
+            executor.execute(() -> runLookup(pending));
         } catch (RejectedExecutionException e) {
-            settle(resolution, null, resolverQueueFull());
+            settle(pending, null, resolverQueueFull());
         }
         if (closed) {
-            abandon(resolution);
+            abandon(pending);
+        }
+    }
+
+    private void runLookup(PendingResolution pending) {
+        if (closed || pending.future.isDone()) {
+            abandon(pending);
+            return;
+        }
+        try {
+            settle(pending, delegate.resolveCredentials(), null);
+        } catch (Throwable error) {
+            settle(pending, null, error);
         }
     }
 
     /**
-     * Stops sharing {@code resolution} before completing it, so that a caller retrying as soon as
-     * it fails starts a new one.
+     * Stops sharing {@code pending} before completing it, so that a caller retrying as soon as it
+     * fails starts a new one, while keeping its future tracked in {@link #outstanding} until
+     * completion so a concurrent close cannot miss it.
      */
     private void settle(
-            CompletableFuture<AwsCredentialsIdentity> resolution, AwsCredentialsIdentity identity, Throwable error) {
-        underWay.compareAndSet(resolution, null);
-        if (error == null) {
-            resolution.complete(identity);
+            PendingResolution pending, AwsCredentialsIdentity identity, Throwable error) {
+        underWay.compareAndSet(pending, null);
+        if (error != null) {
+            pending.future.completeExceptionally(error);
+        } else if (closed) {
+            pending.future.completeExceptionally(abandonedFailure());
         } else {
-            resolution.completeExceptionally(error);
+            pending.future.complete(identity);
         }
+        outstanding.remove(pending.future);
     }
 
     /**
      * Fails a resolution that will never be answered. The reason is retriable: the provider is
      * going away, which is shutdown or eviction, not a verdict on the request.
      */
-    private void abandon(CompletableFuture<AwsCredentialsIdentity> resolution) {
-        settle(resolution, null, retriableFailure("abandoned: the provider is closed"));
+    private void abandon(PendingResolution pending) {
+        settle(pending, null, abandonedFailure());
+    }
+
+    private static void abandon(CompletableFuture<AwsCredentialsIdentity> future) {
+        future.completeExceptionally(abandonedFailure());
+    }
+
+    private static ObjectStoreException abandonedFailure() {
+        return retriableFailure("abandoned: the provider is closed");
     }
 
     private static CompletableFuture<AwsCredentialsIdentity> providerClosed() {
         return CompletableFuture.failedFuture(retriableFailure("refused: the provider is closed"));
+    }
+
+    private static CompletableFuture<AwsCredentialsIdentity> tooManyWaiters() {
+        return CompletableFuture.failedFuture(retriableFailure("rejected: too many callers waiting for credentials"));
     }
 
     /**
@@ -145,12 +199,25 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
     @Override
     public void close() {
         closed = true;
-        var outstanding = underWay.get();
-        if (outstanding != null) {
-            abandon(outstanding);
-        }
+        outstanding.forEach(AsyncCredentialsProvider::abandon);
+        outstanding.clear();
         if (delegate instanceof SdkAutoCloseable closeable) {
             closeable.close();
+        }
+    }
+
+    private static final class PendingResolution {
+
+        private final CompletableFuture<AwsCredentialsIdentity> future = new CompletableFuture<>();
+        private final AtomicInteger waiters = new AtomicInteger(1);
+        private final int maxWaiters;
+
+        private PendingResolution(int maxWaiters) {
+            this.maxWaiters = maxWaiters;
+        }
+
+        private boolean admitWaiter() {
+            return waiters.getAndUpdate(count -> count < maxWaiters ? count + 1 : count) < maxWaiters;
         }
     }
 }
