@@ -92,6 +92,7 @@ class ClaimCheckFilterTest {
     private static final FetchLimits DEFAULT_LIMITS = new FetchLimits(
             FetchLimits.DEFAULT_MAX_RESTORED_BYTES, FetchLimits.DEFAULT_MAX_RESTORED_RECORDS);
     private static final byte[] LARGE_VALUE = "M".repeat(200).getBytes(StandardCharsets.UTF_8);
+    private static final int SMALLEST_REWRITE_BUFFER = 1024;
     private static final String ORDERS_TOPIC = "orders.large";
     private static final String PAYMENTS_TOPIC = "payments.large";
     private static final String UNMAPPED_TOPIC = "small.events";
@@ -1160,6 +1161,51 @@ class ClaimCheckFilterTest {
     }
 
     @Test
+    void reportsAMissingObjectEvenWhenTheStoreAnswersAfterTheTimeIsUp() {
+        var fetch = fetchOfOffloadedBatches(1);
+        holdDownloads();
+
+        var pending = startFetch(filterOnTheTestClock(), fetch);
+        passTheTimeBudget();
+        failTheNextDownload(ObjectStoreException.Reason.NOT_FOUND);
+        awaitResult(pending);
+
+        assertFailed(firstFetchedPartition(fetch), Errors.CORRUPT_MESSAGE);
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "NOT_FOUND, ACCESS_DENIED", "ACCESS_DENIED, NOT_FOUND" })
+    void reportsAMissingObjectWhicheverDownloadFailsLast(
+            ObjectStoreException.Reason earlier, ObjectStoreException.Reason later) {
+        var fetch = fetchOfOffloadedBatches(2);
+        holdDownloads();
+
+        var pending = startFetch(filter, fetch);
+        failTheNextDownload(earlier);
+        failTheNextDownload(later);
+        awaitResult(pending);
+
+        assertFailed(firstFetchedPartition(fetch), Errors.CORRUPT_MESSAGE);
+    }
+
+    @Test
+    void sizesTheRewriteForTheReturnedValuesOnly() {
+        var fetch = fetchOfOffloadedBatches(8);
+        var bufferSizes = new ArrayList<Integer>();
+        holdDownloads();
+
+        var pending = startFetchRecordingBufferSizes(filterOnTheTestClock(), fetch, bufferSizes);
+        completeDownloads(1);
+        passTheTimeBudget();
+        failTheNextDownload(ObjectStoreException.Reason.TIMEOUT);
+        completeDownloads(6);
+        awaitResult(pending);
+
+        assertRestored(1, fetch);
+        assertOnlyTheSmallestBufferWasRequested(bufferSizes);
+    }
+
+    @Test
     void uploadsAtMostEightValuesOfARequestAtOnce() {
         var produce = produceOfLargeValues(10);
         holdUploads();
@@ -1239,6 +1285,11 @@ class ClaimCheckFilterTest {
 
     private void failTheNextUpload() {
         store.failNextPut(ObjectStoreException.Reason.OTHER);
+    }
+
+    private void failTheNextDownload(ObjectStoreException.Reason reason) {
+        store.failNextGet(reason);
+        completeDownloads(1);
     }
 
     private void fetchRunningOutOfTimeAfter(
@@ -1323,6 +1374,29 @@ class ClaimCheckFilterTest {
         var header = new ResponseHeaderData().setCorrelationId(8);
         return targetFilter.onFetchResponse(
                 (short) 12, header, response, MockFilterContext.builder(header, response).build());
+    }
+
+    private static CompletionStage<ResponseFilterResult> startFetchRecordingBufferSizes(
+            ClaimCheckFilter targetFilter, FetchResponseData response, List<Integer> bufferSizes) {
+        var header = new ResponseHeaderData().setCorrelationId(8);
+        var context = recordingBufferSizes(MockFilterContext.builder(header, response).build(), bufferSizes);
+        return targetFilter.onFetchResponse((short) 12, header, response, context);
+    }
+
+    private static FilterContext recordingBufferSizes(FilterContext delegate, List<Integer> bufferSizes) {
+        return (FilterContext) Proxy.newProxyInstance(
+                FilterContext.class.getClassLoader(),
+                new Class<?>[] { FilterContext.class },
+                (proxy, method, args) -> {
+                    if (method.getName().equals("createByteBufferOutputStream")) {
+                        bufferSizes.add((Integer) args[0]);
+                    }
+                    return method.invoke(delegate, args);
+                });
+    }
+
+    private static void assertOnlyTheSmallestBufferWasRequested(List<Integer> bufferSizes) {
+        assertEquals(List.of(SMALLEST_REWRITE_BUFFER), bufferSizes);
     }
 
     private static CompletionStage<RequestFilterResult> startProduce(

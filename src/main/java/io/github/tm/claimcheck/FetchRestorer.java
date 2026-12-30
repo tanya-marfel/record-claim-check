@@ -381,11 +381,17 @@ final class FetchRestorer {
         ).handle((bytes, throwable) -> {
             if (throwable == null) {
                 recordDownloadedBytes(task, bytes);
-            } else if (!deadline.hasPassed()) {
+            } else if (!ranOutOfTime(throwable, deadline)) {
                 recordDownloadFailure(task, throwable);
             }
             return true;
         });
+    }
+
+    private static boolean ranOutOfTime(Throwable throwable, Deadline deadline) {
+        return deadline.hasPassed()
+                && ClaimCheckSupport.unwrap(throwable) instanceof ObjectStoreException storeException
+                && storeException.reason() == ObjectStoreException.Reason.TIMEOUT;
     }
 
     private CompletionStage<byte[]> downloadWithinDeclaredSize(DownloadTask task, Duration timeout) {
@@ -423,7 +429,7 @@ final class FetchRestorer {
                 plan.partitionData.setRecords(MemoryRecords.EMPTY);
             } else if (!plan.restoredValues.isEmpty()) {
                 var kept = plan.keptRecords();
-                long estimatedBytes = (long) kept.sizeInBytes() + plan.restoredBytesTotal;
+                long estimatedBytes = kept.sizeInBytes() + plan.restoredBytes();
                 var rewritten = RecordValueRewriter.replaceValues(
                         kept, plan.restoredValues, estimatedBytes, context);
                 plan.partitionData.setRecords(rewritten);
@@ -517,7 +523,6 @@ final class FetchRestorer {
         String resolvedTopic;
         boolean awaitsTopicName;
         Errors error;
-        long restoredBytesTotal;
         Long cutOffset;
         PlannedBatch latestBatch;
 
@@ -549,10 +554,18 @@ final class FetchRestorer {
         }
 
         void cutBeforeFirstUnrestoredBatch() {
-            batches.values().stream()
-                    .filter(batch -> !isRestored(batch))
-                    .findFirst()
-                    .ifPresent(batch -> cutOffset = batch.lastOffset);
+            var leftOut = batches.values().stream()
+                    .dropWhile(this::isRestored)
+                    .toList();
+            if (leftOut.isEmpty()) {
+                return;
+            }
+            cutOffset = leftOut.getFirst().lastOffset;
+            leftOut.forEach(this::discardRestoredValues);
+        }
+
+        private void discardRestoredValues(PlannedBatch batch) {
+            batch.envelopes.forEach(ref -> restoredValues.remove(ref.recordIndex()));
         }
 
         boolean restoresItsFirstBatch() {
@@ -599,12 +612,19 @@ final class FetchRestorer {
         }
 
         void fail(Errors error) {
-            this.error = error;
+            if (this.error != Errors.CORRUPT_MESSAGE) {
+                this.error = error;
+            }
         }
 
         void addRestoredValue(int recordIndex, byte[] bytes) {
             restoredValues.put(recordIndex, bytes);
-            restoredBytesTotal += bytes.length;
+        }
+
+        long restoredBytes() {
+            return restoredValues.values().stream()
+                    .mapToLong(value -> value.length)
+                    .sum();
         }
     }
 }

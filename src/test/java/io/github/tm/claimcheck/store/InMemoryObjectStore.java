@@ -455,11 +455,16 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
         }
 
         private void failPending(ObjectStoreException failure) {
-            var waiting = new ArrayList<PendingOp<?>>(pendingPuts);
-            waiting.addAll(pendingGets);
-            pendingPuts.clear();
-            pendingGets.clear();
+            var waiting = new ArrayList<PendingOp<?>>();
+            moveAll(pendingPuts, waiting);
+            moveAll(pendingGets, waiting);
             waiting.forEach(pending -> pending.future.completeExceptionally(failure));
+        }
+
+        private static void moveAll(Queue<PendingOp<?>> source, List<PendingOp<?>> destination) {
+            for (var pending = source.poll(); pending != null; pending = source.poll()) {
+                destination.add(pending);
+            }
         }
 
         private static void validateObjectKey(String objectKey) {

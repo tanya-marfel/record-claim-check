@@ -148,8 +148,8 @@ final class S3Store implements ObjectStore {
         try {
             var client = clients.clientFor(target);
             var credentials = clients.credentialsFor(target);
-            return resolvedIdentity(credentials, shorterOf(credentialsTimeout, timeout))
-                    .thenCompose(identity -> send(client, identity, timeout, started, request))
+            return resolvedIdentity(credentials, shorterOf(credentialsTimeout, timeLeft(timeout, started)))
+                    .thenCompose(identity -> send(client, identity, timeLeft(timeout, started), request))
                     .exceptionallyCompose(error -> failed(operation, target, error));
         } catch (RuntimeException e) {
             return failed(operation, target, e);
@@ -163,16 +163,18 @@ final class S3Store implements ObjectStore {
     private static <T> CompletableFuture<T> send(
             S3AsyncClient client,
             AwsCredentialsIdentity identity,
-            Duration timeout,
-            long started,
+            Duration timeLeft,
             Request<T> request
     ) {
-        var timeLeft = timeout.minusNanos(System.nanoTime() - started);
         if (timeLeft.toMillis() <= 0) {
             return CompletableFuture.failedFuture(new TimeoutException("no time left to send the request"));
         }
         var credentials = new ResolvedIdentity(identity);
         return request.send(client, override -> override.credentialsProvider(credentials).apiCallTimeout(timeLeft));
+    }
+
+    private static Duration timeLeft(Duration timeout, long startedNanos) {
+        return timeout.minusNanos(System.nanoTime() - startedNanos);
     }
 
     private static Duration shorterOf(Duration first, Duration second) {

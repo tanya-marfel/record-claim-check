@@ -165,7 +165,7 @@ A failure covers the whole produce request. Nothing in it reaches the broker, in
 | The object is shorter than the envelope declares, or its digest does not match | `CORRUPT_MESSAGE` |
 | The storage ID names a mapping that does not cover the topic | `CORRUPT_MESSAGE` |
 
-A failure covers one partition. The proxy sets the error on it and clears its records. Other partitions in the same fetch may succeed. A failure in a record that the [fetch limits](#fetch-limits) left out appears on the later fetch that reaches it.
+A failure covers one partition. The proxy sets the error on it and clears its records. If downloads of that partition fail with different codes, the partition gets `CORRUPT_MESSAGE`. Other partitions in the same fetch may succeed. A failure in a record that the [fetch limits](#fetch-limits) left out appears on the later fetch that reaches it.
 
 The two codes look different to an application:
 
@@ -199,7 +199,7 @@ The limits cover one response. They do not bound the total across connections, a
 
 Kroxylicious 0.25.0 closes the connection when a filter takes longer than 20 seconds over one request or response, and no setting changes that time. The filter therefore gives the store calls of each produce request and each fetch response 15 seconds between them ([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)). It makes up to 8 calls at a time and gives each what is left of the 15 seconds as its timeout. Neither number is configurable.
 
-When the time runs out on a fetch, the filter cuts each partition before its first batch that was not restored in full, and sets no error. The consumer fetches the rest next. A partition that restored nothing is served first in the next response on the same connection.
+When the time runs out on a fetch, the filter cuts each partition before its first batch that was not restored in full, and sets no error. The consumer fetches the rest next. A partition that restored nothing is served first in the next response on the same connection. Only the timeout itself is treated this way: a download that fails for another reason, such as a missing object, fails its partition even when the answer arrives after the time is up.
 
 A later response would give a response's first batch no more time. So if that batch is not restored and nothing comes before it in its partition, the partition fails with `UNKNOWN_SERVER_ERROR`. The consumer retries, and stays at that offset until the batch can be restored within the limit. Lowering `maxFetchRestoredRecords` does not help, because the first batch is restored whole.
 

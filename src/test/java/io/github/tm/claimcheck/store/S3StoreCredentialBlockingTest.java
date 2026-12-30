@@ -81,6 +81,9 @@ class S3StoreCredentialBlockingTest {
     /** Short enough to watch the deadline elapse without holding the suite for the real one. */
     private static final Duration SHORT_DEADLINE = Duration.ofMillis(200);
 
+    private static final Duration SETUP_TIME = Duration.ofSeconds(2);
+    private static final Duration PROMPTLY = Duration.ofSeconds(1);
+
     /**
      * Long enough for a request to have reached a loopback server and been counted, so that a
      * count of zero afterwards means none was sent rather than none has arrived yet.
@@ -149,6 +152,15 @@ class S3StoreCredentialBlockingTest {
     void waitsForCredentialsNoLongerThanTheCallersTimeout() {
         try (var store = new S3Store(new HeldClients(), PATIENCE.multipliedBy(2))) {
             assertEquals(Reason.TIMEOUT, reasonOf(store.get(ORDERS, OBJECT_KEY, MAX_BYTES, SHORT_DEADLINE)));
+        }
+    }
+
+    @Test
+    void timeSpentSettingUpTheClientIsNotWaitedAgainForCredentials() {
+        try (var store = new S3Store(new HeldClients(SETUP_TIME))) {
+            var stage = store.get(ORDERS, OBJECT_KEY, MAX_BYTES, SETUP_TIME);
+
+            assertEquals(Reason.TIMEOUT, reasonWithin(PROMPTLY, stage));
         }
     }
 
@@ -238,11 +250,24 @@ class S3StoreCredentialBlockingTest {
      * credentials fails this test rather than hanging it.
      */
     private static Reason reasonOf(CompletionStage<?> stage) {
+        return reasonWithin(PATIENCE, stage);
+    }
+
+    private static Reason reasonWithin(Duration wait, CompletionStage<?> stage) {
         var error = assertThrows(ExecutionException.class,
-                () -> stage.toCompletableFuture().get(PATIENCE.toSeconds(), TimeUnit.SECONDS),
+                () -> stage.toCompletableFuture().get(wait.toMillis(), TimeUnit.MILLISECONDS),
                 "the operation did not fail on its own credential deadline");
         return assertInstanceOf(ObjectStoreException.class, error.getCause(),
                 "expected the operation to fail with an ObjectStoreException").reason();
+    }
+
+    private static void pause(Duration duration) {
+        try {
+            Thread.sleep(duration.toMillis());
+        }
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private boolean await(CountDownLatch latch) {
@@ -276,8 +301,19 @@ class S3StoreCredentialBlockingTest {
      */
     private final class HeldClients implements S3ClientSupplier {
 
+        private final Duration setupTime;
+
+        private HeldClients() {
+            this(Duration.ZERO);
+        }
+
+        private HeldClients(Duration setupTime) {
+            this.setupTime = setupTime;
+        }
+
         @Override
         public S3AsyncClient clientFor(StorageTarget target) {
+            pause(setupTime);
             return client;
         }
 

@@ -79,6 +79,8 @@ This replaces the consequence above that downloads run one at a time.
   is left as its timeout. An `ObjectStore` ends a call within that time.
 - On fetch, each partition is cut before the first batch that was not restored in full, without an error. A partition
   that restored nothing is served first in the next response.
+- Running out of time does not hide another failure. A missing object fails its partition with `CORRUPT_MESSAGE`,
+  whenever the store reports it and whatever other downloads of that partition report.
 - A later response would give the response's first batch no more time. If that batch is not restored and nothing comes
   before it in its partition, the partition fails with `UNKNOWN_SERVER_ERROR`.
 - On produce, the request fails with `REQUEST_TIMED_OUT`.
