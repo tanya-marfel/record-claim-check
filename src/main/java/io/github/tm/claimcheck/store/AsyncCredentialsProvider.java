@@ -62,7 +62,7 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
     private final Executor executor;
     private final int maxWaiters;
     private final AtomicReference<PendingResolution> underWay = new AtomicReference<>();
-    private final Set<CompletableFuture<AwsCredentialsIdentity>> outstanding = ConcurrentHashMap.newKeySet();
+    private final Set<PendingResolution> outstanding = ConcurrentHashMap.newKeySet();
 
     private volatile boolean closed;
 
@@ -94,20 +94,19 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
         if (shared != null) {
             return join(shared);
         }
-        outstanding.add(pending.future);
+        var caller = pending.addWaiter();
+        outstanding.add(pending);
         if (closed) {
             abandon(pending);
-            return pending.future.copy();
+            return caller;
         }
         start(pending);
-        return pending.future.copy();
+        return caller;
     }
 
     private static CompletableFuture<AwsCredentialsIdentity> join(PendingResolution shared) {
-        if (!shared.admitWaiter()) {
-            return tooManyWaiters();
-        }
-        return shared.future.copy();
+        var waiter = shared.addWaiter();
+        return waiter != null ? waiter : tooManyWaiters();
     }
 
     /**
@@ -126,7 +125,7 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
     }
 
     private void runLookup(PendingResolution pending) {
-        if (closed || pending.future.isDone()) {
+        if (closed || pending.isDone()) {
             abandon(pending);
             return;
         }
@@ -139,20 +138,20 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
 
     /**
      * Stops sharing {@code pending} before completing it, so that a caller retrying as soon as it
-     * fails starts a new one, while keeping its future tracked in {@link #outstanding} until
-     * completion so a concurrent close cannot miss it.
+     * fails starts a new one, while keeping it tracked in {@link #outstanding} until completion so
+     * a concurrent close cannot miss it.
      */
     private void settle(
             PendingResolution pending, AwsCredentialsIdentity identity, Throwable error) {
         underWay.compareAndSet(pending, null);
         if (error != null) {
-            pending.future.completeExceptionally(error);
+            pending.complete(null, error);
         } else if (closed) {
-            pending.future.completeExceptionally(abandonedFailure());
+            pending.complete(null, abandonedFailure());
         } else {
-            pending.future.complete(identity);
+            pending.complete(identity, null);
         }
-        outstanding.remove(pending.future);
+        outstanding.remove(pending);
     }
 
     /**
@@ -163,8 +162,8 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
         settle(pending, null, abandonedFailure());
     }
 
-    private static void abandon(CompletableFuture<AwsCredentialsIdentity> future) {
-        future.completeExceptionally(abandonedFailure());
+    private static void abandonOnClose(PendingResolution pending) {
+        pending.complete(null, abandonedFailure());
     }
 
     private static ObjectStoreException abandonedFailure() {
@@ -199,7 +198,7 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
     @Override
     public void close() {
         closed = true;
-        outstanding.forEach(AsyncCredentialsProvider::abandon);
+        outstanding.forEach(AsyncCredentialsProvider::abandonOnClose);
         outstanding.clear();
         if (delegate instanceof SdkAutoCloseable closeable) {
             closeable.close();
@@ -208,16 +207,57 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
 
     private static final class PendingResolution {
 
-        private final CompletableFuture<AwsCredentialsIdentity> future = new CompletableFuture<>();
-        private final AtomicInteger waiters = new AtomicInteger(1);
+        private final Set<CompletableFuture<AwsCredentialsIdentity>> waiters = ConcurrentHashMap.newKeySet();
+        private final AtomicInteger activeWaiters = new AtomicInteger();
+        private final AtomicReference<Outcome> outcome = new AtomicReference<>();
         private final int maxWaiters;
 
         private PendingResolution(int maxWaiters) {
             this.maxWaiters = maxWaiters;
         }
 
-        private boolean admitWaiter() {
-            return waiters.getAndUpdate(count -> count < maxWaiters ? count + 1 : count) < maxWaiters;
+        private CompletableFuture<AwsCredentialsIdentity> addWaiter() {
+            int previous = activeWaiters.getAndUpdate(count -> count < maxWaiters ? count + 1 : count);
+            if (previous >= maxWaiters) {
+                return null;
+            }
+            var waiter = new CompletableFuture<AwsCredentialsIdentity>();
+            waiters.add(waiter);
+            waiter.whenComplete((identity, error) -> removeWaiter(waiter));
+            var settled = outcome.get();
+            if (settled != null) {
+                settled.applyTo(waiter);
+            }
+            return waiter;
+        }
+
+        private void removeWaiter(CompletableFuture<AwsCredentialsIdentity> waiter) {
+            if (waiters.remove(waiter)) {
+                activeWaiters.decrementAndGet();
+            }
+        }
+
+        private boolean isDone() {
+            return outcome.get() != null;
+        }
+
+        private void complete(AwsCredentialsIdentity identity, Throwable error) {
+            var settled = new Outcome(identity, error);
+            if (!outcome.compareAndSet(null, settled)) {
+                return;
+            }
+            waiters.forEach(settled::applyTo);
+        }
+
+        private record Outcome(AwsCredentialsIdentity identity, Throwable error) {
+
+            private void applyTo(CompletableFuture<AwsCredentialsIdentity> waiter) {
+                if (error != null) {
+                    waiter.completeExceptionally(error);
+                } else {
+                    waiter.complete(identity);
+                }
+            }
         }
     }
 }

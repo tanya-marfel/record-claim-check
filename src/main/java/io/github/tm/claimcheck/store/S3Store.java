@@ -189,9 +189,15 @@ final class S3Store implements ObjectStore {
     private static CompletableFuture<AwsCredentialsIdentity> resolvedIdentity(
             IdentityProvider<AwsCredentialsIdentity> credentials, Duration wait
     ) {
-        return credentials.resolveIdentity(ResolveIdentityRequest.builder().build())
+        var resolution = credentials.resolveIdentity(ResolveIdentityRequest.builder().build());
+        return resolution
                 .thenApply(AwsCredentialsIdentity.class::cast)
-                .orTimeout(wait.toMillis(), TimeUnit.MILLISECONDS);
+                .orTimeout(wait.toMillis(), TimeUnit.MILLISECONDS)
+                .whenComplete((identity, error) -> {
+                    if (error != null) {
+                        resolution.cancel(false);
+                    }
+                });
     }
 
     private static <T> CompletableFuture<T> failed(S3Operation operation, StorageTarget target, Throwable error) {

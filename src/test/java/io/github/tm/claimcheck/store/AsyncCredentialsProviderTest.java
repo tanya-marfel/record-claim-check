@@ -260,6 +260,22 @@ class AsyncCredentialsProviderTest {
         admitted.forEach(call -> assertEquals(CREDENTIALS, call.getNow(null)));
     }
 
+    @Test
+    void aCancelledCallerReleasesItsSlotForAnotherWaiter() {
+        var lookups = new ArrayDeque<Runnable>();
+        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, lookups::add, 2);
+        var first = askForCredentials(provider);
+        var second = askForCredentials(provider);
+
+        first.cancel(true);
+        var third = askForCredentials(provider);
+
+        assertFalse(third.isCompletedExceptionally(), "a cancelled waiter must free its admission slot");
+        runNext(lookups);
+        assertEquals(CREDENTIALS, second.getNow(null));
+        assertEquals(CREDENTIALS, third.getNow(null));
+    }
+
     private static CompletableFuture<? extends AwsCredentialsIdentity> askForCredentials(
             AsyncCredentialsProvider provider) {
         return provider.resolveIdentity(ResolveIdentityRequest.builder().build());
