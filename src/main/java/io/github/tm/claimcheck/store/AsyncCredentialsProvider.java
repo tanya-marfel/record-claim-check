@@ -90,11 +90,11 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
             return providerClosed();
         }
         var pending = new PendingResolution(maxWaiters);
+        var caller = pending.addWaiter();
         var shared = underWay.compareAndExchange(null, pending);
         if (shared != null) {
             return join(shared);
         }
-        var caller = pending.addWaiter();
         outstanding.add(pending);
         if (closed) {
             abandon(pending);
