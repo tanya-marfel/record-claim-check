@@ -276,6 +276,27 @@ class AsyncCredentialsProviderTest {
         assertEquals(CREDENTIALS, third.getNow(null));
     }
 
+    @Test
+    void closingWhileDeliveringCredentialsFailsRemainingWaiters() {
+        var lookups = new ArrayDeque<Runnable>();
+        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, lookups::add);
+        var first = askForCredentials(provider);
+        var second = askForCredentials(provider);
+        first.thenRun(provider::close);
+        second.thenRun(provider::close);
+
+        runNext(lookups);
+
+        long succeeded = List.of(first, second).stream()
+                .filter(call -> !call.isCompletedExceptionally())
+                .count();
+        long failed = List.of(first, second).stream()
+                .filter(CompletableFuture::isCompletedExceptionally)
+                .count();
+        assertEquals(1, succeeded, "only the waiter that completed before close may receive credentials");
+        assertEquals(1, failed, "remaining waiters must fail once the provider closes");
+    }
+
     private static CompletableFuture<? extends AwsCredentialsIdentity> askForCredentials(
             AsyncCredentialsProvider provider) {
         return provider.resolveIdentity(ResolveIdentityRequest.builder().build());

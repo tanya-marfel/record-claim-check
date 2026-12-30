@@ -163,7 +163,7 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
     }
 
     private static void abandonOnClose(PendingResolution pending) {
-        pending.complete(null, abandonedFailure());
+        pending.abandon(abandonedFailure());
     }
 
     private static ObjectStoreException abandonedFailure() {
@@ -205,7 +205,7 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
         }
     }
 
-    private static final class PendingResolution {
+    private final class PendingResolution {
 
         private final Set<CompletableFuture<AwsCredentialsIdentity>> waiters = ConcurrentHashMap.newKeySet();
         private final AtomicInteger activeWaiters = new AtomicInteger();
@@ -226,7 +226,7 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
             waiter.whenComplete((identity, error) -> removeWaiter(waiter));
             var settled = outcome.get();
             if (settled != null) {
-                settled.applyTo(waiter);
+                deliver(waiter, settled);
             }
             return waiter;
         }
@@ -246,18 +246,25 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
             if (!outcome.compareAndSet(null, settled)) {
                 return;
             }
-            waiters.forEach(settled::applyTo);
+            waiters.forEach(waiter -> deliver(waiter, settled));
+        }
+
+        private void abandon(ObjectStoreException failure) {
+            outcome.compareAndSet(null, new Outcome(null, failure));
+            waiters.forEach(waiter -> waiter.completeExceptionally(failure));
+        }
+
+        private void deliver(CompletableFuture<AwsCredentialsIdentity> waiter, Outcome settled) {
+            if (settled.error != null) {
+                waiter.completeExceptionally(settled.error);
+            } else if (closed) {
+                waiter.completeExceptionally(abandonedFailure());
+            } else {
+                waiter.complete(settled.identity);
+            }
         }
 
         private record Outcome(AwsCredentialsIdentity identity, Throwable error) {
-
-            private void applyTo(CompletableFuture<AwsCredentialsIdentity> waiter) {
-                if (error != null) {
-                    waiter.completeExceptionally(error);
-                } else {
-                    waiter.complete(identity);
-                }
-            }
         }
     }
 }
