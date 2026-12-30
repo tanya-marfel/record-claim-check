@@ -334,6 +334,10 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
             return pendingGets.size();
         }
 
+        public int unfinishedSlowCount() {
+            return slowOperations.size();
+        }
+
         public void clearFaults() {
             globalPutFailure = null;
             globalGetFailure = null;
@@ -351,6 +355,7 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
         private <T> CompletionStage<T> after(Duration latency, Duration timeout, Supplier<T> action) {
             var pending = new PendingOp<>(new CompletableFuture<T>(), action);
             slowOperations.add(pending);
+            var forgottenOnceDone = pending.future.whenComplete((result, failure) -> slowOperations.remove(pending));
             if (closed.get()) {
                 failPendingOperations();
             }
@@ -361,7 +366,7 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
             } else {
                 CompletableFuture.delayedExecutor(latency.toMillis(), TimeUnit.MILLISECONDS).execute(pending::run);
             }
-            return pending.future;
+            return forgottenOnceDone;
         }
 
         private static void requirePositive(Duration timeout) {

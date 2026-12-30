@@ -273,6 +273,22 @@ class InMemoryObjectStoreTest {
         assertEquals(0, store.objectCount());
     }
 
+    @Test
+    void keepsNoSlowOperationThatHasSucceededOrTimedOut() {
+        var latency = Duration.ofMillis(20);
+        var tooShort = Duration.ofMillis(1);
+        try (var store = InMemoryObjectStore.newStandalone()) {
+            store.slowPuts(latency);
+            var succeeding = store.put(ORDERS_TARGET, "claim-checks/orders.large/quick", new byte[] { 1 }, TIMEOUT);
+            var timingOut = store.put(ORDERS_TARGET, "claim-checks/orders.large/late", new byte[] { 1 }, tooShort);
+
+            succeeding.toCompletableFuture().join();
+            unwrapFailure(timingOut);
+
+            assertEquals(0, store.unfinishedSlowCount());
+        }
+    }
+
     @ParameterizedTest
     @NullAndEmptySource
     @ValueSource(strings = { "   " })
