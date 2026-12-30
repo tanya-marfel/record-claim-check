@@ -86,27 +86,28 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
 
     @Override
     public CompletableFuture<? extends AwsCredentialsIdentity> resolveIdentity(ResolveIdentityRequest request) {
-        if (closed) {
-            return providerClosed();
-        }
-        var pending = new PendingResolution(maxWaiters);
-        var caller = pending.addWaiter();
-        var shared = underWay.compareAndExchange(null, pending);
-        if (shared != null) {
-            return join(shared);
-        }
-        outstanding.add(pending);
-        if (closed) {
-            abandon(pending);
+        while (true) {
+            if (closed) {
+                return providerClosed();
+            }
+            var pending = new PendingResolution(maxWaiters);
+            var caller = pending.addInitialWaiter();
+            var shared = underWay.compareAndExchange(null, pending);
+            if (shared != null) {
+                var waiter = shared.tryAddWaiter();
+                if (waiter != null) {
+                    return waiter;
+                }
+                continue;
+            }
+            outstanding.add(pending);
+            if (closed) {
+                abandon(pending);
+                return caller;
+            }
+            start(pending);
             return caller;
         }
-        start(pending);
-        return caller;
-    }
-
-    private static CompletableFuture<AwsCredentialsIdentity> join(PendingResolution shared) {
-        var waiter = shared.addWaiter();
-        return waiter != null ? waiter : tooManyWaiters();
     }
 
     /**
@@ -216,17 +217,32 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
             this.maxWaiters = maxWaiters;
         }
 
-        private CompletableFuture<AwsCredentialsIdentity> addWaiter() {
+        private CompletableFuture<AwsCredentialsIdentity> addInitialWaiter() {
+            activeWaiters.incrementAndGet();
+            var waiter = new CompletableFuture<AwsCredentialsIdentity>();
+            waiters.add(waiter);
+            waiter.whenComplete((identity, error) -> removeWaiter(waiter));
+            return waiter;
+        }
+
+        private CompletableFuture<AwsCredentialsIdentity> tryAddWaiter() {
+            if (outcome.get() != null) {
+                return null;
+            }
             int previous = activeWaiters.getAndUpdate(count -> count < maxWaiters ? count + 1 : count);
             if (previous >= maxWaiters) {
-                return null;
+                return tooManyWaiters();
             }
             var waiter = new CompletableFuture<AwsCredentialsIdentity>();
             waiters.add(waiter);
             waiter.whenComplete((identity, error) -> removeWaiter(waiter));
-            var settled = outcome.get();
-            if (settled != null) {
-                deliver(waiter, settled);
+            if (closed) {
+                waiter.completeExceptionally(abandonedFailure());
+                return waiter;
+            }
+            if (outcome.get() != null) {
+                removeWaiter(waiter);
+                return null;
             }
             return waiter;
         }
