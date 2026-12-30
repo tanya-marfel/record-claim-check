@@ -8,11 +8,10 @@
 package io.github.tm.claimcheck.store;
 
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicReference;
 
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.identity.spi.AwsCredentialsIdentity;
@@ -40,18 +39,23 @@ import io.github.tm.claimcheck.spi.ObjectStoreException.Reason;
  * failure instead of being queued: a backlog of credential work would hold heap and would, in any
  * case, outlive the API call timeout of the requests waiting on it (ADR 0004).
  *
- * <p>Every resolution handed out is tracked until it completes, so that {@link #close()} can fail
- * the ones still outstanding. The executor behind this provider is shut down with {@code
- * shutdownNow}, which discards whatever is still queued without running it; an untracked
- * resolution would then never complete, and the produce or fetch waiting on it would hang rather
- * than fail (ADR 0004). Eviction closes a provider the same way, so a request caught by it fails
- * retriably alongside the S3 client that was evicted with it.
+ * <p>Calls made while a resolution is under way share it. The threads and the queue serve every
+ * role and topic, and one produce or fetch makes several store calls at once, so a resolution per
+ * call would let a single message waiting for STS hold up topics whose credentials are cached.
+ * Each caller gets its own copy, so one that gives up does not fail the others.
+ *
+ * <p>The resolution under way is tracked until it completes, so that {@link #close()} can fail it.
+ * The executor behind this provider is shut down with {@code shutdownNow}, which discards whatever
+ * is still queued without running it; an untracked resolution would then never complete, and the
+ * produce or fetch waiting on it would hang rather than fail (ADR 0004). Eviction closes a provider
+ * the same way, so a request caught by it fails retriably alongside the S3 client that was evicted
+ * with it.
  */
 final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsIdentity>, AutoCloseable {
 
     private final AwsCredentialsProvider delegate;
     private final Executor executor;
-    private final Set<CompletableFuture<?>> outstanding = ConcurrentHashMap.newKeySet();
+    private final AtomicReference<CompletableFuture<AwsCredentialsIdentity>> underWay = new AtomicReference<>();
 
     private volatile boolean closed;
 
@@ -70,36 +74,51 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
         if (closed) {
             return providerClosed();
         }
-        CompletableFuture<? extends AwsCredentialsIdentity> resolution;
-        try {
-            resolution = CompletableFuture.supplyAsync(delegate::resolveCredentials, executor);
-        } catch (RejectedExecutionException e) {
-            return resolverQueueFull();
+        var resolution = new CompletableFuture<AwsCredentialsIdentity>();
+        var shared = underWay.compareAndExchange(null, resolution);
+        if (shared != null) {
+            return shared.copy();
         }
-        return tracked(resolution);
+        start(resolution);
+        return resolution.copy();
     }
 
     /**
-     * Follows {@code resolution} until it completes, and abandons it when this provider has closed
-     * in the meantime, so that a close racing a resolution cannot leave one outstanding.
+     * Abandons {@code resolution} when this provider has closed in the meantime, so that a close
+     * racing a resolution cannot leave one outstanding.
      */
-    private CompletableFuture<? extends AwsCredentialsIdentity> tracked(
-            CompletableFuture<? extends AwsCredentialsIdentity> resolution
-    ) {
-        outstanding.add(resolution);
-        resolution.whenComplete((identity, error) -> outstanding.remove(resolution));
+    private void start(CompletableFuture<AwsCredentialsIdentity> resolution) {
+        try {
+            CompletableFuture.supplyAsync(delegate::resolveCredentials, executor)
+                    .whenComplete((identity, error) -> settle(resolution, identity, error));
+        } catch (RejectedExecutionException e) {
+            settle(resolution, null, resolverQueueFull());
+        }
         if (closed) {
             abandon(resolution);
         }
-        return resolution;
+    }
+
+    /**
+     * Stops sharing {@code resolution} before completing it, so that a caller retrying as soon as
+     * it fails starts a new one.
+     */
+    private void settle(
+            CompletableFuture<AwsCredentialsIdentity> resolution, AwsCredentialsIdentity identity, Throwable error) {
+        underWay.compareAndSet(resolution, null);
+        if (error == null) {
+            resolution.complete(identity);
+        } else {
+            resolution.completeExceptionally(error);
+        }
     }
 
     /**
      * Fails a resolution that will never be answered. The reason is retriable: the provider is
      * going away, which is shutdown or eviction, not a verdict on the request.
      */
-    private static void abandon(CompletableFuture<?> resolution) {
-        resolution.completeExceptionally(retriableFailure("abandoned: the provider is closed"));
+    private void abandon(CompletableFuture<AwsCredentialsIdentity> resolution) {
+        settle(resolution, null, retriableFailure("abandoned: the provider is closed"));
     }
 
     private static CompletableFuture<AwsCredentialsIdentity> providerClosed() {
@@ -111,8 +130,8 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
      * identity resolution that may run on an event loop, and a failed stage keeps the failure on
      * the request's own path.
      */
-    private static CompletableFuture<AwsCredentialsIdentity> resolverQueueFull() {
-        return CompletableFuture.failedFuture(retriableFailure("rejected: resolver queue is full"));
+    private static ObjectStoreException resolverQueueFull() {
+        return retriableFailure("rejected: resolver queue is full");
     }
 
     private static ObjectStoreException retriableFailure(String outcome) {
@@ -126,8 +145,10 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
     @Override
     public void close() {
         closed = true;
-        outstanding.forEach(AsyncCredentialsProvider::abandon);
-        outstanding.clear();
+        var outstanding = underWay.get();
+        if (outstanding != null) {
+            abandon(outstanding);
+        }
         if (delegate instanceof SdkAutoCloseable closeable) {
             closeable.close();
         }

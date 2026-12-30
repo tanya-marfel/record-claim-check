@@ -385,6 +385,9 @@ loops.
 
 - First and stale resolutions run on a small dedicated credentials executor. Background prefetch runs on the SDK's own
   refresh thread.
+- Store calls for the same role and topic share a resolution that is under way. A message therefore takes one of the
+  executor's 4 threads per role and topic, however many of its values are in flight. Messages for more than 4 topics
+  that all wait for STS can still hold up the others.
 - Attaching an unresolved provider to a request is not enough: the SDK joins the identity future on the calling thread
   before the request reaches its timed asynchronous pipeline. `S3Store` therefore resolves the identity first and hands
   the client a resolved one.
@@ -405,8 +408,8 @@ The credentials and cleanup executors have bounded queues.
 - A rejected credential resolution fails retriably (`THROTTLED_OR_UNAVAILABLE`) instead of queueing.
 - An evicted entry is closed on the cleanup executor, because tearing down a connection pool blocks. A rejected cleanup
   closes on the calling thread instead of leaking the resource.
-- Closing a credentials provider fails the resolutions still outstanding on it. The credentials executor is stopped with
-  `shutdownNow`, which would otherwise leave their produce or fetch waiting forever
+- Closing a credentials provider fails the resolution still outstanding on it. The credentials executor is stopped with
+  `shutdownNow`, which would otherwise leave its produce or fetch waiting forever
   ([ADR 0004](adr/0004-fail-closed-on-storage-errors.md)).
 
 ### Mapping reload
