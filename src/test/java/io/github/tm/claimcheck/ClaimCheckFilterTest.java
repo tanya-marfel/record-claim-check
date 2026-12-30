@@ -22,6 +22,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
@@ -109,6 +111,7 @@ class ClaimCheckFilterTest {
     private EnvelopeCodec codec;
     private ClaimCheckFilter filter;
     private final TestClock clock = new TestClock();
+    private final List<Timer> timers = new ArrayList<>();
 
     @BeforeEach
     void setUp() {
@@ -1208,6 +1211,42 @@ class ClaimCheckFilterTest {
     }
 
     @Test
+    void failsAPartitionWhoseTopicNameDoesNotArriveInTime() {
+        var fetch = fetchResponse("", Uuid.randomUuid(), 0, singleRecord(storedEnvelope()));
+
+        var pending = fetchWhileTopicNamesNeverArrive(filterOnTheTestClock(), fetch).result();
+        assertFalse(pending.toCompletableFuture().isDone());
+        runTheTimerSetFor(ClaimCheckFilter.STORE_TIME_BUDGET);
+
+        assertTrue(pending.toCompletableFuture().isDone());
+        assertFailed(firstFetchedPartition(fetch), Errors.UNKNOWN_SERVER_ERROR);
+        assertDownloadsStarted(0);
+    }
+
+    @Test
+    void failsAProduceRequestWhoseTopicNameDoesNotArriveInTime() {
+        var produce = produceByTopicId(Uuid.randomUuid());
+
+        var pending = produceWhileTopicNamesNeverArrive(filterOnTheTestClock(), produce);
+        assertFalse(pending.toCompletableFuture().isDone());
+        runTheTimerSetFor(ClaimCheckFilter.STORE_TIME_BUDGET);
+
+        assertTrue(pending.toCompletableFuture().isDone());
+        assertRejected(Errors.REQUEST_TIMED_OUT, pending);
+        assertUploadsStarted(0);
+    }
+
+    @Test
+    void leavesNoTimerBehindOnceTheTopicNamesArrive() {
+        var fetch = fetchResponse("", Uuid.randomUuid(), 0, singleRecord(storedEnvelope()));
+
+        fetchAnsweringTopicNames(filter, fetch, Set.of());
+
+        assertRestored(1, fetch);
+        assertEquals(List.of(), timers);
+    }
+
+    @Test
     void refusesToRunWithoutADispatchExecutor() {
         assertThrows(NullPointerException.class, () -> new ClaimCheckFilter(
                 resolver, store, codec, DEFAULT_THRESHOLD, MAX_VALUE_BYTES, DEFAULT_LIMITS, null));
@@ -1357,7 +1396,7 @@ class ClaimCheckFilterTest {
                 sameThreadDispatch(), clock);
     }
 
-    private static FilterDispatchExecutor sameThreadDispatch() {
+    private FilterDispatchExecutor sameThreadDispatch() {
         return (FilterDispatchExecutor) Proxy.newProxyInstance(
                 FilterDispatchExecutor.class.getClassLoader(),
                 new Class<?>[] { FilterDispatchExecutor.class },
@@ -1365,8 +1404,48 @@ class ClaimCheckFilterTest {
                     if (method.getName().equals("completeOnFilterDispatchThread")) {
                         return args[0];
                     }
+                    if (method.getName().equals("schedule")) {
+                        return setTimer((Runnable) args[0], Duration.of((long) args[1], ((TimeUnit) args[2]).toChronoUnit()));
+                    }
                     throw new UnsupportedOperationException(method.getName());
                 });
+    }
+
+    private ScheduledFuture<?> setTimer(Runnable task, Duration delay) {
+        var timer = new Timer(task, delay);
+        timers.add(timer);
+        return (ScheduledFuture<?>) Proxy.newProxyInstance(
+                ScheduledFuture.class.getClassLoader(),
+                new Class<?>[] { ScheduledFuture.class },
+                (proxy, method, args) -> {
+                    if (method.getName().equals("cancel")) {
+                        return timers.remove(timer);
+                    }
+                    throw new UnsupportedOperationException(method.getName());
+                });
+    }
+
+    private void runTheTimerSetFor(Duration delay) {
+        assertEquals(List.of(delay), timers.stream().map(Timer::delay).toList());
+        clock.pass(delay);
+        timers.removeFirst().task().run();
+    }
+
+    private record Timer(Runnable task, Duration delay) {
+    }
+
+    private static ProduceRequestData produceByTopicId(Uuid topicId) {
+        var request = produceRequest("", largeRecords(1));
+        request.topicData().iterator().next().setTopicId(topicId);
+        return request;
+    }
+
+    private static CompletionStage<RequestFilterResult> produceWhileTopicNamesNeverArrive(
+            ClaimCheckFilter targetFilter, ProduceRequestData request) {
+        var header = new RequestHeaderData().setCorrelationId(10);
+        var delegate = MockFilterContext.builder(header, request).build();
+        var context = answeringTopicNames(delegate, topicIds -> new CompletableFuture<>());
+        return targetFilter.onProduceRequest((short) 13, header, request, context);
     }
 
     private void passTheTimeBudget() {

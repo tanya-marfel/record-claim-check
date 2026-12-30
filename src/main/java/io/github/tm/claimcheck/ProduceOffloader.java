@@ -88,7 +88,7 @@ final class ProduceOffloader {
         if (unresolvedTopicIds.isEmpty()) {
             return process(header, request, TopicNameMapping.EMPTY, deadline, context);
         }
-        return context.topicNames(unresolvedTopicIds)
+        return TopicNameLookup.within(deadline, unresolvedTopicIds, context, dispatchExecutor)
                 .thenCompose(topicNames -> process(header, request, topicNames, deadline, context));
     }
 

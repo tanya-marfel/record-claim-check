@@ -202,6 +202,7 @@ The proxy logs these messages at `WARN`. A store failure logs only its `reason`,
 | `Fetch response ran out of time` | Downloads are slower than the [time limit](../filter.md#time-limit) allows for one response. The consumer gets the rest on later fetches | Check why downloads are slow |
 | `First batch of a fetch response was not restored in time`, and a consumer stays at one offset | One batch needs more than the [time limit](../filter.md#time-limit) | Check why downloads are slow. Lowering the fetch limits does not help |
 | `Produce request ran out of time`, or producers time out on large batches | Uploads are slower than the [time limit](../filter.md#time-limit) allows for one request | Check why uploads are slow, or lower the producer's `batch.size` or `max.request.size` |
+| `Topic name lookup ran out of time` | The broker did not answer the proxy's metadata request within the [time limit](../filter.md#time-limit) | Check the brokers and the network path to them |
 | `reason=THROTTLED_OR_UNAVAILABLE` or `reason=TIMEOUT` | S3 or STS is throttling, unreachable, or slow, or the proxy's credential queue is full | Check the network path and AWS service health |
 | `reason=NOT_FOUND` | The object was deleted or expired, or the mapping's bucket or `keyPrefix` changed | Check the lifecycle rule and the mapping's history |
 | `reason=OTHER` | On fetch, the object is larger than the record's envelope declares. Otherwise an unclassified S3 or STS failure | Inspect the object, who can write to the bucket, and the S3 access logs |

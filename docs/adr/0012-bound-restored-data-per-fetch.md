@@ -77,6 +77,8 @@ This replaces the consequence above that downloads run one at a time.
 
 - The store calls of one produce request or fetch response share 15 seconds. Up to 8 run at a time, and each gets what
   is left as its timeout. An `ObjectStore` ends a call within that time.
+- A topic name lookup counts towards the 15 seconds and ends with them, because the proxy's own limit on it is the
+  same 20 seconds. Names that did not arrive are treated as unresolved.
 - On fetch, each partition is cut before the first batch that was not restored in full, without an error. A partition
   that restored nothing is served first in the next response.
 - Running out of time does not hide another failure. A missing object fails its partition with `CORRUPT_MESSAGE`,

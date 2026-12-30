@@ -112,7 +112,7 @@ final class FetchRestorer {
             return context.forwardResponse(header, response);
         }
         var plans = waitingPartitions.longestWaitingFirst(scanned, PartitionPlan::id);
-        return lookUpTopicNames(plans, context)
+        return lookUpTopicNames(plans, deadline, context)
                 .thenCompose(ignored -> download(header, response, plans, admit(plans), deadline, context));
     }
 
@@ -171,12 +171,13 @@ final class FetchRestorer {
      * Looks up, in one call, the names of the partitions that would download if every partition
      * before them succeeds.
      */
-    private CompletionStage<Void> lookUpTopicNames(List<PartitionPlan> plans, FilterContext context) {
+    private CompletionStage<Void> lookUpTopicNames(
+            List<PartitionPlan> plans, Deadline deadline, FilterContext context) {
         var topicIds = topicIdsThatWouldDownload(plans);
         if (topicIds.isEmpty()) {
             return CompletableFuture.completedStage(null);
         }
-        return context.topicNames(topicIds)
+        return TopicNameLookup.within(deadline, topicIds, context, dispatchExecutor)
                 .thenAccept(topicNames -> resolveTopicNames(plans, topicIds, topicNames));
     }
 

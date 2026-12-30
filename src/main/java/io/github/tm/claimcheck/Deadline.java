@@ -11,8 +11,9 @@ import java.time.Duration;
 import java.util.function.LongSupplier;
 
 /**
- * The time the store calls of one produce request or fetch response have left. Kroxylicious closes
- * the connection when a filter takes longer than 20 s, so their budget is below that (ADR 0012).
+ * The time the topic name lookup and store calls of one produce request or fetch response have
+ * left. Kroxylicious closes the connection when a filter takes longer than 20 s, so their budget is
+ * below that (ADR 0012).
  */
 record Deadline(long endNanos, LongSupplier nanoTime) {
 
