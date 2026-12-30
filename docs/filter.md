@@ -308,6 +308,17 @@ objectStoreConfig:
   allowPlaintextEndpoint: true
 ```
 
+### Upgrading a custom `ObjectStore`
+
+This applies only if you supply your own `ObjectStore`. `S3ObjectStore` needs no change, and neither do configuration or stored objects.
+
+`put` and `get` now take a `Duration timeout` as their last parameter. A store compiled against the earlier interface may still load, but its first upload or download fails with an `AbstractMethodError`. Before you upgrade:
+
+1. Add the parameter to both methods.
+2. End each call within the timeout: fail the returned stage with an `ObjectStoreException` whose reason is `TIMEOUT`, also when no time is left. The filter has no timer of its own, so a store that ignores the timeout can hold a request until the proxy closes the connection.
+3. Cancel the transfer at that point. Failing the stage alone leaves it running.
+4. Rebuild the store against the new version, and deploy both JARs together. To roll back, restore both.
+
 ## Filter order
 
 Kroxylicious passes requests through `defaultFilters` (or a virtual cluster's `filters`) in list order and passes responses through in reverse order ([Proxy Guide, Filter chain](https://kroxylicious.io/documentation/0.25.0/html/kroxylicious-proxy/)). The order of `filterDefinitions` does not matter.
