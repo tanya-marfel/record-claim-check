@@ -332,8 +332,8 @@ a CPU limit is not asserted there; [the measurement runbook](guides/measuring-ac
 Kroxylicious closes the connection when a filter's deferred work takes longer than 20 s. `Deadline` gives the store
 calls of each produce request and fetch response 15 s between them, counted from when the filter receives the message,
 so a topic name lookup counts too. `BoundedRun` keeps up to 8 of those calls in flight. Each call gets what is left as
-its timeout, and `S3Store` sets it as the SDK's call timeout on that request. Steps start and complete on the filter
-dispatch thread, so neither class synchronizes. The budget and the concurrency are fixed
+its timeout, and `S3Store` sets it as the SDK's call timeout on that request. The filter requires the dispatch executor,
+and steps start and complete on its thread, so neither class synchronizes. The budget and the concurrency are fixed
 ([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)).
 
 ### Startup

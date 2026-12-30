@@ -57,6 +57,7 @@ import io.kroxylicious.kafka.common.record.internal.SimpleRecord;
 import io.kroxylicious.kafka.common.utils.ByteBufferOutputStream;
 import io.kroxylicious.kafka.transform.BatchAwareMemoryRecordsBuilder;
 import io.kroxylicious.proxy.filter.FilterContext;
+import io.kroxylicious.proxy.filter.FilterDispatchExecutor;
 import io.kroxylicious.proxy.filter.RequestFilterResult;
 import io.kroxylicious.proxy.filter.ResponseFilterResult;
 import io.kroxylicious.proxy.filter.metadata.TopicNameMappingException;
@@ -82,6 +83,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -1206,6 +1208,12 @@ class ClaimCheckFilterTest {
     }
 
     @Test
+    void refusesToRunWithoutADispatchExecutor() {
+        assertThrows(NullPointerException.class, () -> new ClaimCheckFilter(
+                resolver, store, codec, DEFAULT_THRESHOLD, MAX_VALUE_BYTES, DEFAULT_LIMITS, null));
+    }
+
+    @Test
     void uploadsAtMostEightValuesOfARequestAtOnce() {
         var produce = produceOfLargeValues(10);
         holdUploads();
@@ -1345,7 +1353,20 @@ class ClaimCheckFilterTest {
 
     private ClaimCheckFilter filterOnTheTestClock() {
         return new ClaimCheckFilter(
-                resolver, store, codec, DEFAULT_THRESHOLD, MAX_VALUE_BYTES, DEFAULT_LIMITS, null, clock);
+                resolver, store, codec, DEFAULT_THRESHOLD, MAX_VALUE_BYTES, DEFAULT_LIMITS,
+                sameThreadDispatch(), clock);
+    }
+
+    private static FilterDispatchExecutor sameThreadDispatch() {
+        return (FilterDispatchExecutor) Proxy.newProxyInstance(
+                FilterDispatchExecutor.class.getClassLoader(),
+                new Class<?>[] { FilterDispatchExecutor.class },
+                (proxy, method, args) -> {
+                    if (method.getName().equals("completeOnFilterDispatchThread")) {
+                        return args[0];
+                    }
+                    throw new UnsupportedOperationException(method.getName());
+                });
     }
 
     private void passTheTimeBudget() {
@@ -1502,7 +1523,7 @@ class ClaimCheckFilterTest {
     private ClaimCheckFilter newFilter(
             StorageResolver customResolver, ObjectStore customStore, FetchLimits limits) {
         return new ClaimCheckFilter(
-                customResolver, customStore, codec, DEFAULT_THRESHOLD, MAX_VALUE_BYTES, limits, null);
+                customResolver, customStore, codec, DEFAULT_THRESHOLD, MAX_VALUE_BYTES, limits, sameThreadDispatch());
     }
 
     private ClaimCheckFilter filterLimitedTo(long maxBytes, int maxRecords) {

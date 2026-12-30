@@ -119,7 +119,7 @@ final class ClaimCheckSupport {
 
     /**
      * Invokes an async object store call safely (turning synchronous exceptions or null stages
-     * into a failed stage) and dispatches completion onto {@code dispatchExecutor} when present.
+     * into a failed stage) and dispatches completion onto {@code dispatchExecutor}.
      */
     static <T> CompletionStage<T> safeAsync(
             Supplier<CompletionStage<T>> call,
@@ -131,9 +131,7 @@ final class ClaimCheckSupport {
         } catch (RuntimeException e) {
             return CompletableFuture.failedStage(e);
         }
-        return dispatchExecutor == null
-                ? stage
-                : dispatchExecutor.completeOnFilterDispatchThread(stage);
+        return dispatchExecutor.completeOnFilterDispatchThread(stage);
     }
 
     static Throwable unwrap(Throwable throwable) {

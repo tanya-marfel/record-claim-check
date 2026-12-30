@@ -258,6 +258,21 @@ class InMemoryObjectStoreTest {
         }
     }
 
+    @Test
+    void closingFailsASlowPutAndNeverWritesItsObject() throws InterruptedException {
+        var latency = Duration.ofMillis(100);
+        var store = InMemoryObjectStore.newStandalone();
+        store.slowPuts(latency);
+        var slowPut = store.put(ORDERS_TARGET, "claim-checks/orders.large/slow", new byte[] { 1 }, TIMEOUT);
+
+        store.close();
+
+        assertTrue(slowPut.toCompletableFuture().isDone());
+        assertEquals(ObjectStoreException.Reason.OTHER, unwrapFailure(slowPut).reason());
+        Thread.sleep(latency.multipliedBy(3).toMillis());
+        assertEquals(0, store.objectCount());
+    }
+
     @ParameterizedTest
     @NullAndEmptySource
     @ValueSource(strings = { "   " })

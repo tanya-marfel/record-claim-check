@@ -70,6 +70,7 @@ public final class ClaimCheckFilter implements ProduceRequestFilter, FetchRespon
         Objects.requireNonNull(envelopeCodec, "envelopeCodec");
         ClaimCheckSupport.validateSizeBounds(defaultThresholdBytes, "defaultThresholdBytes", maxValueBytes);
         Objects.requireNonNull(fetchLimits, "fetchLimits");
+        Objects.requireNonNull(dispatchExecutor, "dispatchExecutor");
         Objects.requireNonNull(nanoTime, "nanoTime");
         this.produceOffloader = new ProduceOffloader(
                 resolver, objectStore, envelopeCodec, defaultThresholdBytes, maxValueBytes, dispatchExecutor,

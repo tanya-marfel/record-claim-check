@@ -101,6 +101,7 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
         private final Queue<ObjectStoreException.Reason> nextGetFailures = new ConcurrentLinkedQueue<>();
         private final Queue<PendingOp<?>> pendingPuts = new ConcurrentLinkedQueue<>();
         private final Queue<PendingOp<?>> pendingGets = new ConcurrentLinkedQueue<>();
+        private final Queue<PendingOp<?>> slowOperations = new ConcurrentLinkedQueue<>();
 
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private final AtomicInteger putCount = new AtomicInteger(0);
@@ -347,14 +348,19 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
             getLatencies.clear();
         }
 
-        private static <T> CompletionStage<T> after(Duration latency, Duration timeout, Supplier<T> action) {
+        private <T> CompletionStage<T> after(Duration latency, Duration timeout, Supplier<T> action) {
             var pending = new PendingOp<>(new CompletableFuture<T>(), action);
-            if (latency.compareTo(timeout) > 0) {
-                return pending.future.orTimeout(timeout.toMillis(), TimeUnit.MILLISECONDS)
-                        .exceptionallyCompose(expired -> CompletableFuture.failedFuture(
-                                new ObjectStoreException(ObjectStoreException.Reason.TIMEOUT, "slower than timeout")));
+            slowOperations.add(pending);
+            if (closed.get()) {
+                failPendingOperations();
             }
-            CompletableFuture.delayedExecutor(latency.toMillis(), TimeUnit.MILLISECONDS).execute(pending::run);
+            if (latency.compareTo(timeout) > 0) {
+                var timedOut = new ObjectStoreException(ObjectStoreException.Reason.TIMEOUT, "slower than timeout");
+                CompletableFuture.delayedExecutor(timeout.toMillis(), TimeUnit.MILLISECONDS)
+                        .execute(() -> pending.fail(timedOut));
+            } else {
+                CompletableFuture.delayedExecutor(latency.toMillis(), TimeUnit.MILLISECONDS).execute(pending::run);
+            }
             return pending.future;
         }
 
@@ -458,7 +464,8 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
             var waiting = new ArrayList<PendingOp<?>>();
             moveAll(pendingPuts, waiting);
             moveAll(pendingGets, waiting);
-            waiting.forEach(pending -> pending.future.completeExceptionally(failure));
+            moveAll(slowOperations, waiting);
+            waiting.forEach(pending -> pending.fail(failure));
         }
 
         private static void moveAll(Queue<PendingOp<?>> source, List<PendingOp<?>> destination) {
@@ -486,12 +493,19 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
             this.action = action;
         }
 
-        private void run() {
+        private synchronized void run() {
+            if (future.isDone()) {
+                return;
+            }
             try {
                 future.complete(action.get());
             } catch (Throwable t) {
                 future.completeExceptionally(t);
             }
+        }
+
+        private synchronized void fail(Throwable failure) {
+            future.completeExceptionally(failure);
         }
     }
 }
