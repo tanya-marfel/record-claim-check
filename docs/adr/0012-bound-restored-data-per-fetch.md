@@ -101,3 +101,33 @@ now limits each attempt, like the whole call, to what is left of the timeout.
 An attempt on a stalled connection is therefore no longer abandoned after 10 seconds and retried within the same
 request or response. The producer's retry or the consumer's next fetch covers it. Keeping the 10 seconds, and
 documenting them as the longest a single upload or download can take, was rejected.
+
+## Amendment 2026-12-31: state held before the downloads end
+
+The filter kept a reference for every envelope of a response until it forwarded the response, including the envelopes
+beyond a cut. This replaces the consequence above about that state.
+
+- The first pass keeps only the envelope count and declared size of each batch. Envelopes of admitted batches are decoded
+  again for their references, and a partition that fails to resolve them keeps none.
+- A partition is read no further than the first batch with a defect, or the first batch that would not fit even if the
+  partition had the whole allowance. No later batch can be admitted, whatever the other partitions take.
+- Admission order and what a consumer receives are unchanged.
+
+Heap held for one partition while its downloads were pending, with the default limits, measured as the heap used after a
+full collection minus the heap used before the filter received the response:
+
+| Envelopes in the response | Response size | Before  | After  |
+|---------------------------|---------------|---------|--------|
+| 19,000, 1 per batch       | 2.4 MB        | 6.9 MB  | 0.4 MB |
+| 330,000, 1 per batch      | 42 MB         | 117 MB  | 0.3 MB |
+| 330,000, 100 per batch    | 22 MB         | 55 MB   | 0.2 MB |
+| 1,000,000, 1000 per batch, gzip | 2.5 MB  | 166 MB  | 0.4 MB |
+
+What still grows:
+
+- Each partition keeps up to `maxFetchRestoredRecords` + 1 batch counts of about 40 bytes, so about 20 KB at the default.
+  The partitions before it can leave it no allowance, but that is only known after topic names and storage IDs are
+  resolved, because a partition that fails gives its allowance back. Cutting the whole response while it is read would
+  change which partitions are admitted and was not done.
+- A first batch that is over the limits is restored whole, so it keeps a reference for each of its envelopes.
+- Every record is still decompressed and iterated, and the envelopes of admitted batches are decoded twice.

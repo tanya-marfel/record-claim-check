@@ -193,7 +193,7 @@ One fetch response restores at most `maxFetchRestoredBytes`, counted from the or
 - The first batch that holds an envelope is restored whole, even if it alone is over a limit.
 - A partition that is cut without any restored batch is served first in the next response on the same connection. If a response does not include it, it keeps its turn. A connection remembers at most 1,000 absent partitions and forgets those absent longest first.
 
-The limits cover one response. They do not bound the total across connections, and the proxy holds about twice the restored size while it rewrites the records. Before it decides what to restore, it also holds state for the envelopes in the response, including those beyond a cut, which the limits do not bound. A producer that writes many envelopes into one batch can exceed the limits, because a batch is never split.
+The limits cover one response. They do not bound the total across connections, and the proxy holds about twice the restored size while it rewrites the records. While the downloads run, it keeps a reference only for the envelopes of the batches it restores. For each partition it also keeps a small count for at most `maxFetchRestoredRecords` + 1 batches, about 20 KB at the default, so that part grows with the number of partitions in a response but not with the envelopes beyond a cut. A producer that writes many envelopes into one batch can exceed the limits, because a batch is never split.
 
 ## Time limit
 

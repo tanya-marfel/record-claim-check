@@ -12,12 +12,10 @@ import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.SequencedMap;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -60,6 +58,11 @@ import io.github.tm.claimcheck.spi.StorageTarget;
  * that cannot be restored fails its partition only when its batch is within the limits, so the batches
  * before a cut still reach the consumer. A partition cut without any restored batch is served first
  * in the next response on this connection, so none waits for good behind the others (ADR 0012).
+ *
+ * <p>Planning keeps only the envelope count and declared size of each batch, and reads a partition no
+ * further than the first batch that could never be admitted. References are decoded again for the
+ * batches that are admitted, so the references held while downloads run do not grow with the
+ * envelopes beyond a cut.
  *
  * <p>The downloads of a response also share {@link ClaimCheckFilter#STORE_TIME_BUDGET}. When it
  * runs out, each partition is cut before its first batch that was not restored in full. The first
@@ -140,16 +143,16 @@ final class FetchRestorer {
             FetchResponseData.PartitionData partitionData,
             MemoryRecords memoryRecords
     ) {
-        var plan = new PartitionPlan(topicResponse, partitionData, memoryRecords);
+        var plan = new PartitionPlan(topicResponse, partitionData, memoryRecords, new FetchAllowance(fetchLimits));
         RecordStream.ofRecordsWithIndex(memoryRecords).forEachRecord((batch, record, index) -> {
-            if (!plan.hasDefectBefore(batch.lastOffset())) {
-                inspectRecord(record.value(), index, batch.lastOffset(), plan);
+            if (!plan.isPastWhatCanBeAdmitted(batch.lastOffset())) {
+                inspectRecord(record.value(), batch.lastOffset(), plan);
             }
         });
         return plan.requiresProcessing() ? Optional.of(plan) : Optional.empty();
     }
 
-    private void inspectRecord(ByteBuffer valueBuf, int recordIndex, long batchOffset, PartitionPlan plan) {
+    private void inspectRecord(ByteBuffer valueBuf, long batchOffset, PartitionPlan plan) {
         Optional<ClaimCheckEnvelope> decoded;
         try {
             decoded = envelopeCodec.decodeBuffer(valueBuf);
@@ -168,7 +171,7 @@ final class FetchRestorer {
                     new OversizedEnvelope(envelope.originalSize()));
             return;
         }
-        plan.batchAt(batchOffset).add(new EnvelopeRef(recordIndex, envelope));
+        plan.batchAt(batchOffset).count(envelope.originalSize());
     }
 
     /**
@@ -307,7 +310,7 @@ final class FetchRestorer {
 
     private static List<PlannedBatch> batchesWithin(PartitionPlan plan, FetchAllowance allowance) {
         var taken = new ArrayList<PlannedBatch>();
-        for (var batch : plan.batches.values()) {
+        for (var batch : plan.batches) {
             if (!allowance.tryTake(batch.declaredBytes, batch.envelopeCount)) {
                 break;
             }
@@ -317,9 +320,10 @@ final class FetchRestorer {
     }
 
     private List<DownloadTask> resolveBatches(PartitionPlan plan, List<PlannedBatch> batches) {
+        var envelopes = envelopesUpTo(plan, batches.getLast().lastOffset);
         var tasks = new ArrayList<DownloadTask>();
         for (var batch : batches) {
-            for (var ref : batch.envelopes) {
+            for (var ref : envelopes.get(batch.lastOffset)) {
                 var task = resolveEnvelopeTask(plan, plan.resolvedTopic, ref);
                 if (task.isEmpty()) {
                     return List.of();
@@ -327,8 +331,18 @@ final class FetchRestorer {
                 tasks.add(task.get());
             }
         }
+        batches.forEach(batch -> batch.envelopes = envelopes.get(batch.lastOffset));
         plan.admittedBatches = batches.size();
         return tasks;
+    }
+
+    private Map<Long, List<EnvelopeRef>> envelopesUpTo(PartitionPlan plan, long lastOffset) {
+        var envelopes = new HashMap<Long, List<EnvelopeRef>>();
+        RecordStream.ofRecordsWithIndex(plan.recordsBefore(lastOffset + 1)).forEachRecord((batch, record, index) ->
+                envelopeCodec.decodeBuffer(record.value()).ifPresent(envelope -> envelopes
+                        .computeIfAbsent(batch.lastOffset(), ignored -> new ArrayList<>())
+                        .add(new EnvelopeRef(index, envelope))));
+        return envelopes;
     }
 
     private static void failOn(PartitionPlan plan, Defect defect) {
@@ -488,18 +502,13 @@ final class FetchRestorer {
      */
     private static final class PlannedBatch {
         final long lastOffset;
-        final List<EnvelopeRef> envelopes = new ArrayList<>();
+        List<EnvelopeRef> envelopes = List.of();
         int envelopeCount;
         long declaredBytes;
         Defect defect;
 
         PlannedBatch(long lastOffset) {
             this.lastOffset = lastOffset;
-        }
-
-        void add(EnvelopeRef ref) {
-            envelopes.add(ref);
-            count(ref.envelope().originalSize());
         }
 
         void addUnrestorable(long bytes, Defect found) {
@@ -509,7 +518,7 @@ final class FetchRestorer {
             }
         }
 
-        private void count(long bytes) {
+        void count(long bytes) {
             envelopeCount++;
             declaredBytes += bytes;
         }
@@ -534,7 +543,8 @@ final class FetchRestorer {
         final FetchResponseData.FetchableTopicResponse topicResponse;
         final FetchResponseData.PartitionData partitionData;
         final MemoryRecords memoryRecords;
-        final SequencedMap<Long, PlannedBatch> batches = new LinkedHashMap<>();
+        final List<PlannedBatch> batches = new ArrayList<>();
+        final FetchAllowance wholeAllowance;
         final Map<Integer, byte[]> restoredValues = new HashMap<>();
         String resolvedTopic;
         boolean awaitsTopicName;
@@ -542,13 +552,14 @@ final class FetchRestorer {
         Long cutOffset;
         CutCause cutCause;
         int admittedBatches;
-        PlannedBatch latestBatch;
 
         PartitionPlan(
                 FetchResponseData.FetchableTopicResponse topicResponse,
                 FetchResponseData.PartitionData partitionData,
-                MemoryRecords memoryRecords
+                MemoryRecords memoryRecords,
+                FetchAllowance wholeAllowance
         ) {
+            this.wholeAllowance = wholeAllowance;
             this.topicResponse = topicResponse;
             this.partitionData = partitionData;
             this.memoryRecords = memoryRecords;
@@ -563,16 +574,31 @@ final class FetchRestorer {
         }
 
         PlannedBatch batchAt(long lastOffset) {
-            latestBatch = batches.computeIfAbsent(lastOffset, PlannedBatch::new);
-            return latestBatch;
+            if (batches.isEmpty()) {
+                batches.add(new PlannedBatch(lastOffset));
+            } else if (batches.getLast().lastOffset != lastOffset) {
+                wholeAllowance.tryTake(batches.getLast().declaredBytes, batches.getLast().envelopeCount);
+                batches.add(new PlannedBatch(lastOffset));
+            }
+            return batches.getLast();
         }
 
-        boolean hasDefectBefore(long batchOffset) {
-            return latestBatch != null && latestBatch.defect != null && latestBatch.lastOffset != batchOffset;
+        /**
+         * A defect ends the partition, and so does a batch that would not fit even if this partition
+         * had the whole allowance: no later batch can be admitted, whatever the other partitions take.
+         */
+        boolean isPastWhatCanBeAdmitted(long batchOffset) {
+            if (batches.isEmpty()) {
+                return false;
+            }
+            var latest = batches.getLast();
+            return latest.lastOffset != batchOffset
+                    && (latest.defect != null
+                            || !wholeAllowance.allows(latest.declaredBytes, latest.envelopeCount));
         }
 
         void cutBeforeFirstUnrestoredBatch() {
-            var leftOut = batches.values().stream()
+            var leftOut = batches.stream()
                     .dropWhile(this::isRestored)
                     .toList();
             if (leftOut.isEmpty()) {
@@ -589,7 +615,7 @@ final class FetchRestorer {
         }
 
         boolean restoresItsFirstBatch() {
-            return isRestored(batches.firstEntry().getValue());
+            return isRestored(batches.getFirst());
         }
 
         private boolean isRestored(PlannedBatch batch) {
@@ -604,12 +630,13 @@ final class FetchRestorer {
         }
 
         MemoryRecords keptRecords() {
-            if (cutOffset == null) {
-                return memoryRecords;
-            }
+            return cutOffset == null ? memoryRecords : recordsBefore(cutOffset);
+        }
+
+        MemoryRecords recordsBefore(long offset) {
             int keptBytes = 0;
             for (var batch : memoryRecords.batches()) {
-                if (batch.lastOffset() >= cutOffset) {
+                if (batch.lastOffset() >= offset) {
                     break;
                 }
                 keptBytes += batch.sizeInBytes();
