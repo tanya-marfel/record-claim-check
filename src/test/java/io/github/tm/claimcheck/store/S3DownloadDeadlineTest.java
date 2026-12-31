@@ -10,7 +10,6 @@ package io.github.tm.claimcheck.store;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.net.URI;
 import java.time.Duration;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
@@ -142,8 +141,7 @@ class S3DownloadDeadlineTest {
     private S3AsyncClient stubClient() {
         return S3AsyncClient.builder()
                 .region(Region.US_EAST_1)
-                .endpointOverride(URI.create(
-                        "http://" + server.getAddress().getHostString() + ":" + server.getAddress().getPort()))
+                .endpointOverride(StubEndpoints.httpUri(server.getAddress()))
                 .credentialsProvider(StaticCredentialsProvider.create(
                         AwsBasicCredentials.create("test-access-key", "test-secret-key")))
                 .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build())

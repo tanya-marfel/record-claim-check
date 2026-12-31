@@ -10,7 +10,6 @@ package io.github.tm.claimcheck.store;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -156,8 +155,7 @@ class S3BucketOwnerTest {
 
         private final S3AsyncClient client = S3AsyncClient.builder()
                 .region(Region.of(ORDERS.region()))
-                .endpointOverride(URI.create("http://" + server.getAddress().getHostString()
-                        + ":" + server.getAddress().getPort()))
+                .endpointOverride(StubEndpoints.httpUri(server.getAddress()))
                 .credentialsProvider(StaticCredentialsProvider.create(
                         AwsBasicCredentials.create("test-access-key", "test-secret-key")))
                 .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build())
