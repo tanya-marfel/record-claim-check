@@ -17,7 +17,6 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.URI;
-import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.concurrent.CompletionStage;
@@ -73,7 +72,7 @@ class S3StoreCallTimeoutTest {
     private S3Store store;
 
     @BeforeEach
-    void startStubS3() throws IOException, URISyntaxException {
+    void startStubS3() throws IOException {
         server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
         serverThread = Executors.newSingleThreadExecutor();
         serverThread.submit(this::stallOneCall);
@@ -154,7 +153,7 @@ class S3StoreCallTimeoutTest {
         return StubEndpoints.httpUri(new InetSocketAddress(server.getInetAddress(), server.getLocalPort()));
     }
 
-    private S3AsyncClient stubClient() throws URISyntaxException {
+    private S3AsyncClient stubClient() {
         return S3AsyncClient.builder()
                 .region(Region.of(ORDERS.region()))
                 .endpointOverride(stubEndpoint())
