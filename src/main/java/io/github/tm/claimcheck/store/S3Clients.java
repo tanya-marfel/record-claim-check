@@ -94,10 +94,16 @@ final class S3Clients implements S3ClientSupplier {
     /** Bounds pending resource closes; an entry is only queued when a cache evicts. */
     private static final int MAX_PENDING_CLEANUPS = 128;
 
-    /** Bounds a single S3 call, including retries, so a stalled store cannot hold a stage open. */
+    /**
+     * Bounds a single STS call, including retries, so a stalled STS cannot hold a stage open.
+     * {@link S3Store} replaces it on every S3 request with what is left of its caller's timeout.
+     */
     private static final Duration API_CALL_TIMEOUT = Duration.ofSeconds(30);
 
-    /** Bounds one attempt, so a stalled connection is retried rather than consuming the budget. */
+    /**
+     * Bounds one STS attempt, so a stalled connection is retried rather than consuming the budget.
+     * {@link S3Store} replaces it on every S3 request, as it does {@link #API_CALL_TIMEOUT}.
+     */
     private static final Duration API_CALL_ATTEMPT_TIMEOUT = Duration.ofSeconds(10);
 
     /** Bounds retries so a failing store cannot consume the call budget indefinitely. */

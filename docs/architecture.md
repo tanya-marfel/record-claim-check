@@ -100,8 +100,9 @@ Every produce failure in these steps rejects the whole request: partitions witho
    mismatches or missing objects (`NOT_FOUND`) fail the affected partition with `CORRUPT_MESSAGE`, while transient/auth
    store errors and an object larger than the envelope declares fail it with `UNKNOWN_SERVER_ERROR`.
 7. When the response's [time budget](#time-budget-and-concurrency) runs out, cut each partition before its first batch
-   that was not restored in full, without an error. The response's first batch fails its partition with
-   `UNKNOWN_SERVER_ERROR` instead if nothing comes before it.
+   that was not restored in full, without an error. The response's first batch, which is the first one that step 5
+   takes and so can belong to a later partition of the response, fails its partition with `UNKNOWN_SERVER_ERROR`
+   instead if nothing comes before it, because an empty result would hide a batch that never fits.
 8. Clear the records of failed partitions. Shorten each cut partition to the batches before the cut, without an error.
    Unrelated partitions in the same fetch response may still succeed.
 
@@ -333,9 +334,10 @@ Kroxylicious closes the connection when a filter's deferred work takes longer th
 calls of each produce request and fetch response 15 s between them, counted from when the filter receives the message,
 so a topic name lookup counts too. `TopicNameLookup` leaves the names unresolved if they do not arrive in that time,
 because the proxy's own limit on a lookup is the same 20 s. `BoundedRun` keeps up to 8 of those calls in flight. Each
-call gets what is left as its timeout, and `S3Store` sets it as the SDK's call timeout on that request. The filter
-requires the dispatch executor, and steps start and complete on its thread, so none of these classes synchronizes. The
-budget and the concurrency are fixed ([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)).
+call gets what is left as its timeout, and `S3Store` sets it as the SDK's call timeout and attempt timeout on that
+request. The filter requires the dispatch executor, and steps start and complete on its thread, so none of these
+classes synchronizes. The budget and the concurrency are fixed
+([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)).
 
 ### Startup
 
@@ -365,8 +367,9 @@ without the other.
   ([accepted risk](#client-eviction-and-shutdown)).
 - **Cache bound.** A cache holds at most its capacity, counting keys still being built. A key being built is never
   evicted. When every slot is being built, a new key is refused retriably.
-- **Call limits.** Each STS call is limited to 30 s in total and each S3 call to what is left of the caller's timeout,
-  with 10 s per attempt and 3 attempts.
+- **Call limits.** Each STS call is limited to 30 s in total and 10 s per attempt. Each S3 call, and each of its
+  attempts, is limited to what is left of the caller's timeout, so one slow transfer can use all of it and a stalled
+  attempt is not retried within it. Both allow 3 attempts.
 - **Transport.** `SdkEndpointPolicy` reads the endpoint that the SDK resolved for each client and keeps no client with
   a plaintext one unless `allowPlaintextEndpoint` is set. Every client is given the shared AWS files as the startup
   check read them, so editing them cannot give a new region an endpoint that was not checked, or make it evict another
@@ -388,6 +391,8 @@ loops.
 - Store calls for the same role and topic share a resolution that is under way. A message therefore takes one of the
   executor's 4 threads per role and topic, however many of its values are in flight. Messages for more than 4 topics
   that all wait for STS can still hold up the others.
+- A shared resolution accepts at most 256 waiting calls (`AsyncCredentialsProvider.DEFAULT_MAX_WAITERS`). A further
+  call fails retriably (`THROTTLED_OR_UNAVAILABLE`) at once.
 - Attaching an unresolved provider to a request is not enough: the SDK joins the identity future on the calling thread
   before the request reaches its timed asynchronous pipeline. `S3Store` therefore resolves the identity first and hands
   the client a resolved one.
