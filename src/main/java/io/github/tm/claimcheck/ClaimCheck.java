@@ -14,6 +14,8 @@ import io.kroxylicious.proxy.filter.FilterFactory;
 import io.kroxylicious.proxy.filter.FilterFactoryContext;
 import io.kroxylicious.proxy.plugin.Plugin;
 
+import io.micrometer.core.instrument.Metrics;
+
 import io.github.tm.claimcheck.envelope.EnvelopeCodec;
 import io.github.tm.claimcheck.mapping.StorageResolver;
 import io.github.tm.claimcheck.spi.MappingSource;
@@ -54,7 +56,8 @@ public final class ClaimCheck implements FilterFactory<ClaimCheckConfig, ClaimCh
                 new EnvelopeCodec(),
                 config.thresholdBytes(),
                 config.maxValueBytes(),
-                config.fetchLimits()
+                config.fetchLimits(),
+                new ClaimCheckMetrics(Metrics.globalRegistry)
         );
     }
 
@@ -69,7 +72,9 @@ public final class ClaimCheck implements FilterFactory<ClaimCheckConfig, ClaimCh
                 resources.defaultThresholdBytes(),
                 resources.maxValueBytes(),
                 resources.fetchLimits(),
-                context.filterDispatchExecutor()
+                context.filterDispatchExecutor(),
+                System::nanoTime,
+                resources.metrics()
         );
     }
 
@@ -178,13 +183,15 @@ public final class ClaimCheck implements FilterFactory<ClaimCheckConfig, ClaimCh
             EnvelopeCodec envelopeCodec,
             long defaultThresholdBytes,
             long maxValueBytes,
-            FetchLimits fetchLimits
+            FetchLimits fetchLimits,
+            ClaimCheckMetrics metrics
     ) {
         public Resources {
             Objects.requireNonNull(resolver, "resolver");
             Objects.requireNonNull(objectStore, "objectStore");
             Objects.requireNonNull(envelopeCodec, "envelopeCodec");
             Objects.requireNonNull(fetchLimits, "fetchLimits");
+            Objects.requireNonNull(metrics, "metrics");
         }
     }
 }

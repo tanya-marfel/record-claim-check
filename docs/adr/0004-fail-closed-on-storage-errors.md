@@ -64,9 +64,9 @@ On fetch:
 
 - Use `UNKNOWN_SERVER_ERROR` when the store is unavailable, times out, throttles, or denies access, or when no mapping
   with the envelope's storage ID is known. The consumer logs a warning and fetches again. It does not refresh metadata
-  and the application sees no exception, so report these through proxy metrics and logs. Metrics are not implemented
-  yet, so today only the logs report them. If the role has no
-  `s3:ListBucket`, a missing object also appears as an access error and is reported this way
+  and the application sees no exception, so report these through proxy metrics and logs. The filter counts them in
+  `claim_check_fetch_partitions_failed_total` ([Metrics](../filter.md#metrics)). If the role has no `s3:ListBucket`, a
+  missing object also appears as an access error and is reported this way
   ([ADR 0009](0009-assume-one-role-per-storage-mapping.md)).
 - Use `CORRUPT_MESSAGE` when the envelope is malformed, the digest or size does not match, the object is missing (404),
   or the storage ID names a mapping that does not cover the topic. The Java consumer throws a `KafkaException` from

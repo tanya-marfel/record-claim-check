@@ -120,6 +120,7 @@ flowchart TB
     Resolver["StorageResolver<br/>immutable MappingSnapshot"]
     ObjectStoreSpi["ObjectStore<br/>(spi)"]
     Helpers["EnvelopeCodec<br/>RecordValueRewriter"]
+    Metrics["ClaimCheckMetrics<br/>Micrometer global registry"]
     MappingSourceSpi["MappingSource<br/>(spi)"]
     S3Impl["S3Store<br/>built-in S3ObjectStore plugin"]
     FileSource["FileMappingSource<br/>built-in, polls a YAML file"]
@@ -128,6 +129,7 @@ flowchart TB
     Filter -->|" resolve topic<br/>(no I/O) "| Resolver
     Filter -->|" put, get "| ObjectStoreSpi
     Filter -->|" encode, decode,<br/>rewrite "| Helpers
+    Filter -->|" count failures and cuts,<br/>time store calls "| Metrics
     Resolver -->|" load, watch "| MappingSourceSpi
     ObjectStoreSpi -.->|" implemented by "| S3Impl
     MappingSourceSpi -.->|" implemented by "| FileSource
@@ -250,6 +252,28 @@ One fetch response restores a limited amount ([ADR 0012](adr/0012-bound-restored
 keeps, for its connection, the partitions that are waiting for a turn in `WaitingTurns`, which remembers a limited number
 of absent ones. Nothing limits the total across connections.
 
+## Metrics
+
+The filter publishes Micrometer meters on the global registry, which the proxy serves on its `/metrics` endpoint. Tags,
+values, and what each meter counts are listed under [Metrics](filter.md#metrics).
+
+| Meter                                           | Recorded by                                                |
+|-------------------------------------------------|------------------------------------------------------------|
+| `claim_check_produce_requests_failed_total`     | `ProduceOffloader`, when it builds the failure result      |
+| `claim_check_fetch_partitions_failed_total`     | `FetchRestorer`, when it applies its partition plans       |
+| `claim_check_fetch_partitions_cut_total`        | `FetchRestorer`, when it applies its partition plans       |
+| `claim_check_fetch_downloads_timed_out_total`   | `FetchRestorer`, after the downloads of a response end     |
+| `claim_check_store_call_duration_seconds`       | `MeteredObjectStore`, which wraps any `ObjectStore` plugin |
+| `claim_check_credential_lookups_rejected_total` | `AsyncCredentialsProvider`, in the S3 object store         |
+
+`ClaimCheckMetrics` owns the core meters. `FilterFactory.initialize` creates one and every filter instance shares it.
+`S3Clients` owns the credential counters. All series are registered at startup, and Micrometer's meters are thread-safe,
+so event loops, credential threads, and SDK threads record without further synchronization. Store calls are timed where
+the store's stage completes, before the result returns to the filter's dispatch thread.
+
+Every tag takes a value from a fixed set, so neither clients nor mappings can add series. Meter values describe traffic,
+and the endpoint that serves them has no authentication, so it belongs inside the trusted network.
+
 ## Package Structure and Implementation Status
 
 | Package                            | Responsibility                                                                                                                                                    | Status                                                                               |
@@ -273,13 +297,13 @@ of absent ones. Nothing limits the total across connections.
     - `S3ObjectStore`, `S3ObjectStoreConfig`
     - package-private: `S3Store`, `S3ClientSupplier`, `S3Clients`, `SdkEndpointPolicy`, `ProxyIdentity`,
       `AsyncCredentialsProvider`, `RedactingStsClient`, `BoundedBytesTransformer`, `BoundedDownload`, `S3Failures`,
-      `BoundedResourceCache`
+      `BoundedResourceCache`, `CredentialLookupMetrics`
     - public for the SDK to instantiate: `ProxyIdentityTransportGuard`
     - under `src/test` only: `InMemoryObjectStore`, `InMemoryObjectStoreConfig`
 - **`io.github.tm.claimcheck`:** `ClaimCheck` (`FilterFactory`), `ClaimCheckConfig`, `ClaimCheckFilter`
   (`ProduceRequestFilter`, `FetchResponseFilter`), plus package-private `ProduceOffloader`, `FetchRestorer`,
-  `RecordValueRewriter`, `ClaimCheckSupport`, `FetchAllowance`, `WaitingTurns`, `BoundedRun`, `Deadline`, and the
-  public `FetchLimits`
+  `RecordValueRewriter`, `ClaimCheckSupport`, `FetchAllowance`, `WaitingTurns`, `BoundedRun`, `Deadline`,
+  `ClaimCheckMetrics`, `MeteredObjectStore`, and the public `FetchLimits`
 
 ## Plugin and Extension Architecture
 

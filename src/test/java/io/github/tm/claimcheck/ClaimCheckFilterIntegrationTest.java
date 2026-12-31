@@ -7,6 +7,9 @@
 
 package io.github.tm.claimcheck;
 
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -17,6 +20,7 @@ import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalDouble;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
@@ -48,6 +52,7 @@ import io.kroxylicious.proxy.config.NamedFilterDefinition;
 import io.kroxylicious.testing.integration.tester.KroxyliciousConfigUtils;
 import io.kroxylicious.testing.integration.tester.KroxyliciousTester;
 import io.kroxylicious.testing.integration.tester.KroxyliciousTesters;
+import io.kroxylicious.testing.integration.tester.SimpleMetric;
 import io.kroxylicious.testing.kafka.api.KafkaCluster;
 import io.kroxylicious.testing.kafka.common.KafkaClusterConfig;
 import io.kroxylicious.testing.kafka.common.KafkaClusterFactory;
@@ -122,7 +127,15 @@ class ClaimCheckFilterIntegrationTest {
 
         var proxyConfig = KroxyliciousConfigUtils.proxy(cluster)
                 .addToFilterDefinitions(new NamedFilterDefinition("claim-check", "ClaimCheck", filterConfig))
-                .addToDefaultFilters("claim-check");
+                .addToDefaultFilters("claim-check")
+                .withNewManagement()
+                .withBindAddress("127.0.0.1")
+                .withPort(freeLoopbackPort())
+                .withNewEndpoints()
+                .withNewPrometheus()
+                .endPrometheus()
+                .endEndpoints()
+                .endManagement();
 
         tester = KroxyliciousTesters.kroxyliciousTester(proxyConfig);
     }
@@ -221,6 +234,26 @@ class ClaimCheckFilterIntegrationTest {
     }
 
     @Test
+    void theProxyPublishesTheFilterMetricsOnItsMetricsEndpoint() throws Exception {
+        var topic = createUniqueTopic("orders.metrics");
+        produce(new ProducerRecord<>(topic, utf8("k"), filledBytes('M', 4096)));
+
+        var published = scrapeProxyMetrics();
+
+        assertPublishedAboveZero(published, "claim_check_store_call_duration_seconds_count",
+                Map.of("operation", "put", "outcome", "success"));
+        assertPublished(published, "claim_check_store_call_duration_seconds_bucket",
+                Map.of("operation", "get", "outcome", "timeout", "le", "15.0"));
+        assertPublished(published, "claim_check_produce_requests_failed_total",
+                Map.of("error", "REQUEST_TIMED_OUT"));
+        assertPublished(published, "claim_check_fetch_partitions_failed_total",
+                Map.of("error", "CORRUPT_MESSAGE"));
+        assertPublished(published, "claim_check_fetch_partitions_cut_total",
+                Map.of("cause", "time_limit"));
+        assertPublished(published, "claim_check_fetch_downloads_timed_out_total", Map.of());
+    }
+
+    @Test
     void transientStoreFailureOnFetchRetriesAndSucceedsWithRealJavaConsumer() throws Exception {
         var topic = createUniqueTopic("orders.transient");
         var largePayload = filledBytes('T', 4096);
@@ -315,6 +348,35 @@ class ClaimCheckFilterIntegrationTest {
             send.get(30, TimeUnit.SECONDS);
         }
         return payloads.stream().map(ClaimCheckFilterIntegrationTest::fingerprint).toList();
+    }
+
+    private static int freeLoopbackPort() throws IOException {
+        try (var socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            return socket.getLocalPort();
+        }
+    }
+
+    private static List<SimpleMetric> scrapeProxyMetrics() {
+        try (var management = tester.getManagementClient()) {
+            return management.scrapeMetrics();
+        }
+    }
+
+    private static void assertPublished(List<SimpleMetric> published, String name, Map<String, String> labels) {
+        assertTrue(valueOf(published, name, labels).isPresent(), name + labels + " is not published");
+    }
+
+    private static void assertPublishedAboveZero(
+            List<SimpleMetric> published, String name, Map<String, String> labels) {
+        assertTrue(valueOf(published, name, labels).orElse(0) > 0, name + labels + " has not counted anything");
+    }
+
+    private static OptionalDouble valueOf(List<SimpleMetric> published, String name, Map<String, String> labels) {
+        return published.stream()
+                .filter(metric -> metric.name().equals(name))
+                .filter(metric -> metric.labels().entrySet().containsAll(labels.entrySet()))
+                .mapToDouble(SimpleMetric::value)
+                .findFirst();
     }
 
     private void produceAsSeparateBatches(String topic, byte[] first, byte[] second) throws Exception {

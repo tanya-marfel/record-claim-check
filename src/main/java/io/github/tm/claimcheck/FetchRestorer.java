@@ -38,6 +38,7 @@ import io.kroxylicious.proxy.filter.FilterDispatchExecutor;
 import io.kroxylicious.proxy.filter.ResponseFilterResult;
 import io.kroxylicious.proxy.filter.metadata.TopicNameMapping;
 
+import io.github.tm.claimcheck.ClaimCheckMetrics.CutCause;
 import io.github.tm.claimcheck.envelope.ClaimCheckEnvelope;
 import io.github.tm.claimcheck.envelope.EnvelopeCodec;
 import io.github.tm.claimcheck.envelope.InvalidEnvelopeException;
@@ -78,6 +79,7 @@ final class FetchRestorer {
     private final FetchLimits fetchLimits;
     private final FilterDispatchExecutor dispatchExecutor;
     private final LongSupplier nanoTime;
+    private final ClaimCheckMetrics metrics;
     private final WaitingTurns<PartitionId> waitingPartitions = new WaitingTurns<>(MAX_ABSENT_WAITING_PARTITIONS);
 
     FetchRestorer(
@@ -87,7 +89,8 @@ final class FetchRestorer {
             long maxValueBytes,
             FetchLimits fetchLimits,
             FilterDispatchExecutor dispatchExecutor,
-            LongSupplier nanoTime
+            LongSupplier nanoTime,
+            ClaimCheckMetrics metrics
     ) {
         this.resolver = resolver;
         this.objectStore = objectStore;
@@ -96,6 +99,7 @@ final class FetchRestorer {
         this.fetchLimits = fetchLimits;
         this.dispatchExecutor = dispatchExecutor;
         this.nanoTime = nanoTime;
+        this.metrics = metrics;
     }
 
     CompletionStage<ResponseFilterResult> restore(
@@ -250,9 +254,10 @@ final class FetchRestorer {
                 });
     }
 
-    private static void reportDownloadsThatRanOutOfTime(List<DownloadTask> tasks) {
+    private void reportDownloadsThatRanOutOfTime(List<DownloadTask> tasks) {
         long leftOut = tasks.stream().filter(DownloadTask::isLeftOut).count();
         if (leftOut > 0) {
+            metrics.fetchDownloadsTimedOut(leftOut);
             LOGGER.warn("Fetch response ran out of time downloads={} notRestored={}", tasks.size(), leftOut);
         }
     }
@@ -322,6 +327,7 @@ final class FetchRestorer {
                 tasks.add(task.get());
             }
         }
+        plan.admittedBatches = batches.size();
         return tasks;
     }
 
@@ -425,6 +431,7 @@ final class FetchRestorer {
 
     private void applyPlans(List<PartitionPlan> plans, FilterContext context) {
         for (var plan : plans) {
+            countFailureOrCut(plan);
             if (plan.isFailed()) {
                 plan.partitionData.setErrorCode(plan.error.code());
                 plan.partitionData.setRecords(MemoryRecords.EMPTY);
@@ -437,6 +444,14 @@ final class FetchRestorer {
             } else if (plan.cutOffset != null) {
                 plan.partitionData.setRecords(plan.keptRecords());
             }
+        }
+    }
+
+    private void countFailureOrCut(PartitionPlan plan) {
+        if (plan.isFailed()) {
+            metrics.fetchPartitionFailed(plan.error);
+        } else if (plan.cutOffset != null) {
+            metrics.fetchPartitionCut(plan.cutCause);
         }
     }
 
@@ -525,6 +540,8 @@ final class FetchRestorer {
         boolean awaitsTopicName;
         Errors error;
         Long cutOffset;
+        CutCause cutCause;
+        int admittedBatches;
         PlannedBatch latestBatch;
 
         PartitionPlan(
@@ -562,6 +579,8 @@ final class FetchRestorer {
                 return;
             }
             cutOffset = leftOut.getFirst().lastOffset;
+            boolean leftOutAnAdmittedBatch = batches.size() - leftOut.size() < admittedBatches;
+            cutCause = leftOutAnAdmittedBatch ? CutCause.TIME_LIMIT : CutCause.FETCH_LIMIT;
             leftOut.forEach(this::discardRestoredValues);
         }
 

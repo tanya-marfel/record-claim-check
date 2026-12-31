@@ -17,6 +17,8 @@ import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import io.micrometer.core.instrument.Metrics;
+
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.awscore.client.builder.AwsClientBuilder;
@@ -137,6 +139,7 @@ final class S3Clients implements S3ClientSupplier {
     private final ExecutorService cleanupExecutor;
     private final int maxProvidersPerRegion;
     private final BoundedResourceCache<String, RegionResources> regions;
+    private final CredentialLookupMetrics lookupMetrics = new CredentialLookupMetrics(Metrics.globalRegistry);
 
     S3Clients(S3ObjectStoreConfig config) {
         this(config, S3Clients::defaultChain, true, System::nanoTime,
@@ -269,7 +272,7 @@ final class S3Clients implements S3ClientSupplier {
         }
         LOGGER.info("Created AWS clients for region={}", region);
         return new RegionResources(
-                s3, sts, credentialsExecutor, cleanupExecutor, maxProvidersPerRegion);
+                s3, sts, credentialsExecutor, cleanupExecutor, maxProvidersPerRegion, lookupMetrics);
     }
 
     /**
@@ -349,6 +352,7 @@ final class S3Clients implements S3ClientSupplier {
         private final S3AsyncClient s3;
         private final StsClient sts;
         private final Executor credentialsExecutor;
+        private final CredentialLookupMetrics lookupMetrics;
         private final BoundedResourceCache<SessionKey, AsyncCredentialsProvider> providers;
 
         private RegionResources(
@@ -356,11 +360,13 @@ final class S3Clients implements S3ClientSupplier {
                 StsClient sts,
                 Executor credentialsExecutor,
                 Executor cleanupExecutor,
-                int maxProviders
+                int maxProviders,
+                CredentialLookupMetrics lookupMetrics
         ) {
             this.s3 = s3;
             this.sts = sts;
             this.credentialsExecutor = credentialsExecutor;
+            this.lookupMetrics = lookupMetrics;
             this.providers = new BoundedResourceCache<>(
                     "assume-role credentials provider", maxProviders, cleanupExecutor);
         }
@@ -384,7 +390,7 @@ final class S3Clients implements S3ClientSupplier {
                     .prefetchTime(CREDENTIALS_PREFETCH_TIME)
                     .build();
             LOGGER.info("Created assume-role credentials provider session={}", key.roleSessionName());
-            return new AsyncCredentialsProvider(delegate, credentialsExecutor);
+            return new AsyncCredentialsProvider(delegate, credentialsExecutor, lookupMetrics);
         }
 
         /**

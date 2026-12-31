@@ -66,6 +66,9 @@ import io.kroxylicious.proxy.filter.metadata.TopicNameMappingException;
 import io.kroxylicious.proxy.internal.filter.RequestFilterResultBuilderImpl;
 import io.kroxylicious.testing.filter.context.MockFilterContext;
 
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+
 import io.github.tm.claimcheck.envelope.ClaimCheckEnvelope;
 import io.github.tm.claimcheck.envelope.EnvelopeCodec;
 import io.github.tm.claimcheck.mapping.StorageMapping;
@@ -112,6 +115,8 @@ class ClaimCheckFilterTest {
     private ClaimCheckFilter filter;
     private final TestClock clock = new TestClock();
     private final List<Timer> timers = new ArrayList<>();
+    private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
+    private final ClaimCheckMetrics metrics = new ClaimCheckMetrics(meters);
 
     @BeforeEach
     void setUp() {
@@ -1293,6 +1298,161 @@ class ClaimCheckFilterTest {
         assertUploadsStarted(8);
     }
 
+    @Test
+    void countsNoFailureOrCutForARoundTripThatSucceeds() {
+        var fetch = fetchOfOffloadedBatches(2);
+
+        runFetch(filter, fetch);
+
+        assertEquals(0, countedFailuresAndCuts());
+    }
+
+    @Test
+    void timesTheStoreCallsOfProduceAndFetch() {
+        var fetch = fetchOfOffloadedBatches(2);
+
+        runFetch(filter, fetch);
+
+        assertEquals(1, successfulStoreCalls("put"));
+        assertEquals(2, successfulStoreCalls("get"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(shorts = { -1, 0 })
+    void countsAProduceRequestFailedByItsUpload(short acks) {
+        store.failAllPuts(ObjectStoreException.Reason.ACCESS_DENIED);
+
+        produceAndWait(produceRequest(acks, ORDERS_TOPIC, 0, singleRecord(bytesOf('F', 200))));
+
+        assertEquals(1, produceRequestsFailed(Errors.REQUEST_TIMED_OUT));
+        assertEquals(0, produceRequestsFailed(Errors.MESSAGE_TOO_LARGE));
+    }
+
+    @Test
+    void countsAProduceRequestOnceUnderTheErrorOfItsOwnPartitions() {
+        var produce = produceRequest(ORDERS_TOPIC, singleRecord(oversizedValue()));
+        addPartition(produce, 1, singleRecord(oversizedValue()));
+        addPartition(produce, 2, singleRecord(bytesOf('S', 10)));
+
+        produceAndWait(produce);
+
+        assertEquals(1, produceRequestsFailed(Errors.MESSAGE_TOO_LARGE));
+        assertEquals(0, produceRequestsFailed(Errors.REQUEST_TIMED_OUT));
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "NOT_FOUND, CORRUPT_MESSAGE", "ACCESS_DENIED, UNKNOWN_SERVER_ERROR" })
+    void countsEachFetchPartitionThatFailsByItsErrorCode(ObjectStoreException.Reason reason, Errors error) {
+        var fetch = fetchOfEightValuesAndOneMoreInASecondPartition();
+        store.failAllGets(reason);
+
+        runFetch(filter, fetch);
+
+        assertEquals(2, fetchPartitionsFailed(error));
+        assertEquals(0, fetchPartitionsCut("fetch_limit"));
+        assertEquals(0, fetchPartitionsCut("time_limit"));
+    }
+
+    @Test
+    void countsAPartitionCutByTheFetchLimits() {
+        var fetch = fetchOfOffloadedBatches(3);
+
+        runFetch(filterLimitedTo(FetchLimits.DEFAULT_MAX_RESTORED_BYTES, 2), fetch);
+
+        assertEquals(1, fetchPartitionsCut("fetch_limit"));
+        assertEquals(0, fetchPartitionsCut("time_limit"));
+        assertEquals(0, downloadsTimedOut());
+    }
+
+    @Test
+    void countsAPartitionCutByTheTimeLimitAndTheDownloadsThatDidNotFinish() {
+        var fetch = fetchOfOffloadedBatches(10);
+        holdDownloads();
+
+        fetchRunningOutOfTimeAfter(2, filterOnTheTestClock(), fetch);
+
+        assertEquals(1, fetchPartitionsCut("time_limit"));
+        assertEquals(0, fetchPartitionsCut("fetch_limit"));
+        assertEquals(8, downloadsTimedOut());
+    }
+
+    @Test
+    void countsAPartitionThatBothLimitsShortenAsCutByTime() {
+        var envelope = storedEnvelope();
+        var fetch = fetchResponse(ORDERS_TOPIC, oneRecordBatches(0L, 3, envelope));
+        holdDownloads();
+        var limitedToTwoRecords = filterOnTheTestClock(
+                new FetchLimits(FetchLimits.DEFAULT_MAX_RESTORED_BYTES, 2));
+
+        fetchRunningOutOfTimeAfter(1, limitedToTwoRecords, fetch);
+
+        assertEquals(1, fetchPartitionsCut("time_limit"));
+        assertEquals(0, fetchPartitionsCut("fetch_limit"));
+    }
+
+    @Test
+    void countsAFirstBatchThatRanOutOfTimeAsAFailedPartitionRatherThanACut() {
+        var fetch = fetchOfOffloadedBatches(1);
+        holdDownloads();
+
+        fetchRunningOutOfTimeAfter(0, filterOnTheTestClock(), fetch);
+
+        assertEquals(1, fetchPartitionsFailed(Errors.UNKNOWN_SERVER_ERROR));
+        assertEquals(0, fetchPartitionsCut("time_limit"));
+        assertEquals(1, downloadsTimedOut());
+    }
+
+    private void produceAndWait(ProduceRequestData request) {
+        var header = new RequestHeaderData().setCorrelationId(44);
+        filter.onProduceRequest((short) 9, header, request, realResultContext(header, request))
+                .toCompletableFuture()
+                .join();
+    }
+
+    private static byte[] oversizedValue() {
+        return bytesOf('L', (int) MAX_VALUE_BYTES + 1);
+    }
+
+    private static void addPartition(ProduceRequestData request, int partition, MemoryRecords records) {
+        request.topicData().iterator().next().partitionData().add(
+                new ProduceRequestData.PartitionProduceData().setIndex(partition).setRecords(records));
+    }
+
+    private double produceRequestsFailed(Errors error) {
+        return counted("claim_check_produce_requests_failed", "error", error.name());
+    }
+
+    private double fetchPartitionsFailed(Errors error) {
+        return counted("claim_check_fetch_partitions_failed", "error", error.name());
+    }
+
+    private double fetchPartitionsCut(String cause) {
+        return counted("claim_check_fetch_partitions_cut", "cause", cause);
+    }
+
+    private double downloadsTimedOut() {
+        return meters.get("claim_check_fetch_downloads_timed_out").counter().count();
+    }
+
+    private double counted(String name, String tag, String value) {
+        return meters.get(name).tag(tag, value).counter().count();
+    }
+
+    private double countedFailuresAndCuts() {
+        return meters.getMeters().stream()
+                .filter(meter -> meter instanceof Counter)
+                .mapToDouble(meter -> ((Counter) meter).count())
+                .sum();
+    }
+
+    private long successfulStoreCalls(String operation) {
+        return meters.get("claim_check_store_call_duration")
+                .tag("operation", operation)
+                .tag("outcome", "success")
+                .timer()
+                .count();
+    }
+
     private FetchResponseData fetchOfOffloadedBatches(int count) {
         return fetchResponse(ORDERS_TOPIC, oneRecordBatches(0L, count, storedEnvelope()));
     }
@@ -1391,9 +1551,13 @@ class ClaimCheckFilterTest {
     }
 
     private ClaimCheckFilter filterOnTheTestClock() {
+        return filterOnTheTestClock(DEFAULT_LIMITS);
+    }
+
+    private ClaimCheckFilter filterOnTheTestClock(FetchLimits limits) {
         return new ClaimCheckFilter(
-                resolver, store, codec, DEFAULT_THRESHOLD, MAX_VALUE_BYTES, DEFAULT_LIMITS,
-                sameThreadDispatch(), clock);
+                resolver, store, codec, DEFAULT_THRESHOLD, MAX_VALUE_BYTES, limits,
+                sameThreadDispatch(), clock, metrics);
     }
 
     private FilterDispatchExecutor sameThreadDispatch() {
@@ -1602,7 +1766,8 @@ class ClaimCheckFilterTest {
     private ClaimCheckFilter newFilter(
             StorageResolver customResolver, ObjectStore customStore, FetchLimits limits) {
         return new ClaimCheckFilter(
-                customResolver, customStore, codec, DEFAULT_THRESHOLD, MAX_VALUE_BYTES, limits, sameThreadDispatch());
+                customResolver, customStore, codec, DEFAULT_THRESHOLD, MAX_VALUE_BYTES, limits, sameThreadDispatch(),
+                System::nanoTime, metrics);
     }
 
     private ClaimCheckFilter filterLimitedTo(long maxBytes, int maxRecords) {
