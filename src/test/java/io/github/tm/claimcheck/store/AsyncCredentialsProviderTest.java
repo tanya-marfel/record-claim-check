@@ -335,6 +335,25 @@ class AsyncCredentialsProviderTest {
         assertRejectionsCounted(0, 0);
     }
 
+    @Test
+    void doesNotCountASubmissionRefusedWhileTheProviderClosesAsAFullQueue() {
+        var provider = providerClosedWhileItSubmitsItsLookup();
+
+        askForCredentials(provider);
+
+        assertRejectionsCounted(0, 0);
+    }
+
+    private AsyncCredentialsProvider providerClosedWhileItSubmitsItsLookup() {
+        var provider = new AtomicReference<AsyncCredentialsProvider>();
+        Executor shutDownByTheClose = command -> {
+            provider.get().close();
+            throw new RejectedExecutionException("resolver is shut down");
+        };
+        provider.set(new AsyncCredentialsProvider(() -> CREDENTIALS, shutDownByTheClose, metrics));
+        return provider.get();
+    }
+
     private void assertRejectionsCounted(int atWaiterLimit, int byFullQueue) {
         assertEquals(atWaiterLimit, rejections("waiter_limit"));
         assertEquals(byFullQueue, rejections("queue_full"));

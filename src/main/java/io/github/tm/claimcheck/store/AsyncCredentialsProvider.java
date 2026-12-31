@@ -122,11 +122,17 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
         try {
             executor.execute(() -> runLookup(pending));
         } catch (RejectedExecutionException e) {
-            metrics.rejectedByFullQueue();
+            countFullQueueUnlessClosing();
             settle(pending, null, resolverQueueFull());
         }
         if (closed) {
             abandon(pending);
+        }
+    }
+
+    private void countFullQueueUnlessClosing() {
+        if (!closed) {
+            metrics.rejectedByFullQueue();
         }
     }
 
