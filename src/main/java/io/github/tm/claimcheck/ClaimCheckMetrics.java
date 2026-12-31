@@ -9,8 +9,10 @@ package io.github.tm.claimcheck;
 
 import java.time.Duration;
 import java.util.Collection;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.stream.Stream;
 
@@ -29,7 +31,8 @@ import io.github.tm.claimcheck.spi.ObjectStoreException;
  * <p>Every tag takes one of a fixed set of values. No tag holds a topic name, because a producer
  * chooses it and a mapping pattern can match names that do not exist, so clients could create
  * series without limit. All series are registered up front, so each one reads zero before the first
- * event instead of being absent.
+ * event instead of being absent. The timers, which every store call records, are also kept, so that
+ * a call neither builds a meter nor looks one up.
  */
 final class ClaimCheckMetrics {
 
@@ -49,6 +52,8 @@ final class ClaimCheckMetrics {
             .toArray(Duration[]::new);
 
     private final MeterRegistry registry;
+    private final Map<StoreOperation, Map<StoreOutcome, Timer>> storeCallDurations =
+            new EnumMap<>(StoreOperation.class);
 
     ClaimCheckMetrics(MeterRegistry registry) {
         this.registry = Objects.requireNonNull(registry, "registry");
@@ -56,11 +61,8 @@ final class ClaimCheckMetrics {
         FETCH_ERRORS.forEach(this::fetchPartitionsFailedWith);
         Stream.of(CutCause.values()).forEach(this::fetchPartitionsCutBy);
         fetchDownloadsTimedOut();
-        for (var operation : StoreOperation.values()) {
-            storeCallDuration(operation, StoreOutcome.SUCCESS);
-            Stream.of(ObjectStoreException.Reason.values())
-                    .forEach(reason -> storeCallDuration(operation, StoreOutcome.of(reason)));
-        }
+        Stream.of(StoreOperation.values())
+                .forEach(operation -> storeCallDurations.put(operation, registerStoreCallDurations(operation)));
     }
 
     /** Counts the request once under each distinct error its partitions failed with. */
@@ -87,7 +89,7 @@ final class ClaimCheckMetrics {
     }
 
     void storeCallEnded(Timer.Sample call, StoreOperation operation, StoreOutcome outcome) {
-        call.stop(storeCallDuration(operation, outcome));
+        call.stop(storeCallDurations.get(operation).get(outcome));
     }
 
     private Counter produceRequestsFailedWith(Errors error) {
@@ -117,7 +119,14 @@ final class ClaimCheckMetrics {
                 .register(registry);
     }
 
-    private Timer storeCallDuration(StoreOperation operation, StoreOutcome outcome) {
+    private Map<StoreOutcome, Timer> registerStoreCallDurations(StoreOperation operation) {
+        var byOutcome = new EnumMap<StoreOutcome, Timer>(StoreOutcome.class);
+        Stream.of(StoreOutcome.values())
+                .forEach(outcome -> byOutcome.put(outcome, registerStoreCallDuration(operation, outcome)));
+        return byOutcome;
+    }
+
+    private Timer registerStoreCallDuration(StoreOperation operation, StoreOutcome outcome) {
         return Timer.builder(STORE_CALL_DURATION)
                 .description("Duration of object store calls, by operation and outcome")
                 .tag("operation", tagValue(operation))
