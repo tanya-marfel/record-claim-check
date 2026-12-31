@@ -10,7 +10,6 @@ package io.github.tm.claimcheck.store;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.net.URI;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -179,8 +178,7 @@ class S3DownloadInterruptionTest {
     private S3AsyncClient stubClient() {
         return S3AsyncClient.builder()
                 .region(Region.EU_WEST_1)
-                .endpointOverride(URI.create("http://" + server.getAddress().getHostString()
-                        + ":" + server.getAddress().getPort()))
+                .endpointOverride(StubEndpoints.httpUri(server.getAddress()))
                 .credentialsProvider(StaticCredentialsProvider.create(
                         AwsBasicCredentials.create("test-access-key", "test-secret-key")))
                 .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build())

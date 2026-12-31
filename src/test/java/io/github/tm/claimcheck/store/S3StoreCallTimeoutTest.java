@@ -14,6 +14,7 @@ import java.io.OutputStream;
 import java.io.Reader;
 import java.io.Writer;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -149,9 +150,8 @@ class S3StoreCallTimeoutTest {
         }
     }
 
-    private URI stubEndpoint() throws URISyntaxException {
-        var host = server.getInetAddress().getHostAddress();
-        return new URI("http", null, host, server.getLocalPort(), null, null, null);
+    private URI stubEndpoint() {
+        return StubEndpoints.httpUri(new InetSocketAddress(server.getInetAddress(), server.getLocalPort()));
     }
 
     private S3AsyncClient stubClient() throws URISyntaxException {

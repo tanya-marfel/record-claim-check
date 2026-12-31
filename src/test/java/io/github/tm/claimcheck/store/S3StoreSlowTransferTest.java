@@ -133,7 +133,7 @@ class S3StoreSlowTransferTest {
     }
 
     private S3ClientSupplier productionClientsOfTheStub() {
-        var endpoint = "http://" + server.getAddress().getHostString() + ":" + server.getAddress().getPort();
+        var endpoint = StubEndpoints.httpUri(server.getAddress()).toString();
         var clients = new S3Clients(new S3ObjectStoreConfig(endpoint, true, true), CREDENTIALS);
         return withoutAssumingARole(clients);
     }
