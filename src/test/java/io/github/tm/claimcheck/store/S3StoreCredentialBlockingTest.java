@@ -52,6 +52,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 /**
@@ -180,7 +181,7 @@ class S3StoreCredentialBlockingTest {
             var reason = reasonOf(store.put(ORDERS, OBJECT_KEY, VALUE, TIMEOUT));
             assertEquals(Reason.TIMEOUT, reason);
 
-            credentials.release();
+            assertTrue(credentials.release(), "the credentials must still be able to arrive after the deadline");
             Thread.sleep(SETTLE.toMillis());
 
             assertEquals(0, requests.get(),
@@ -337,9 +338,18 @@ class S3StoreCredentialBlockingTest {
         }
     }
 
+    /**
+     * Its resolution refuses to be cancelled, like a lookup already in flight, so that credentials
+     * released after the store has given up on them still arrive.
+     */
     private static final class HeldCredentials implements IdentityProvider<AwsCredentialsIdentity> {
 
-        private final CompletableFuture<AwsCredentialsIdentity> resolution = new CompletableFuture<>();
+        private final CompletableFuture<AwsCredentialsIdentity> resolution = new CompletableFuture<>() {
+            @Override
+            public boolean cancel(boolean mayInterruptIfRunning) {
+                return false;
+            }
+        };
 
         @Override
         public Class<AwsCredentialsIdentity> identityType() {
@@ -351,8 +361,8 @@ class S3StoreCredentialBlockingTest {
             return resolution;
         }
 
-        private void release() {
-            resolution.complete(AwsBasicCredentials.create("test-access-key", "test-secret-key"));
+        private boolean release() {
+            return resolution.complete(AwsBasicCredentials.create("test-access-key", "test-secret-key"));
         }
     }
 }
