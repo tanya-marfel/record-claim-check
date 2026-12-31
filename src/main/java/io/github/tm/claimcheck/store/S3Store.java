@@ -62,8 +62,10 @@ import io.github.tm.claimcheck.spi.StorageTarget;
  * since the SDK's own call timeout starts after this point and so never covered it.
  *
  * <p>The caller's timeout covers the whole operation. It bounds the wait for credentials too, and
- * what is left of it replaces the client's call timeout on the request, so the SDK aborts the
- * transfer when it runs out.
+ * what is left of it replaces both the client's call timeout and its attempt timeout on the
+ * request, so the SDK aborts the transfer when it runs out and no earlier. A single transfer may
+ * need all of that time, so an attempt on a stalled connection is not cut short to make room for
+ * another one.
  */
 final class S3Store implements ObjectStore {
 
@@ -170,7 +172,10 @@ final class S3Store implements ObjectStore {
             return CompletableFuture.failedFuture(new TimeoutException("no time left to send the request"));
         }
         var credentials = new ResolvedIdentity(identity);
-        return request.send(client, override -> override.credentialsProvider(credentials).apiCallTimeout(timeLeft));
+        return request.send(client, override -> override
+                .credentialsProvider(credentials)
+                .apiCallTimeout(timeLeft)
+                .apiCallAttemptTimeout(timeLeft));
     }
 
     private static Duration timeLeft(Duration timeout, long startedNanos) {

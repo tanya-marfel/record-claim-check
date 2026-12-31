@@ -83,11 +83,21 @@ This replaces the consequence above that downloads run one at a time.
   that restored nothing is served first in the next response.
 - Running out of time does not hide another failure. A missing object fails its partition with `CORRUPT_MESSAGE`,
   whenever the store reports it and whatever other downloads of that partition report.
-- A later response would give the response's first batch no more time. If that batch is not restored and nothing comes
-  before it in its partition, the partition fails with `UNKNOWN_SERVER_ERROR`.
+- If the response's first batch, the first one the filter takes, is not restored and nothing comes before it in its
+  partition, the partition fails with `UNKNOWN_SERVER_ERROR`, because an empty result would hide a batch that never
+  fits. The error also reaches a consumer whose next fetch would succeed, for example after a slow topic name lookup.
 - On produce, the request fails with `REQUEST_TIMED_OUT`.
 - Neither number is configurable. The time only has to stay below a limit that is not configurable either, and an
   earlier version of the filter would fail to start on a new setting.
 
 A batch that cannot be restored within the time stays at its offset, and a request whose uploads cannot fit fails on
 every retry. Keeping downloaded values between retries, or splitting a batch, would change that and is not done here.
+
+## Amendment 2026-12-31
+
+The S3 store still limited each attempt to 10 seconds, so a single upload or download could not use the 15 seconds. It
+now limits each attempt, like the whole call, to what is left of the timeout.
+
+An attempt on a stalled connection is therefore no longer abandoned after 10 seconds and retried within the same
+request or response. The producer's retry or the consumer's next fetch covers it. Keeping the 10 seconds, and
+documenting them as the longest a single upload or download can take, was rejected.

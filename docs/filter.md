@@ -199,11 +199,15 @@ The limits cover one response. They do not bound the total across connections, a
 
 Kroxylicious 0.25.0 closes the connection when a filter takes longer than 20 seconds over one request or response, and no setting changes that time. The filter therefore gives the store calls of each produce request and each fetch response 15 seconds between them ([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)). It makes up to 8 calls at a time and gives each what is left of the 15 seconds as its timeout. Neither number is configurable.
 
+A single upload or download can use all of its timeout. The S3 store gives each attempt the same time as the whole call, so it does not abandon an attempt on a stalled connection early to try again within the same request or response. The producer's retry or the consumer's next fetch does that. A call that fails sooner, for example because it is throttled, is still attempted up to 3 times within its timeout.
+
+Store calls for the same role and topic that wait for credentials share one lookup, across all connections. A lookup accepts at most 256 waiting calls. A further call fails at once as throttled, with the codes under [Produce](#produce) and [Fetch](#fetch). The limit is not configurable.
+
 Looking up topic names counts towards the 15 seconds. Names that have not arrived by then count as unresolved, and their partitions fail with the codes under [Produce](#produce) and [Fetch](#fetch).
 
 When the time runs out on a fetch, the filter cuts each partition before its first batch that was not restored in full, and sets no error. The consumer fetches the rest next. A partition that restored nothing is served first in the next response on the same connection. Only the timeout itself is treated this way: a download that fails for another reason, such as a missing object, fails its partition even when the answer arrives after the time is up.
 
-A later response would give a response's first batch no more time. So if that batch is not restored and nothing comes before it in its partition, the partition fails with `UNKNOWN_SERVER_ERROR`. The consumer retries, and stays at that offset until the batch can be restored within the limit. Lowering `maxFetchRestoredRecords` does not help, because the first batch is restored whole.
+A response's first batch is the first batch that the filter takes. Partitions that are waiting for a turn are taken first, so it can belong to a later partition of the response. If it is not restored in time and nothing comes before it in its partition, the partition fails with `UNKNOWN_SERVER_ERROR`, because an empty result would hide a batch that never fits. The consumer retries the same offset. A later fetch can succeed when the delay was passing, such as a slow topic name lookup or a stalled connection. A batch that itself needs more than the limit stays at its offset. Lowering `maxFetchRestoredRecords` does not help, because the first batch is restored whole.
 
 When the time runs out on a produce request, the whole request fails with `REQUEST_TIMED_OUT`, and nothing reaches the broker. A retry uploads every value again. A request whose uploads never fit in 15 seconds keeps failing until the producer gives up, and smaller producer requests (`batch.size`, `max.request.size`) help.
 

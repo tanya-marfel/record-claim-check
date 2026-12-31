@@ -61,9 +61,9 @@ import io.github.tm.claimcheck.spi.StorageTarget;
  * in the next response on this connection, so none waits for good behind the others (ADR 0012).
  *
  * <p>The downloads of a response also share {@link ClaimCheckFilter#STORE_TIME_BUDGET}. When it
- * runs out, each partition is cut before its first batch that was not restored in full. The
- * response's first batch fails its partition instead if nothing comes before it, because a later
- * response would give it no more time.
+ * runs out, each partition is cut before its first batch that was not restored in full. The first
+ * batch that the response takes, which can belong to a later partition of it, fails its partition
+ * instead if nothing comes before it, because an empty result would hide a batch that never fits.
  */
 final class FetchRestorer {
 
