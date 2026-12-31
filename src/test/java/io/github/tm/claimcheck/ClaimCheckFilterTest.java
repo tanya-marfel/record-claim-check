@@ -1836,6 +1836,8 @@ class ClaimCheckFilterTest {
 
     private static final class ReferenceTrackingCodec extends EnvelopeCodec {
 
+        private static final int MAX_COLLECTION_ATTEMPTS = 100;
+
         private final List<WeakReference<ClaimCheckEnvelope>> decoded = new ArrayList<>();
 
         @Override
@@ -1850,8 +1852,16 @@ class ClaimCheckFilterTest {
         }
 
         long envelopesStillReferenced() {
-            System.gc();
+            awaitACollection();
             return decoded.stream().filter(reference -> reference.get() != null).count();
+        }
+
+        private static void awaitACollection() {
+            var canary = new WeakReference<>(new Object());
+            for (int attempt = 0; attempt < MAX_COLLECTION_ATTEMPTS && canary.get() != null; attempt++) {
+                System.gc();
+            }
+            assertNull(canary.get(), "no garbage collection ran, so references cannot be counted");
         }
     }
 
