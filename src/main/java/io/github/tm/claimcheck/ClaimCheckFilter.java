@@ -7,8 +7,10 @@
 
 package io.github.tm.claimcheck;
 
+import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.CompletionStage;
+import java.util.function.LongSupplier;
 
 import io.kroxylicious.kafka.common.message.FetchResponseData;
 import io.kroxylicious.kafka.common.message.ProduceRequestData;
@@ -31,6 +33,12 @@ import io.github.tm.claimcheck.spi.ObjectStore;
  */
 public final class ClaimCheckFilter implements ProduceRequestFilter, FetchResponseFilter {
 
+    /** Below the 20 s after which Kroxylicious closes the connection. */
+    static final Duration STORE_TIME_BUDGET = Duration.ofSeconds(15);
+
+    /** Per produce request and per fetch response. */
+    static final int MAX_CONCURRENT_STORE_CALLS = 8;
+
     private final ProduceOffloader produceOffloader;
     private final FetchRestorer fetchRestorer;
 
@@ -43,15 +51,32 @@ public final class ClaimCheckFilter implements ProduceRequestFilter, FetchRespon
             FetchLimits fetchLimits,
             FilterDispatchExecutor dispatchExecutor
     ) {
+        this(resolver, objectStore, envelopeCodec, defaultThresholdBytes, maxValueBytes, fetchLimits,
+                dispatchExecutor, System::nanoTime);
+    }
+
+    ClaimCheckFilter(
+            StorageResolver resolver,
+            ObjectStore objectStore,
+            EnvelopeCodec envelopeCodec,
+            long defaultThresholdBytes,
+            long maxValueBytes,
+            FetchLimits fetchLimits,
+            FilterDispatchExecutor dispatchExecutor,
+            LongSupplier nanoTime
+    ) {
         Objects.requireNonNull(resolver, "resolver");
         Objects.requireNonNull(objectStore, "objectStore");
         Objects.requireNonNull(envelopeCodec, "envelopeCodec");
         ClaimCheckSupport.validateSizeBounds(defaultThresholdBytes, "defaultThresholdBytes", maxValueBytes);
         Objects.requireNonNull(fetchLimits, "fetchLimits");
+        Objects.requireNonNull(dispatchExecutor, "dispatchExecutor");
+        Objects.requireNonNull(nanoTime, "nanoTime");
         this.produceOffloader = new ProduceOffloader(
-                resolver, objectStore, envelopeCodec, defaultThresholdBytes, maxValueBytes, dispatchExecutor);
+                resolver, objectStore, envelopeCodec, defaultThresholdBytes, maxValueBytes, dispatchExecutor,
+                nanoTime);
         this.fetchRestorer = new FetchRestorer(
-                resolver, objectStore, envelopeCodec, maxValueBytes, fetchLimits, dispatchExecutor);
+                resolver, objectStore, envelopeCodec, maxValueBytes, fetchLimits, dispatchExecutor, nanoTime);
     }
 
     @Override

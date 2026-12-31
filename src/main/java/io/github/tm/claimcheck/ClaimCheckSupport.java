@@ -11,14 +11,12 @@ import java.nio.ByteBuffer;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
-import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
-import java.util.function.Function;
 import java.util.function.Supplier;
 
 import io.kroxylicious.kafka.common.Uuid;
@@ -121,7 +119,7 @@ final class ClaimCheckSupport {
 
     /**
      * Invokes an async object store call safely (turning synchronous exceptions or null stages
-     * into a failed stage) and dispatches completion onto {@code dispatchExecutor} when present.
+     * into a failed stage) and dispatches completion onto {@code dispatchExecutor}.
      */
     static <T> CompletionStage<T> safeAsync(
             Supplier<CompletionStage<T>> call,
@@ -133,58 +131,7 @@ final class ClaimCheckSupport {
         } catch (RuntimeException e) {
             return CompletableFuture.failedStage(e);
         }
-        return dispatchExecutor == null
-                ? stage
-                : dispatchExecutor.completeOnFilterDispatchThread(stage);
-    }
-
-    /**
-     * Runs {@code step} sequentially over {@code items} until either all items finish or
-     * a step yields {@code false}. Iterates synchronously when stages are already completed
-     * so large batches do not build deep call stacks.
-     */
-    static <T> CompletionStage<Void> runSequentially(
-            List<T> items,
-            Function<T, CompletionStage<Boolean>> step
-    ) {
-        return runSequentially(items, 0, step);
-    }
-
-    private static <T> CompletionStage<Void> runSequentially(
-            List<T> items,
-            int startIndex,
-            Function<T, CompletionStage<Boolean>> step
-    ) {
-        for (int i = startIndex; i < items.size(); i++) {
-            var future = observe(step.apply(items.get(i)));
-            if (future.isDone() && !future.isCompletedExceptionally()) {
-                if (!future.join()) {
-                    return CompletableFuture.completedStage(null);
-                }
-                continue;
-            }
-            int nextIndex = i + 1;
-            return future.thenCompose(shouldContinue -> Boolean.TRUE.equals(shouldContinue)
-                    ? runSequentially(items, nextIndex, step)
-                    : CompletableFuture.completedStage(null));
-        }
-        return CompletableFuture.completedStage(null);
-    }
-
-    /**
-     * A future that completes as {@code stage} does. A stage may refuse
-     * {@link CompletionStage#toCompletableFuture()}, so this only registers a callback on it.
-     */
-    private static <T> CompletableFuture<T> observe(CompletionStage<T> stage) {
-        var future = new CompletableFuture<T>();
-        stage.whenComplete((value, failure) -> {
-            if (failure == null) {
-                future.complete(value);
-            } else {
-                future.completeExceptionally(failure);
-            }
-        });
-        return future;
+        return dispatchExecutor.completeOnFilterDispatchThread(stage);
     }
 
     static Throwable unwrap(Throwable throwable) {

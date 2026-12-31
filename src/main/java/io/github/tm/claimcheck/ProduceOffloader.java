@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.function.LongSupplier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -44,7 +45,8 @@ import io.github.tm.claimcheck.spi.StorageTarget;
 /**
  * Handles the produce side of the claim-check filter: plans uploads per partition,
  * enforces {@code maxValueBytes} and {@code thresholdBytes}, uploads asynchronously,
- * rewrites record batches with {@code KRC1} envelopes, or fails closed per ADR 0004.
+ * rewrites record batches with {@code KRC1} envelopes, or fails closed per ADR 0004. A request
+ * whose uploads do not finish within {@link ClaimCheckFilter#STORE_TIME_BUDGET} fails.
  */
 final class ProduceOffloader {
 
@@ -56,6 +58,7 @@ final class ProduceOffloader {
     private final long defaultThresholdBytes;
     private final long maxValueBytes;
     private final FilterDispatchExecutor dispatchExecutor;
+    private final LongSupplier nanoTime;
 
     ProduceOffloader(
             StorageResolver resolver,
@@ -63,7 +66,8 @@ final class ProduceOffloader {
             EnvelopeCodec envelopeCodec,
             long defaultThresholdBytes,
             long maxValueBytes,
-            FilterDispatchExecutor dispatchExecutor
+            FilterDispatchExecutor dispatchExecutor,
+            LongSupplier nanoTime
     ) {
         this.resolver = resolver;
         this.objectStore = objectStore;
@@ -71,6 +75,7 @@ final class ProduceOffloader {
         this.defaultThresholdBytes = defaultThresholdBytes;
         this.maxValueBytes = maxValueBytes;
         this.dispatchExecutor = dispatchExecutor;
+        this.nanoTime = nanoTime;
     }
 
     CompletionStage<RequestFilterResult> offload(
@@ -78,18 +83,20 @@ final class ProduceOffloader {
             ProduceRequestData request,
             FilterContext context
     ) {
+        var deadline = Deadline.after(ClaimCheckFilter.STORE_TIME_BUDGET, nanoTime);
         var unresolvedTopicIds = collectUnresolvedTopicIds(request);
         if (unresolvedTopicIds.isEmpty()) {
-            return process(header, request, TopicNameMapping.EMPTY, context);
+            return process(header, request, TopicNameMapping.EMPTY, deadline, context);
         }
-        return context.topicNames(unresolvedTopicIds)
-                .thenCompose(topicNames -> process(header, request, topicNames, context));
+        return TopicNameLookup.within(deadline, unresolvedTopicIds, context, dispatchExecutor)
+                .thenCompose(topicNames -> process(header, request, topicNames, deadline, context));
     }
 
     private CompletionStage<RequestFilterResult> process(
             RequestHeaderData header,
             ProduceRequestData request,
             TopicNameMapping topicNames,
+            Deadline deadline,
             FilterContext context
     ) {
         var plan = buildRequestPlan(request, topicNames);
@@ -99,7 +106,8 @@ final class ProduceOffloader {
         if (plan.uploadTasks.isEmpty()) {
             return context.forwardRequest(header, request);
         }
-        return ClaimCheckSupport.runSequentially(plan.uploadTasks, task -> uploadOne(task, plan.partitionErrors))
+        return BoundedRun.over(plan.uploadTasks, ClaimCheckFilter.MAX_CONCURRENT_STORE_CALLS,
+                        task -> uploadOne(task, deadline, plan.partitionErrors))
                 .thenApply(ignored -> finishProduce(header, request, plan, context));
     }
 
@@ -196,9 +204,17 @@ final class ProduceOffloader {
         plan.uploads.add(new UploadTask(plan, recordIndex, topic.target(), objectKey, valueBytes, encodedEnvelope, digest));
     }
 
-    private CompletionStage<Boolean> uploadOne(UploadTask task, Map<PartitionKey, Errors> partitionErrors) {
+    private CompletionStage<Boolean> uploadOne(
+            UploadTask task, Deadline deadline, Map<PartitionKey, Errors> partitionErrors) {
+        if (deadline.hasPassed()) {
+            partitionErrors.put(task.plan.partitionKey, Errors.REQUEST_TIMED_OUT);
+            LOGGER.warn("Produce request ran out of time before every upload started topic={} partition={}",
+                    task.plan.topic, task.plan.partitionIndex());
+            return CompletableFuture.completedStage(false);
+        }
+        var timeLeft = deadline.timeLeft();
         return ClaimCheckSupport.safeAsync(
-                () -> objectStore.put(task.target, task.objectKey, task.valueBytes),
+                () -> objectStore.put(task.target, task.objectKey, task.valueBytes, timeLeft),
                 dispatchExecutor
         ).handle((unused, throwable) -> {
             if (throwable != null) {

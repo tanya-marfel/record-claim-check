@@ -56,6 +56,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class S3StoreIntegrationTest {
 
+    private static final Duration TIMEOUT = Duration.ofSeconds(10);
     private static final DockerImageName LOCALSTACK_IMAGE = DockerImageName.parse("localstack/localstack:4.9");
     private static final int EDGE_PORT = 4566;
     private static final String REGION = "us-east-1";
@@ -127,9 +128,9 @@ class S3StoreIntegrationTest {
     void roundTripsARecordValueThroughS3() {
         var value = "a large record value that the filter offloads".getBytes(StandardCharsets.UTF_8);
 
-        join(store.put(target(), OBJECT_KEY, value));
+        join(store.put(target(), OBJECT_KEY, value, TIMEOUT));
 
-        assertArrayEquals(value, join(store.get(target(), OBJECT_KEY, MAX_BYTES)));
+        assertArrayEquals(value, join(store.get(target(), OBJECT_KEY, MAX_BYTES, TIMEOUT)));
     }
 
     @Test
@@ -140,9 +141,9 @@ class S3StoreIntegrationTest {
         }
         var key = objectKey('b');
 
-        join(store.put(target(), key, value));
+        join(store.put(target(), key, value, TIMEOUT));
 
-        assertArrayEquals(value, join(store.get(target(), key, MAX_BYTES)));
+        assertArrayEquals(value, join(store.get(target(), key, MAX_BYTES, TIMEOUT)));
     }
 
     @Test
@@ -150,10 +151,10 @@ class S3StoreIntegrationTest {
         var value = "retried produce".getBytes(StandardCharsets.UTF_8);
         var key = objectKey('c');
 
-        join(store.put(target(), key, value));
-        join(store.put(target(), key, value));
+        join(store.put(target(), key, value, TIMEOUT));
+        join(store.put(target(), key, value, TIMEOUT));
 
-        assertArrayEquals(value, join(store.get(target(), key, MAX_BYTES)));
+        assertArrayEquals(value, join(store.get(target(), key, MAX_BYTES, TIMEOUT)));
         assertEquals(1, countObjects(key));
     }
 
@@ -161,16 +162,16 @@ class S3StoreIntegrationTest {
     void emptyValueRoundTrips() {
         var key = objectKey('d');
 
-        join(store.put(target(), key, new byte[0]));
+        join(store.put(target(), key, new byte[0], TIMEOUT));
 
-        assertArrayEquals(new byte[0], join(store.get(target(), key, MAX_BYTES)));
+        assertArrayEquals(new byte[0], join(store.get(target(), key, MAX_BYTES, TIMEOUT)));
     }
 
     @Test
     void missingObjectIsReportedAsNotFound() {
         var key = objectKey('e');
 
-        assertEquals(Reason.NOT_FOUND, reasonOf(store.get(target(), key, MAX_BYTES)));
+        assertEquals(Reason.NOT_FOUND, reasonOf(store.get(target(), key, MAX_BYTES, TIMEOUT)));
     }
 
     @Test
@@ -184,7 +185,7 @@ class S3StoreIntegrationTest {
                 null,
                 TOPIC);
 
-        var reason = reasonOf(store.get(missingBucket, OBJECT_KEY, MAX_BYTES));
+        var reason = reasonOf(store.get(missingBucket, OBJECT_KEY, MAX_BYTES, TIMEOUT));
 
         assertEquals(Reason.OTHER, reason, "a missing bucket must stay retriable, not surface as a corrupt record");
     }
@@ -195,9 +196,9 @@ class S3StoreIntegrationTest {
         var smallLimit = KIB;
         var value = new byte[256 * smallLimit];
 
-        join(store.put(target(), key, value));
+        join(store.put(target(), key, value, TIMEOUT));
 
-        assertEquals(Reason.OTHER, reasonOf(store.get(target(), key, smallLimit)),
+        assertEquals(Reason.OTHER, reasonOf(store.get(target(), key, smallLimit, TIMEOUT)),
                 "the store must refuse an object larger than the envelope claims");
     }
 
@@ -205,7 +206,7 @@ class S3StoreIntegrationTest {
     void closedStoreRefusesFurtherOperations() {
         store.close();
 
-        assertEquals(Reason.OTHER, reasonOf(store.get(target(), OBJECT_KEY, MAX_BYTES)));
+        assertEquals(Reason.OTHER, reasonOf(store.get(target(), OBJECT_KEY, MAX_BYTES, TIMEOUT)));
     }
 
     private void createBucket() {

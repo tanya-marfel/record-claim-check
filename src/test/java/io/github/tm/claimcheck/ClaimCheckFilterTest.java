@@ -22,7 +22,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
@@ -56,6 +59,7 @@ import io.kroxylicious.kafka.common.record.internal.SimpleRecord;
 import io.kroxylicious.kafka.common.utils.ByteBufferOutputStream;
 import io.kroxylicious.kafka.transform.BatchAwareMemoryRecordsBuilder;
 import io.kroxylicious.proxy.filter.FilterContext;
+import io.kroxylicious.proxy.filter.FilterDispatchExecutor;
 import io.kroxylicious.proxy.filter.RequestFilterResult;
 import io.kroxylicious.proxy.filter.ResponseFilterResult;
 import io.kroxylicious.proxy.filter.metadata.TopicNameMappingException;
@@ -81,6 +85,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -91,6 +96,7 @@ class ClaimCheckFilterTest {
     private static final FetchLimits DEFAULT_LIMITS = new FetchLimits(
             FetchLimits.DEFAULT_MAX_RESTORED_BYTES, FetchLimits.DEFAULT_MAX_RESTORED_RECORDS);
     private static final byte[] LARGE_VALUE = "M".repeat(200).getBytes(StandardCharsets.UTF_8);
+    private static final int SMALLEST_REWRITE_BUFFER = 1024;
     private static final String ORDERS_TOPIC = "orders.large";
     private static final String PAYMENTS_TOPIC = "payments.large";
     private static final String UNMAPPED_TOPIC = "small.events";
@@ -104,6 +110,8 @@ class ClaimCheckFilterTest {
     private StorageResolver resolver;
     private EnvelopeCodec codec;
     private ClaimCheckFilter filter;
+    private final TestClock clock = new TestClock();
+    private final List<Timer> timers = new ArrayList<>();
 
     @BeforeEach
     void setUp() {
@@ -304,7 +312,8 @@ class ClaimCheckFilterTest {
         var readOnlyMapping = StorageMapping.fromRaw(
                 rawMapping("team-orders", "orders-legacy", List.of("orders.*"), ORDERS_BUCKET, null, "readOnly"));
         store.put(ClaimCheckSupport.toStorageTarget(readOnlyMapping, ORDERS_TOPIC),
-                ClaimCheckSupport.deriveObjectKey(readOnlyMapping, ORDERS_TOPIC, digest), payload)
+                ClaimCheckSupport.deriveObjectKey(readOnlyMapping, ORDERS_TOPIC, digest), payload,
+                Duration.ofSeconds(1))
                 .toCompletableFuture().join();
 
         try (var readOnlyResolver = createResolver(
@@ -369,12 +378,12 @@ class ClaimCheckFilterTest {
 
         var brokenStore = new ObjectStore() {
             @Override
-            public CompletionStage<Void> put(StorageTarget target, String objectKey, byte[] value) {
+            public CompletionStage<Void> put(StorageTarget target, String objectKey, byte[] value, Duration timeout) {
                 return null;
             }
 
             @Override
-            public CompletionStage<byte[]> get(StorageTarget target, String objectKey, long maxBytes) {
+            public CompletionStage<byte[]> get(StorageTarget target, String objectKey, long maxBytes, Duration timeout) {
                 return null;
             }
 
@@ -1060,6 +1069,456 @@ class ClaimCheckFilterTest {
         assertEveryValueRestored(firstFetchedPartition(fetch));
     }
 
+    @Test
+    void downloadsAtMostEightValuesOfAResponseAtOnce() {
+        var fetch = fetchOfOffloadedBatches(10);
+        holdDownloads();
+
+        var pending = startFetch(filter, fetch);
+        assertDownloadsInFlight(8);
+        completeDownloads(1);
+        assertDownloadsInFlight(8);
+        completeDownloads(9);
+        awaitResult(pending);
+
+        assertRestored(10, fetch);
+    }
+
+    @Test
+    void returnsTheBatchesRestoredInTimeAndLeavesOutTheRest() {
+        var fetch = fetchOfOffloadedBatches(3);
+        holdDownloads();
+
+        fetchRunningOutOfTimeAfter(2, filterOnTheTestClock(), fetch);
+
+        assertRestored(2, fetch);
+    }
+
+    @Test
+    void neverReturnsAHalfRestoredBatch() {
+        var fetch = fetchOfABatchWithOneValueThenABatchWithTwo();
+        holdDownloads();
+
+        fetchRunningOutOfTimeAfter(2, filterOnTheTestClock(), fetch);
+
+        assertRestored(1, fetch);
+    }
+
+    @Test
+    void startsNoFurtherDownloadOnceTheTimeIsUp() {
+        var fetch = fetchOfOffloadedBatches(10);
+        holdDownloads();
+
+        var pending = startFetch(filterOnTheTestClock(), fetch);
+        passTheTimeBudget();
+        completeDownloads(8);
+        awaitResult(pending);
+
+        assertDownloadsStarted(8);
+        assertRestored(8, fetch);
+    }
+
+    @Test
+    void failsAPartitionWhenTheFirstBatchOfTheResponseIsNotRestoredInTime() {
+        var fetch = fetchOfOffloadedBatches(1);
+        holdDownloads();
+
+        fetchRunningOutOfTimeAfter(0, filterOnTheTestClock(), fetch);
+
+        assertFailed(firstFetchedPartition(fetch), Errors.UNKNOWN_SERVER_ERROR);
+    }
+
+    @Test
+    void returnsTheRecordsBeforeAFirstBatchThatIsNotRestoredInTime() {
+        var fetch = fetchOfAPlainRecordThenAnOffloadedOne();
+        holdDownloads();
+
+        fetchRunningOutOfTimeAfter(0, filterOnTheTestClock(), fetch);
+
+        assertServed(firstFetchedPartition(fetch), List.of(0L));
+    }
+
+    @Test
+    void servesAPartitionThatRanOutOfTimeFirstInTheNextResponse() {
+        var timed = filterOnTheTestClock();
+        var first = fetchOfEightValuesAndOneMoreInASecondPartition();
+        var second = fetchOfEightValuesAndOneMoreInASecondPartition();
+        holdDownloads();
+
+        fetchRunningOutOfTimeAfter(8, timed, first);
+        fetchRunningOutOfTimeAfter(1, timed, second);
+
+        assertServedPerPartition(List.of(8, 0), first);
+        assertServedPerPartition(List.of(0, 1), second);
+    }
+
+    @Test
+    void givesEachDownloadWhatIsLeftOfTheTimeBudget() {
+        var fetch = fetchOfOffloadedBatches(9);
+        holdDownloads();
+
+        startFetch(filterOnTheTestClock(), fetch);
+        assertLastTimeoutGiven(Duration.ofSeconds(15));
+        clock.pass(Duration.ofSeconds(10));
+        completeDownloads(1);
+
+        assertLastTimeoutGiven(Duration.ofSeconds(5));
+    }
+
+    @Test
+    void reportsAMissingObjectEvenWhenTheStoreAnswersAfterTheTimeIsUp() {
+        var fetch = fetchOfOffloadedBatches(1);
+        holdDownloads();
+
+        var pending = startFetch(filterOnTheTestClock(), fetch);
+        passTheTimeBudget();
+        failTheNextDownload(ObjectStoreException.Reason.NOT_FOUND);
+        awaitResult(pending);
+
+        assertFailed(firstFetchedPartition(fetch), Errors.CORRUPT_MESSAGE);
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "NOT_FOUND, ACCESS_DENIED", "ACCESS_DENIED, NOT_FOUND" })
+    void reportsAMissingObjectWhicheverDownloadFailsLast(
+            ObjectStoreException.Reason earlier, ObjectStoreException.Reason later) {
+        var fetch = fetchOfOffloadedBatches(2);
+        holdDownloads();
+
+        var pending = startFetch(filter, fetch);
+        failTheNextDownload(earlier);
+        failTheNextDownload(later);
+        awaitResult(pending);
+
+        assertFailed(firstFetchedPartition(fetch), Errors.CORRUPT_MESSAGE);
+    }
+
+    @Test
+    void sizesTheRewriteForTheReturnedValuesOnly() {
+        var fetch = fetchOfOffloadedBatches(8);
+        var bufferSizes = new ArrayList<Integer>();
+        holdDownloads();
+
+        var pending = startFetchRecordingBufferSizes(filterOnTheTestClock(), fetch, bufferSizes);
+        completeDownloads(1);
+        passTheTimeBudget();
+        failTheNextDownload(ObjectStoreException.Reason.TIMEOUT);
+        completeDownloads(6);
+        awaitResult(pending);
+
+        assertRestored(1, fetch);
+        assertOnlyTheSmallestBufferWasRequested(bufferSizes);
+    }
+
+    @Test
+    void failsAPartitionWhoseTopicNameDoesNotArriveInTime() {
+        var fetch = fetchResponse("", Uuid.randomUuid(), 0, singleRecord(storedEnvelope()));
+
+        var pending = fetchWhileTopicNamesNeverArrive(filterOnTheTestClock(), fetch).result();
+        assertFalse(pending.toCompletableFuture().isDone());
+        runTheTimerSetFor(ClaimCheckFilter.STORE_TIME_BUDGET);
+
+        assertTrue(pending.toCompletableFuture().isDone());
+        assertFailed(firstFetchedPartition(fetch), Errors.UNKNOWN_SERVER_ERROR);
+        assertDownloadsStarted(0);
+    }
+
+    @Test
+    void failsAProduceRequestWhoseTopicNameDoesNotArriveInTime() {
+        var produce = produceByTopicId(Uuid.randomUuid());
+
+        var pending = produceWhileTopicNamesNeverArrive(filterOnTheTestClock(), produce);
+        assertFalse(pending.toCompletableFuture().isDone());
+        runTheTimerSetFor(ClaimCheckFilter.STORE_TIME_BUDGET);
+
+        assertTrue(pending.toCompletableFuture().isDone());
+        assertRejected(Errors.REQUEST_TIMED_OUT, pending);
+        assertUploadsStarted(0);
+    }
+
+    @Test
+    void leavesNoTimerBehindOnceTheTopicNamesArrive() {
+        var fetch = fetchResponse("", Uuid.randomUuid(), 0, singleRecord(storedEnvelope()));
+
+        fetchAnsweringTopicNames(filter, fetch, Set.of());
+
+        assertRestored(1, fetch);
+        assertEquals(List.of(), timers);
+    }
+
+    @Test
+    void refusesToRunWithoutADispatchExecutor() {
+        assertThrows(NullPointerException.class, () -> new ClaimCheckFilter(
+                resolver, store, codec, DEFAULT_THRESHOLD, MAX_VALUE_BYTES, DEFAULT_LIMITS, null));
+    }
+
+    @Test
+    void uploadsAtMostEightValuesOfARequestAtOnce() {
+        var produce = produceOfLargeValues(10);
+        holdUploads();
+
+        var pending = startProduce(filter, produce);
+        assertUploadsInFlight(8);
+        completeUploads(1);
+        assertUploadsInFlight(8);
+        completeUploads(9);
+
+        assertForwarded(pending);
+        assertUploadsStarted(10);
+    }
+
+    @Test
+    void failsAProduceRequestThatRunsOutOfTimeBeforeEveryUploadStarted() {
+        var produce = produceOfLargeValues(10);
+        holdUploads();
+
+        var pending = startProduce(filterOnTheTestClock(), produce);
+        passTheTimeBudget();
+        completeUploads(8);
+
+        assertRejected(Errors.REQUEST_TIMED_OUT, pending);
+        assertUploadsStarted(8);
+    }
+
+    @Test
+    void startsNoFurtherUploadOnceOneHasFailed() {
+        var produce = produceOfLargeValues(10);
+        holdUploads();
+        failTheNextUpload();
+
+        var pending = startProduce(filter, produce);
+        completeUploads(8);
+
+        assertRejected(Errors.REQUEST_TIMED_OUT, pending);
+        assertUploadsStarted(8);
+    }
+
+    private FetchResponseData fetchOfOffloadedBatches(int count) {
+        return fetchResponse(ORDERS_TOPIC, oneRecordBatches(0L, count, storedEnvelope()));
+    }
+
+    private FetchResponseData fetchOfABatchWithOneValueThenABatchWithTwo() {
+        var envelope = storedEnvelope();
+        return fetchResponse(ORDERS_TOPIC, recordBatches(
+                CompressionType.NONE, batch(envelope), batch(envelope, envelope)));
+    }
+
+    private FetchResponseData fetchOfAPlainRecordThenAnOffloadedOne() {
+        return fetchResponse(ORDERS_TOPIC, recordBatches(
+                CompressionType.NONE, batch(bytesOf('S', 10)), batch(storedEnvelope())));
+    }
+
+    private FetchResponseData fetchOfEightValuesAndOneMoreInASecondPartition() {
+        var fetch = fetchOfOffloadedBatches(8);
+        fetch.responses().getFirst().partitions().add(
+                new FetchResponseData.PartitionData()
+                        .setPartitionIndex(1)
+                        .setErrorCode(Errors.NONE.code())
+                        .setRecords(singleRecord(storedEnvelope())));
+        return fetch;
+    }
+
+    private static ProduceRequestData produceOfLargeValues(int count) {
+        return produceRequest(ORDERS_TOPIC, largeRecords(count));
+    }
+
+    private void holdDownloads() {
+        store.delayGets(true);
+    }
+
+    private void holdUploads() {
+        store.delayPuts(true);
+    }
+
+    private void failTheNextUpload() {
+        store.failNextPut(ObjectStoreException.Reason.OTHER);
+    }
+
+    private void failTheNextDownload(ObjectStoreException.Reason reason) {
+        store.failNextGet(reason);
+        completeDownloads(1);
+    }
+
+    private void fetchRunningOutOfTimeAfter(
+            int completedDownloads, ClaimCheckFilter targetFilter, FetchResponseData fetch) {
+        var pending = startFetch(targetFilter, fetch);
+        completeDownloads(completedDownloads);
+        runOutOfTime();
+        awaitResult(pending);
+    }
+
+    private static void awaitResult(CompletionStage<?> pending) {
+        pending.toCompletableFuture().join();
+    }
+
+    private void assertDownloadsInFlight(int expected) {
+        assertEquals(expected, store.pendingGetCount());
+    }
+
+    private void assertUploadsInFlight(int expected) {
+        assertEquals(expected, store.pendingPutCount());
+    }
+
+    private void assertDownloadsStarted(int expected) {
+        assertEquals(expected, store.getCount());
+    }
+
+    private void assertUploadsStarted(int expected) {
+        assertEquals(expected, store.putCount());
+    }
+
+    private void assertLastTimeoutGiven(Duration expected) {
+        assertEquals(expected, store.timeouts().getLast());
+    }
+
+    private static void assertRestored(int records, FetchResponseData fetch) {
+        assertServed(firstFetchedPartition(fetch), LongStream.range(0, records).boxed().toList());
+        assertEveryValueRestored(firstFetchedPartition(fetch));
+    }
+
+    private static void assertServedPerPartition(List<Integer> expectedRecords, FetchResponseData fetch) {
+        assertEquals(expectedRecords, restoredPerPartition(fetch));
+        fetch.responses().getFirst().partitions()
+                .forEach(partition -> assertEquals(Errors.NONE.code(), partition.errorCode()));
+    }
+
+    private static void assertForwarded(CompletionStage<RequestFilterResult> pending) {
+        assertFalse(pending.toCompletableFuture().join().shortCircuitResponse());
+    }
+
+    private static void assertRejected(Errors expected, CompletionStage<RequestFilterResult> pending) {
+        assertEquals(expected.code(), firstProduceErrorCode(pending.toCompletableFuture().join()));
+    }
+
+    private ClaimCheckFilter filterOnTheTestClock() {
+        return new ClaimCheckFilter(
+                resolver, store, codec, DEFAULT_THRESHOLD, MAX_VALUE_BYTES, DEFAULT_LIMITS,
+                sameThreadDispatch(), clock);
+    }
+
+    private FilterDispatchExecutor sameThreadDispatch() {
+        return (FilterDispatchExecutor) Proxy.newProxyInstance(
+                FilterDispatchExecutor.class.getClassLoader(),
+                new Class<?>[] { FilterDispatchExecutor.class },
+                (proxy, method, args) -> {
+                    if (method.getName().equals("completeOnFilterDispatchThread")) {
+                        return args[0];
+                    }
+                    if (method.getName().equals("schedule")) {
+                        return setTimer((Runnable) args[0], Duration.of((long) args[1], ((TimeUnit) args[2]).toChronoUnit()));
+                    }
+                    throw new UnsupportedOperationException(method.getName());
+                });
+    }
+
+    private ScheduledFuture<?> setTimer(Runnable task, Duration delay) {
+        var timer = new Timer(task, delay);
+        timers.add(timer);
+        return (ScheduledFuture<?>) Proxy.newProxyInstance(
+                ScheduledFuture.class.getClassLoader(),
+                new Class<?>[] { ScheduledFuture.class },
+                (proxy, method, args) -> {
+                    if (method.getName().equals("cancel")) {
+                        return timers.remove(timer);
+                    }
+                    throw new UnsupportedOperationException(method.getName());
+                });
+    }
+
+    private void runTheTimerSetFor(Duration delay) {
+        assertEquals(List.of(delay), timers.stream().map(Timer::delay).toList());
+        clock.pass(delay);
+        timers.removeFirst().task().run();
+    }
+
+    private record Timer(Runnable task, Duration delay) {
+    }
+
+    private static ProduceRequestData produceByTopicId(Uuid topicId) {
+        var request = produceRequest("", largeRecords(1));
+        request.topicData().iterator().next().setTopicId(topicId);
+        return request;
+    }
+
+    private static CompletionStage<RequestFilterResult> produceWhileTopicNamesNeverArrive(
+            ClaimCheckFilter targetFilter, ProduceRequestData request) {
+        var header = new RequestHeaderData().setCorrelationId(10);
+        var delegate = MockFilterContext.builder(header, request).build();
+        var context = answeringTopicNames(delegate, topicIds -> new CompletableFuture<>());
+        return targetFilter.onProduceRequest((short) 13, header, request, context);
+    }
+
+    private void passTheTimeBudget() {
+        clock.pass(ClaimCheckFilter.STORE_TIME_BUDGET);
+    }
+
+    private void runOutOfTime() {
+        passTheTimeBudget();
+        store.timeOutPendingOperations();
+    }
+
+    private void completeDownloads(int count) {
+        for (int i = 0; i < count; i++) {
+            assertTrue(store.completeNextPendingGet());
+        }
+    }
+
+    private void completeUploads(int count) {
+        for (int i = 0; i < count; i++) {
+            assertTrue(store.completeNextPendingPut());
+        }
+    }
+
+    private static CompletionStage<ResponseFilterResult> startFetch(
+            ClaimCheckFilter targetFilter, FetchResponseData response) {
+        var header = new ResponseHeaderData().setCorrelationId(8);
+        return targetFilter.onFetchResponse(
+                (short) 12, header, response, MockFilterContext.builder(header, response).build());
+    }
+
+    private static CompletionStage<ResponseFilterResult> startFetchRecordingBufferSizes(
+            ClaimCheckFilter targetFilter, FetchResponseData response, List<Integer> bufferSizes) {
+        var header = new ResponseHeaderData().setCorrelationId(8);
+        var context = recordingBufferSizes(MockFilterContext.builder(header, response).build(), bufferSizes);
+        return targetFilter.onFetchResponse((short) 12, header, response, context);
+    }
+
+    private static FilterContext recordingBufferSizes(FilterContext delegate, List<Integer> bufferSizes) {
+        return (FilterContext) Proxy.newProxyInstance(
+                FilterContext.class.getClassLoader(),
+                new Class<?>[] { FilterContext.class },
+                (proxy, method, args) -> {
+                    if (method.getName().equals("createByteBufferOutputStream")) {
+                        bufferSizes.add((Integer) args[0]);
+                    }
+                    return method.invoke(delegate, args);
+                });
+    }
+
+    private static void assertOnlyTheSmallestBufferWasRequested(List<Integer> bufferSizes) {
+        assertEquals(List.of(SMALLEST_REWRITE_BUFFER), bufferSizes);
+    }
+
+    private static CompletionStage<RequestFilterResult> startProduce(
+            ClaimCheckFilter targetFilter, ProduceRequestData request) {
+        var header = new RequestHeaderData().setCorrelationId(9);
+        return targetFilter.onProduceRequest(
+                (short) 9, header, request, MockFilterContext.builder(header, request).build());
+    }
+
+    private static final class TestClock implements LongSupplier {
+        private long nanos;
+
+        void pass(Duration duration) {
+            nanos += duration.toNanos();
+        }
+
+        @Override
+        public long getAsLong() {
+            return nanos;
+        }
+    }
+
     private static ObjectStore withUnconvertibleStages(ObjectStore delegate) {
         return (ObjectStore) Proxy.newProxyInstance(
                 ObjectStore.class.getClassLoader(),
@@ -1143,7 +1602,7 @@ class ClaimCheckFilterTest {
     private ClaimCheckFilter newFilter(
             StorageResolver customResolver, ObjectStore customStore, FetchLimits limits) {
         return new ClaimCheckFilter(
-                customResolver, customStore, codec, DEFAULT_THRESHOLD, MAX_VALUE_BYTES, limits, null);
+                customResolver, customStore, codec, DEFAULT_THRESHOLD, MAX_VALUE_BYTES, limits, sameThreadDispatch());
     }
 
     private ClaimCheckFilter filterLimitedTo(long maxBytes, int maxRecords) {

@@ -64,7 +64,8 @@ plaintext) and fetch restores ciphertext before decryption (see [Filter order](f
    `ObjectStore` (dispatching completions back to `FilterDispatchExecutor`), and rewrite partitions with `RecordStream`
    replacing offloaded values with a `KRC1` binary envelope containing the mapping's storage ID
    ([ADR 0002](adr/0002-binary-claim-check-envelope.md)).
-6. On any upload failure, never forward the original value or an envelope: return a short-circuit `ProduceResponse`
+6. On any upload failure, or when the request's [time budget](#time-budget-and-concurrency) runs out before every upload
+   has started, never forward the original value or an envelope: return a short-circuit `ProduceResponse`
    (`REQUEST_TIMED_OUT`) when `acks != 0`, or close the connection when `acks == 0`
    ([ADR 0004](adr/0004-fail-closed-on-storage-errors.md)).
 
@@ -93,12 +94,15 @@ Every produce failure in these steps rejects the whole request: partitions witho
    others in response order. Each is cut before the first batch that does not fit, apart from the first batch with an
    envelope that the response takes, which is taken whatever its size. If a failure lets in a partition whose topic name
    was not looked up, that partition is cut before its first batch with an envelope instead. Partitions cut without any
-   restored batch go first in the next response on the connection. Kroxylicious allows the whole restore 20 s and then closes
-   the connection, which the limits do not guard against ([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)).
+   restored batch go first in the next response on the connection
+   ([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)).
 6. Verify downloaded byte length and SHA-256 against the envelope before rewriting the partition via `RecordStream`;
    mismatches or missing objects (`NOT_FOUND`) fail the affected partition with `CORRUPT_MESSAGE`, while transient/auth
    store errors and an object larger than the envelope declares fail it with `UNKNOWN_SERVER_ERROR`.
-7. Clear the records of failed partitions. Shorten each cut partition to the batches before the cut, without an error.
+7. When the response's [time budget](#time-budget-and-concurrency) runs out, cut each partition before its first batch
+   that was not restored in full, without an error. The response's first batch fails its partition with
+   `UNKNOWN_SERVER_ERROR` instead if nothing comes before it.
+8. Clear the records of failed partitions. Shorten each cut partition to the batches before the cut, without an error.
    Unrelated partitions in the same fetch response may still succeed.
 
 ## Component Interactions
@@ -236,9 +240,10 @@ sequenceDiagram
     end
 ```
 
-Objects within one request are moved one at a time. On produce, the first failed upload stops the remaining ones and
-fails the request. On fetch, a failed download fails only its own partition and skips that partition's remaining
-objects; the other partitions in the response are still restored.
+`BoundedRun` moves up to 8 objects of one request or response at a time. On produce, the first failed upload stops
+further ones from starting and fails the request. On fetch, a failed download fails only its own partition and skips
+that partition's objects that have not started; the other partitions in the response are still restored. Either way, the
+filter carries on only once every call it started has ended.
 
 One fetch response restores a limited amount ([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)). `FetchRestorer`
 keeps, for its connection, the partitions that are waiting for a turn in `WaitingTurns`, which remembers a limited number
@@ -272,7 +277,8 @@ of absent ones. Nothing limits the total across connections.
     - under `src/test` only: `InMemoryObjectStore`, `InMemoryObjectStoreConfig`
 - **`io.github.tm.claimcheck`:** `ClaimCheck` (`FilterFactory`), `ClaimCheckConfig`, `ClaimCheckFilter`
   (`ProduceRequestFilter`, `FetchResponseFilter`), plus package-private `ProduceOffloader`, `FetchRestorer`,
-  `RecordValueRewriter`, `ClaimCheckSupport`, `FetchAllowance`, `WaitingTurns`, and the public `FetchLimits`
+  `RecordValueRewriter`, `ClaimCheckSupport`, `FetchAllowance`, `WaitingTurns`, `BoundedRun`, `Deadline`, and the
+  public `FetchLimits`
 
 ## Plugin and Extension Architecture
 
@@ -291,11 +297,13 @@ External implementations plug into Kroxylicious via `java.util.ServiceLoader`, `
   ([ADR 0005](adr/0005-retain-objects-with-topic-retention.md)), and report failures exclusively via
   `ObjectStoreException` + `ObjectStoreException.Reason` so the filter core maps them to Kafka error codes
   ([ADR 0004](adr/0004-fail-closed-on-storage-errors.md)).
-- **Caller-supplied download bound:** `ObjectStore.get(target, objectKey, maxBytes)` carries the envelope's declared
+- **Caller-supplied download bound:** `ObjectStore.get(target, objectKey, maxBytes, timeout)` carries the envelope's declared
   `originalSize`. An implementation must apply it while the object is being received and must never buffer more, so an
   object larger than the record describes cannot exhaust proxy memory before the filter's length and digest check sees
   it. Exceeding the bound is `Reason.OTHER`, not `NOT_FOUND`: it is a problem with storage, not a record the consumer
   should be told is corrupt.
+- **Caller-supplied timeout:** `put` and `get` take the time the filter will wait. An implementation must end the call
+  within it and abandon the transfer, because the filter keeps no timer of its own and waits for every call it started.
 - **Built-in and test plugins:** `FileMappingSource` is registered in
   `src/main/resources/META-INF/services/io.github.tm.claimcheck.spi.MappingSourceFactory`, parses YAML lists,
   multi-document streams, or Kubernetes `items:` lists, and watches for changes via bounded content polling (handling
@@ -318,6 +326,16 @@ the threshold boundary, an unavailable store, a missing or altered object, untru
 a CPU limit is not asserted there; [the measurement runbook](guides/measuring-accepted-risks.md) says how to capture it.
 
 ## Concurrency, Reloading, and Lifecycle
+
+### Time budget and concurrency
+
+Kroxylicious closes the connection when a filter's deferred work takes longer than 20 s. `Deadline` gives the store
+calls of each produce request and fetch response 15 s between them, counted from when the filter receives the message,
+so a topic name lookup counts too. `TopicNameLookup` leaves the names unresolved if they do not arrive in that time,
+because the proxy's own limit on a lookup is the same 20 s. `BoundedRun` keeps up to 8 of those calls in flight. Each
+call gets what is left as its timeout, and `S3Store` sets it as the SDK's call timeout on that request. The filter
+requires the dispatch executor, and steps start and complete on its thread, so none of these classes synchronizes. The
+budget and the concurrency are fixed ([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)).
 
 ### Startup
 
@@ -347,7 +365,8 @@ without the other.
   ([accepted risk](#client-eviction-and-shutdown)).
 - **Cache bound.** A cache holds at most its capacity, counting keys still being built. A key being built is never
   evicted. When every slot is being built, a new key is refused retriably.
-- **Call limits.** Each S3 and STS call is limited to 30 s in total, 10 s per attempt, and 3 attempts.
+- **Call limits.** Each STS call is limited to 30 s in total and each S3 call to what is left of the caller's timeout,
+  with 10 s per attempt and 3 attempts.
 - **Transport.** `SdkEndpointPolicy` reads the endpoint that the SDK resolved for each client and keeps no client with
   a plaintext one unless `allowPlaintextEndpoint` is set. Every client is given the shared AWS files as the startup
   check read them, so editing them cannot give a new region an endpoint that was not checked, or make it evict another
@@ -366,11 +385,14 @@ loops.
 
 - First and stale resolutions run on a small dedicated credentials executor. Background prefetch runs on the SDK's own
   refresh thread.
+- Store calls for the same role and topic share a resolution that is under way. A message therefore takes one of the
+  executor's 4 threads per role and topic, however many of its values are in flight. Messages for more than 4 topics
+  that all wait for STS can still hold up the others.
 - Attaching an unresolved provider to a request is not enough: the SDK joins the identity future on the calling thread
   before the request reaches its timed asynchronous pipeline. `S3Store` therefore resolves the identity first and hands
   the client a resolved one.
-- That wait is bounded at 10 s, because the SDK's call timeout starts later and does not cover it. The operation then
-  fails retriably.
+- That wait is bounded at 10 s, or the caller's timeout if that is shorter, because the SDK's call timeout starts later
+  and does not cover it. The operation then fails retriably.
 
 ### Downloads
 
@@ -386,8 +408,8 @@ The credentials and cleanup executors have bounded queues.
 - A rejected credential resolution fails retriably (`THROTTLED_OR_UNAVAILABLE`) instead of queueing.
 - An evicted entry is closed on the cleanup executor, because tearing down a connection pool blocks. A rejected cleanup
   closes on the calling thread instead of leaking the resource.
-- Closing a credentials provider fails the resolutions still outstanding on it. The credentials executor is stopped with
-  `shutdownNow`, which would otherwise leave their produce or fetch waiting forever
+- Closing a credentials provider fails the resolution still outstanding on it. The credentials executor is stopped with
+  `shutdownNow`, which would otherwise leave its produce or fetch waiting forever
   ([ADR 0004](adr/0004-fail-closed-on-storage-errors.md)).
 
 ### Mapping reload

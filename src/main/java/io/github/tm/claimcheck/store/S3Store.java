@@ -12,6 +12,7 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
@@ -59,13 +60,16 @@ import io.github.tm.claimcheck.spi.StorageTarget;
  * the wait on that executor, and bounds it: a resolution that does not arrive within
  * {@link #CREDENTIALS_TIMEOUT} fails the operation retriably rather than holding the call open,
  * since the SDK's own call timeout starts after this point and so never covered it.
+ *
+ * <p>The caller's timeout covers the whole operation. It bounds the wait for credentials too, and
+ * what is left of it replaces the client's call timeout on the request, so the SDK aborts the
+ * transfer when it runs out.
  */
 final class S3Store implements ObjectStore {
 
     /**
-     * Bounds the wait for credentials. It is shorter than the client's own call timeout, which
-     * only starts once the request is sent, so a slow credential path fails the operation rather
-     * than spending the whole budget before S3 is reached.
+     * Bounds the wait for credentials, so that a slow credential path fails the operation rather
+     * than spending the whole of the caller's timeout before S3 is reached.
      */
     static final Duration CREDENTIALS_TIMEOUT = Duration.ofSeconds(10);
 
@@ -87,17 +91,18 @@ final class S3Store implements ObjectStore {
     }
 
     @Override
-    public CompletionStage<Void> put(StorageTarget target, String objectKey, byte[] value) {
+    public CompletionStage<Void> put(StorageTarget target, String objectKey, byte[] value, Duration timeout) {
         Objects.requireNonNull(target, "target");
         requireObjectKey(objectKey);
         Objects.requireNonNull(value, "value");
-        return execute(S3Operation.PUT, target, (client, credentials) -> {
+        Objects.requireNonNull(timeout, "timeout");
+        return execute(S3Operation.PUT, target, timeout, (client, signedAndTimed) -> {
             var request = PutObjectRequest.builder()
                     .bucket(target.bucketName())
                     .key(objectKey)
                     .expectedBucketOwner(target.accountId())
                     .contentLength((long) value.length)
-                    .overrideConfiguration(signedWith(credentials))
+                    .overrideConfiguration(signedAndTimed)
                     .build();
             return client.putObject(request, AsyncRequestBody.fromBytes(value))
                     .<Void>thenApply(response -> null);
@@ -105,16 +110,17 @@ final class S3Store implements ObjectStore {
     }
 
     @Override
-    public CompletionStage<byte[]> get(StorageTarget target, String objectKey, long maxBytes) {
+    public CompletionStage<byte[]> get(StorageTarget target, String objectKey, long maxBytes, Duration timeout) {
         Objects.requireNonNull(target, "target");
         requireObjectKey(objectKey);
         BoundedDownload.requireNonNegative(maxBytes);
-        return execute(S3Operation.GET, target, (client, credentials) -> {
+        Objects.requireNonNull(timeout, "timeout");
+        return execute(S3Operation.GET, target, timeout, (client, signedAndTimed) -> {
             var request = GetObjectRequest.builder()
                     .bucket(target.bucketName())
                     .key(objectKey)
                     .expectedBucketOwner(target.accountId())
-                    .overrideConfiguration(signedWith(credentials))
+                    .overrideConfiguration(signedAndTimed)
                     .build();
             var body = new BoundedBytesTransformer(
                     maxBytes, () -> S3Failures.storedObjectTooLarge(target, maxBytes));
@@ -133,15 +139,17 @@ final class S3Store implements ObjectStore {
      * Sends {@code request} to {@code target}'s client with that target's credentials, and reports
      * any failure, thrown or asynchronous, as an {@link ObjectStoreException}.
      */
-    private <T> CompletionStage<T> execute(S3Operation operation, StorageTarget target, Request<T> request) {
+    private <T> CompletionStage<T> execute(
+            S3Operation operation, StorageTarget target, Duration timeout, Request<T> request) {
         if (closed.get()) {
             return closedStage();
         }
+        long started = System.nanoTime();
         try {
             var client = clients.clientFor(target);
             var credentials = clients.credentialsFor(target);
-            return resolvedIdentity(credentials)
-                    .thenCompose(identity -> request.send(client, new ResolvedIdentity(identity)))
+            return resolvedIdentity(credentials, shorterOf(credentialsTimeout, timeLeft(timeout, started)))
+                    .thenCompose(identity -> send(client, identity, timeLeft(timeout, started), request))
                     .exceptionallyCompose(error -> failed(operation, target, error));
         } catch (RuntimeException e) {
             return failed(operation, target, e);
@@ -149,22 +157,47 @@ final class S3Store implements ObjectStore {
     }
 
     /**
+     * The SDK reads a call timeout of zero milliseconds as no timeout, so a request with less than
+     * one millisecond left is not sent.
+     */
+    private static <T> CompletableFuture<T> send(
+            S3AsyncClient client,
+            AwsCredentialsIdentity identity,
+            Duration timeLeft,
+            Request<T> request
+    ) {
+        if (timeLeft.toMillis() <= 0) {
+            return CompletableFuture.failedFuture(new TimeoutException("no time left to send the request"));
+        }
+        var credentials = new ResolvedIdentity(identity);
+        return request.send(client, override -> override.credentialsProvider(credentials).apiCallTimeout(timeLeft));
+    }
+
+    private static Duration timeLeft(Duration timeout, long startedNanos) {
+        return timeout.minusNanos(System.nanoTime() - startedNanos);
+    }
+
+    private static Duration shorterOf(Duration first, Duration second) {
+        return first.compareTo(second) <= 0 ? first : second;
+    }
+
+    /**
      * Resolves {@code credentials} off the calling thread and bounds the wait. The stage completes
      * on whichever thread the provider resolved on, so the request that follows is sent from there
      * rather than from a proxy event loop, and an already-resolved provider costs nothing.
      */
-    private CompletableFuture<AwsCredentialsIdentity> resolvedIdentity(
-            IdentityProvider<AwsCredentialsIdentity> credentials
+    private static CompletableFuture<AwsCredentialsIdentity> resolvedIdentity(
+            IdentityProvider<AwsCredentialsIdentity> credentials, Duration wait
     ) {
-        return credentials.resolveIdentity(ResolveIdentityRequest.builder().build())
+        var resolution = credentials.resolveIdentity(ResolveIdentityRequest.builder().build());
+        return resolution
                 .thenApply(AwsCredentialsIdentity.class::cast)
-                .orTimeout(credentialsTimeout.toMillis(), TimeUnit.MILLISECONDS);
-    }
-
-    private static Consumer<AwsRequestOverrideConfiguration.Builder> signedWith(
-            IdentityProvider<AwsCredentialsIdentity> credentials
-    ) {
-        return override -> override.credentialsProvider(credentials);
+                .orTimeout(wait.toMillis(), TimeUnit.MILLISECONDS)
+                .whenComplete((identity, error) -> {
+                    if (error != null) {
+                        resolution.cancel(false);
+                    }
+                });
     }
 
     private static <T> CompletableFuture<T> failed(S3Operation operation, StorageTarget target, Throwable error) {
@@ -213,6 +246,7 @@ final class S3Store implements ObjectStore {
     @FunctionalInterface
     private interface Request<T> {
 
-        CompletableFuture<T> send(S3AsyncClient client, IdentityProvider<AwsCredentialsIdentity> credentials);
+        CompletableFuture<T> send(
+                S3AsyncClient client, Consumer<AwsRequestOverrideConfiguration.Builder> signedAndTimed);
     }
 }

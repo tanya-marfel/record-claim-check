@@ -29,6 +29,8 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
@@ -50,6 +52,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 /**
@@ -70,6 +73,7 @@ import static org.junit.jupiter.api.Assertions.fail;
  */
 class S3StoreCredentialBlockingTest {
 
+    private static final Duration TIMEOUT = Duration.ofSeconds(10);
     private static final StorageTarget ORDERS = TestTargets.ORDERS;
     private static final String OBJECT_KEY = "orders.large/0f1e2d3c";
     private static final byte[] VALUE = "a claim-checked value".getBytes(StandardCharsets.UTF_8);
@@ -79,6 +83,9 @@ class S3StoreCredentialBlockingTest {
 
     /** Short enough to watch the deadline elapse without holding the suite for the real one. */
     private static final Duration SHORT_DEADLINE = Duration.ofMillis(200);
+
+    private static final Duration SETUP_TIME = Duration.ofSeconds(2);
+    private static final Duration PROMPTLY = Duration.ofSeconds(1);
 
     /**
      * Long enough for a request to have reached a loopback server and been counted, so that a
@@ -126,31 +133,55 @@ class S3StoreCredentialBlockingTest {
 
     @Test
     void putReturnsBeforeItsCredentialsDo() {
-        assertReturnsBeforeCredentials(store -> store.put(ORDERS, OBJECT_KEY, VALUE));
+        assertReturnsBeforeCredentials(store -> store.put(ORDERS, OBJECT_KEY, VALUE, TIMEOUT));
     }
 
     @Test
     void getReturnsBeforeItsCredentialsDo() {
-        assertReturnsBeforeCredentials(store -> store.get(ORDERS, OBJECT_KEY, MAX_BYTES));
+        assertReturnsBeforeCredentials(store -> store.get(ORDERS, OBJECT_KEY, MAX_BYTES, TIMEOUT));
     }
 
     @Test
     void putGivesUpOnCredentialsThatNeverArrive() {
-        assertEquals(Reason.TIMEOUT, reasonOfFailing(store -> store.put(ORDERS, OBJECT_KEY, VALUE)));
+        assertEquals(Reason.TIMEOUT, reasonOfFailing(store -> store.put(ORDERS, OBJECT_KEY, VALUE, TIMEOUT)));
     }
 
     @Test
     void getGivesUpOnCredentialsThatNeverArrive() {
-        assertEquals(Reason.TIMEOUT, reasonOfFailing(store -> store.get(ORDERS, OBJECT_KEY, MAX_BYTES)));
+        assertEquals(Reason.TIMEOUT, reasonOfFailing(store -> store.get(ORDERS, OBJECT_KEY, MAX_BYTES, TIMEOUT)));
+    }
+
+    @Test
+    void waitsForCredentialsNoLongerThanTheCallersTimeout() {
+        try (var store = new S3Store(new HeldClients(), PATIENCE.multipliedBy(2))) {
+            assertEquals(Reason.TIMEOUT, reasonOf(store.get(ORDERS, OBJECT_KEY, MAX_BYTES, SHORT_DEADLINE)));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(S3Operation.class)
+    void timeSpentSettingUpTheClientIsNotWaitedAgainForCredentials(S3Operation operation) {
+        try (var store = new S3Store(new HeldClients(SETUP_TIME))) {
+            var stage = start(store, operation, SETUP_TIME);
+
+            assertEquals(Reason.TIMEOUT, reasonWithin(PROMPTLY, stage));
+        }
+    }
+
+    private static CompletionStage<?> start(S3Store store, S3Operation operation, Duration timeout) {
+        return switch (operation) {
+            case PUT -> store.put(ORDERS, OBJECT_KEY, VALUE, timeout);
+            case GET -> store.get(ORDERS, OBJECT_KEY, MAX_BYTES, timeout);
+        };
     }
 
     @Test
     void credentialsArrivingAfterTheDeadlineStartNoRequest() throws Exception {
         try (var store = new S3Store(new HeldClients(), SHORT_DEADLINE)) {
-            var reason = reasonOf(store.put(ORDERS, OBJECT_KEY, VALUE));
+            var reason = reasonOf(store.put(ORDERS, OBJECT_KEY, VALUE, TIMEOUT));
             assertEquals(Reason.TIMEOUT, reason);
 
-            credentials.release();
+            assertTrue(credentials.release(), "the credentials must still be able to arrive after the deadline");
             Thread.sleep(SETTLE.toMillis());
 
             assertEquals(0, requests.get(),
@@ -161,7 +192,7 @@ class S3StoreCredentialBlockingTest {
     @Test
     void aDownloadStillArrivesOnceItsCredentialsDo() throws Exception {
         try (var store = new S3Store(new HeldClients())) {
-            var restored = stageReturnedBeforeCredentials(store, s -> s.get(ORDERS, OBJECT_KEY, MAX_BYTES));
+            var restored = stageReturnedBeforeCredentials(store, s -> s.get(ORDERS, OBJECT_KEY, MAX_BYTES, TIMEOUT));
 
             credentials.release();
 
@@ -230,11 +261,24 @@ class S3StoreCredentialBlockingTest {
      * credentials fails this test rather than hanging it.
      */
     private static Reason reasonOf(CompletionStage<?> stage) {
+        return reasonWithin(PATIENCE, stage);
+    }
+
+    private static Reason reasonWithin(Duration wait, CompletionStage<?> stage) {
         var error = assertThrows(ExecutionException.class,
-                () -> stage.toCompletableFuture().get(PATIENCE.toSeconds(), TimeUnit.SECONDS),
+                () -> stage.toCompletableFuture().get(wait.toMillis(), TimeUnit.MILLISECONDS),
                 "the operation did not fail on its own credential deadline");
         return assertInstanceOf(ObjectStoreException.class, error.getCause(),
                 "expected the operation to fail with an ObjectStoreException").reason();
+    }
+
+    private static void pause(Duration duration) {
+        try {
+            Thread.sleep(duration.toMillis());
+        }
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private boolean await(CountDownLatch latch) {
@@ -268,8 +312,19 @@ class S3StoreCredentialBlockingTest {
      */
     private final class HeldClients implements S3ClientSupplier {
 
+        private final Duration setupTime;
+
+        private HeldClients() {
+            this(Duration.ZERO);
+        }
+
+        private HeldClients(Duration setupTime) {
+            this.setupTime = setupTime;
+        }
+
         @Override
         public S3AsyncClient clientFor(StorageTarget target) {
+            pause(setupTime);
             return client;
         }
 
@@ -283,9 +338,18 @@ class S3StoreCredentialBlockingTest {
         }
     }
 
+    /**
+     * Its resolution refuses to be cancelled, like a lookup already in flight, so that credentials
+     * released after the store has given up on them still arrive.
+     */
     private static final class HeldCredentials implements IdentityProvider<AwsCredentialsIdentity> {
 
-        private final CompletableFuture<AwsCredentialsIdentity> resolution = new CompletableFuture<>();
+        private final CompletableFuture<AwsCredentialsIdentity> resolution = new CompletableFuture<>() {
+            @Override
+            public boolean cancel(boolean mayInterruptIfRunning) {
+                return false;
+            }
+        };
 
         @Override
         public Class<AwsCredentialsIdentity> identityType() {
@@ -297,8 +361,8 @@ class S3StoreCredentialBlockingTest {
             return resolution;
         }
 
-        private void release() {
-            resolution.complete(AwsBasicCredentials.create("test-access-key", "test-secret-key"));
+        private boolean release() {
+            return resolution.complete(AwsBasicCredentials.create("test-access-key", "test-secret-key"));
         }
     }
 }

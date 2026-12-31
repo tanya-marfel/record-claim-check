@@ -7,6 +7,10 @@
 
 package io.github.tm.claimcheck.store;
 
+import java.util.ArrayDeque;
+import java.util.List;
+import java.util.Queue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -16,6 +20,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.IntStream;
 
 import org.junit.jupiter.api.Test;
 
@@ -168,6 +173,152 @@ class AsyncCredentialsProviderTest {
         } finally {
             executor.shutdownNow();
         }
+    }
+
+    @Test
+    void callsMadeWhileALookupIsUnderWayShareIt() {
+        var lookups = new ArrayDeque<Runnable>();
+        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, lookups::add);
+
+        var calls = askForCredentials(provider, 8);
+
+        assertEquals(1, lookups.size(), "calls for one role must not occupy the threads other topics need");
+        runNext(lookups);
+        calls.forEach(call -> assertEquals(CREDENTIALS, call.getNow(null)));
+    }
+
+    @Test
+    void aCallMadeAfterALookupFailedStartsANewOne() {
+        var lookups = new ArrayDeque<Runnable>();
+        var provider = new AsyncCredentialsProvider(failingOnce(), lookups::add);
+        var failed = askForCredentials(provider);
+        runNext(lookups);
+        assertTrue(failed.isCompletedExceptionally(), "the first lookup fails");
+
+        var retried = askForCredentials(provider);
+        runNext(lookups);
+
+        assertEquals(CREDENTIALS, retried.getNow(null));
+    }
+
+    @Test
+    void aCallerThatGivesUpDoesNotFailTheOthersSharingItsLookup() {
+        var lookups = new ArrayDeque<Runnable>();
+        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, lookups::add);
+        var impatient = askForCredentials(provider);
+        var patient = askForCredentials(provider);
+
+        impatient.cancel(true);
+        runNext(lookups);
+
+        assertEquals(CREDENTIALS, patient.getNow(null));
+    }
+
+    @Test
+    void closingFailsEveryCallSharingALookup() {
+        var lookups = new ArrayDeque<Runnable>();
+        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, lookups::add);
+        var calls = askForCredentials(provider, 3);
+
+        provider.close();
+
+        calls.forEach(call -> assertTrue(call.isCompletedExceptionally(), "no call may be left waiting"));
+    }
+
+    @Test
+    void aClosedProviderDoesNotCallTheDelegateWhenTheQueuedLookupRuns() {
+        var lookups = new ArrayDeque<Runnable>();
+        var resolves = new AtomicInteger();
+        var provider = new AsyncCredentialsProvider(
+                () -> {
+                    resolves.incrementAndGet();
+                    return CREDENTIALS;
+                },
+                lookups::add);
+        var call = askForCredentials(provider);
+
+        provider.close();
+        runNext(lookups);
+
+        assertTrue(call.isCompletedExceptionally(), "closing must fail the pending call");
+        assertEquals(0, resolves.get(), "a closed provider must not invoke its delegate when the queue drains");
+    }
+
+    @Test
+    void rejectsExcessCallersWhenTooManyShareALookup() {
+        var lookups = new ArrayDeque<Runnable>();
+        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, lookups::add, 2);
+
+        var admitted = askForCredentials(provider, 2);
+        var rejected = askForCredentials(provider);
+
+        var failure = assertThrows(CompletionException.class, rejected::join).getCause();
+        var storeException = assertInstanceOf(ObjectStoreException.class, failure);
+        assertEquals(Reason.THROTTLED_OR_UNAVAILABLE, storeException.reason(),
+                "excess waiters must be shed retriably rather than accumulating without bound");
+        runNext(lookups);
+        admitted.forEach(call -> assertEquals(CREDENTIALS, call.getNow(null)));
+    }
+
+    @Test
+    void aCancelledCallerReleasesItsSlotForAnotherWaiter() {
+        var lookups = new ArrayDeque<Runnable>();
+        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, lookups::add, 2);
+        var first = askForCredentials(provider);
+        var second = askForCredentials(provider);
+
+        first.cancel(true);
+        var third = askForCredentials(provider);
+
+        assertFalse(third.isCompletedExceptionally(), "a cancelled waiter must free its admission slot");
+        runNext(lookups);
+        assertEquals(CREDENTIALS, second.getNow(null));
+        assertEquals(CREDENTIALS, third.getNow(null));
+    }
+
+    @Test
+    void closingWhileDeliveringCredentialsFailsRemainingWaiters() {
+        var lookups = new ArrayDeque<Runnable>();
+        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, lookups::add);
+        var first = askForCredentials(provider);
+        var second = askForCredentials(provider);
+        first.thenRun(provider::close);
+        second.thenRun(provider::close);
+
+        runNext(lookups);
+
+        long succeeded = List.of(first, second).stream()
+                .filter(call -> !call.isCompletedExceptionally())
+                .count();
+        long failed = List.of(first, second).stream()
+                .filter(CompletableFuture::isCompletedExceptionally)
+                .count();
+        assertEquals(1, succeeded, "only the waiter that completed before close may receive credentials");
+        assertEquals(1, failed, "remaining waiters must fail once the provider closes");
+    }
+
+    private static CompletableFuture<? extends AwsCredentialsIdentity> askForCredentials(
+            AsyncCredentialsProvider provider) {
+        return provider.resolveIdentity(ResolveIdentityRequest.builder().build());
+    }
+
+    private static List<? extends CompletableFuture<? extends AwsCredentialsIdentity>> askForCredentials(
+            AsyncCredentialsProvider provider, int times) {
+        return IntStream.range(0, times).mapToObj(call -> askForCredentials(provider)).toList();
+    }
+
+    private static void runNext(Queue<Runnable> lookups) {
+        lookups.remove().run();
+    }
+
+    private static AwsCredentialsProvider failingOnce() {
+        var attempts = new AtomicInteger();
+        return () -> {
+            if (attempts.getAndIncrement() == 0) {
+                throw new IllegalStateException("STS is unavailable");
+            }
+            return CREDENTIALS;
+        };
     }
 
     private static void awaitQuietly(CountDownLatch release) {

@@ -95,3 +95,9 @@ print it, but the proxy's own configuration handling is outside this project.
 How a plugin JAR and its dependencies reach the proxy was still open when this was accepted. Loading third-party JARs
 from a `classpath-plugins` directory was Alpha in the 0.21.0 developer guide, and this had to be checked for the
 Kroxylicious version in use. [ADR 0011](0011-plugin-distribution-layout.md) settles it for 0.25.0.
+
+## Amendment 2026-12-29
+
+The object store contract includes time. Every operation takes the time the filter will wait. A store ends the call
+within it, reporting a timeout, and abandons the transfer
+([ADR 0012](0012-bound-restored-data-per-fetch.md)).

@@ -7,14 +7,19 @@
 
 package io.github.tm.claimcheck.store;
 
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 import io.kroxylicious.proxy.plugin.Plugin;
 
@@ -96,6 +101,7 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
         private final Queue<ObjectStoreException.Reason> nextGetFailures = new ConcurrentLinkedQueue<>();
         private final Queue<PendingOp<?>> pendingPuts = new ConcurrentLinkedQueue<>();
         private final Queue<PendingOp<?>> pendingGets = new ConcurrentLinkedQueue<>();
+        private final Queue<PendingOp<?>> slowOperations = new ConcurrentLinkedQueue<>();
 
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private final AtomicInteger putCount = new AtomicInteger(0);
@@ -105,12 +111,16 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
         private volatile ObjectStoreException.Reason globalGetFailure;
         private volatile boolean delayPuts;
         private volatile boolean delayGets;
+        private volatile Duration putLatency;
+        private final ConcurrentHashMap<ObjectId, Duration> getLatencies = new ConcurrentHashMap<>();
+        private final Queue<Duration> timeouts = new ConcurrentLinkedQueue<>();
 
         @Override
-        public CompletionStage<Void> put(StorageTarget target, String objectKey, byte[] value) {
+        public CompletionStage<Void> put(StorageTarget target, String objectKey, byte[] value, Duration timeout) {
             Objects.requireNonNull(target, "target");
             validateObjectKey(objectKey);
             Objects.requireNonNull(value, "value");
+            requirePositive(timeout);
 
             if (closed.get()) {
                 return CompletableFuture.failedStage(
@@ -118,9 +128,14 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
             }
 
             putCount.incrementAndGet();
+            timeouts.add(timeout);
             byte[] copy = value.clone();
             var id = new ObjectId(target.bucketName(), objectKey);
 
+            var latency = putLatency;
+            if (latency != null) {
+                return after(latency, timeout, () -> executePut(id, copy));
+            }
             if (delayPuts) {
                 var future = new CompletableFuture<Void>();
                 pendingPuts.add(new PendingOp<>(future, () -> executePut(id, copy)));
@@ -134,12 +149,13 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
         }
 
         @Override
-        public CompletionStage<byte[]> get(StorageTarget target, String objectKey, long maxBytes) {
+        public CompletionStage<byte[]> get(StorageTarget target, String objectKey, long maxBytes, Duration timeout) {
             Objects.requireNonNull(target, "target");
             validateObjectKey(objectKey);
             if (maxBytes < 0) {
                 throw new IllegalArgumentException("maxBytes must not be negative");
             }
+            requirePositive(timeout);
 
             if (closed.get()) {
                 return CompletableFuture.failedStage(
@@ -147,8 +163,13 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
             }
 
             getCount.incrementAndGet();
+            timeouts.add(timeout);
             var id = new ObjectId(target.bucketName(), objectKey);
 
+            var latency = getLatencies.get(id);
+            if (latency != null) {
+                return after(latency, timeout, () -> executeGet(id, maxBytes));
+            }
             if (delayGets) {
                 var future = new CompletableFuture<byte[]>();
                 pendingGets.add(new PendingOp<>(future, () -> executeGet(id, maxBytes)));
@@ -268,6 +289,14 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
             this.delayGets = delay;
         }
 
+        public void slowPuts(Duration latency) {
+            this.putLatency = Objects.requireNonNull(latency, "latency");
+        }
+
+        public void slowGet(String bucketName, String objectKey, Duration latency) {
+            getLatencies.put(new ObjectId(bucketName, objectKey), Objects.requireNonNull(latency, "latency"));
+        }
+
         public boolean completeNextPendingPut() {
             PendingOp<?> pending = pendingPuts.poll();
             if (pending == null) {
@@ -286,12 +315,27 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
             return true;
         }
 
+        public void timeOutPendingOperations() {
+            failPending(new ObjectStoreException(ObjectStoreException.Reason.TIMEOUT, "injected timeout"));
+        }
+
+        /**
+         * The timeout of every operation so far, in the order the operations started.
+         */
+        public List<Duration> timeouts() {
+            return new ArrayList<>(timeouts);
+        }
+
         public int pendingPutCount() {
             return pendingPuts.size();
         }
 
         public int pendingGetCount() {
             return pendingGets.size();
+        }
+
+        public int unfinishedSlowCount() {
+            return slowOperations.size();
         }
 
         public void clearFaults() {
@@ -304,6 +348,31 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
             nextPutFailures.clear();
             nextGetFailures.clear();
             corruptedReads.clear();
+            putLatency = null;
+            getLatencies.clear();
+        }
+
+        private <T> CompletionStage<T> after(Duration latency, Duration timeout, Supplier<T> action) {
+            var pending = new PendingOp<>(new CompletableFuture<T>(), action);
+            slowOperations.add(pending);
+            var forgottenOnceDone = pending.future.whenComplete((result, failure) -> slowOperations.remove(pending));
+            if (closed.get()) {
+                failPendingOperations();
+            }
+            if (latency.compareTo(timeout) > 0) {
+                var timedOut = new ObjectStoreException(ObjectStoreException.Reason.TIMEOUT, "slower than timeout");
+                CompletableFuture.delayedExecutor(timeout.toMillis(), TimeUnit.MILLISECONDS)
+                        .execute(() -> pending.fail(timedOut));
+            } else {
+                CompletableFuture.delayedExecutor(latency.toMillis(), TimeUnit.MILLISECONDS).execute(pending::run);
+            }
+            return forgottenOnceDone;
+        }
+
+        private static void requirePositive(Duration timeout) {
+            if (timeout == null || timeout.isNegative() || timeout.isZero()) {
+                throw new IllegalArgumentException("timeout must be positive");
+            }
         }
 
         private CompletionStage<Void> executePutNow(ObjectId id, byte[] copy) {
@@ -393,13 +462,20 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
         }
 
         private void failPendingOperations() {
-            var closedEx = new ObjectStoreException(ObjectStoreException.Reason.OTHER, "object store is closed");
-            PendingOp<?> pending;
-            while ((pending = pendingPuts.poll()) != null) {
-                pending.future.completeExceptionally(closedEx);
-            }
-            while ((pending = pendingGets.poll()) != null) {
-                pending.future.completeExceptionally(closedEx);
+            failPending(new ObjectStoreException(ObjectStoreException.Reason.OTHER, "object store is closed"));
+        }
+
+        private void failPending(ObjectStoreException failure) {
+            var waiting = new ArrayList<PendingOp<?>>();
+            moveAll(pendingPuts, waiting);
+            moveAll(pendingGets, waiting);
+            moveAll(slowOperations, waiting);
+            waiting.forEach(pending -> pending.fail(failure));
+        }
+
+        private static void moveAll(Queue<PendingOp<?>> source, List<PendingOp<?>> destination) {
+            for (var pending = source.poll(); pending != null; pending = source.poll()) {
+                destination.add(pending);
             }
         }
 
@@ -415,19 +491,26 @@ public final class InMemoryObjectStore implements ObjectStoreFactory<InMemoryObj
 
     private static final class PendingOp<T> {
         private final CompletableFuture<T> future;
-        private final java.util.function.Supplier<T> action;
+        private final Supplier<T> action;
 
-        private PendingOp(CompletableFuture<T> future, java.util.function.Supplier<T> action) {
+        private PendingOp(CompletableFuture<T> future, Supplier<T> action) {
             this.future = future;
             this.action = action;
         }
 
-        private void run() {
+        private synchronized void run() {
+            if (future.isDone()) {
+                return;
+            }
             try {
                 future.complete(action.get());
             } catch (Throwable t) {
                 future.completeExceptionally(t);
             }
+        }
+
+        private synchronized void fail(Throwable failure) {
+            future.completeExceptionally(failure);
         }
     }
 }

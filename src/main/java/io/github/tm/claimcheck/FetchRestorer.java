@@ -9,6 +9,7 @@ package io.github.tm.claimcheck;
 
 import java.nio.ByteBuffer;
 import java.security.MessageDigest;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -20,6 +21,7 @@ import java.util.SequencedMap;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 
 import org.slf4j.Logger;
@@ -57,6 +59,11 @@ import io.github.tm.claimcheck.spi.StorageTarget;
  * that cannot be restored fails its partition only when its batch is within the limits, so the batches
  * before a cut still reach the consumer. A partition cut without any restored batch is served first
  * in the next response on this connection, so none waits for good behind the others (ADR 0012).
+ *
+ * <p>The downloads of a response also share {@link ClaimCheckFilter#STORE_TIME_BUDGET}. When it
+ * runs out, each partition is cut before its first batch that was not restored in full. The
+ * response's first batch fails its partition instead if nothing comes before it, because a later
+ * response would give it no more time.
  */
 final class FetchRestorer {
 
@@ -70,6 +77,7 @@ final class FetchRestorer {
     private final long maxValueBytes;
     private final FetchLimits fetchLimits;
     private final FilterDispatchExecutor dispatchExecutor;
+    private final LongSupplier nanoTime;
     private final WaitingTurns<PartitionId> waitingPartitions = new WaitingTurns<>(MAX_ABSENT_WAITING_PARTITIONS);
 
     FetchRestorer(
@@ -78,7 +86,8 @@ final class FetchRestorer {
             EnvelopeCodec envelopeCodec,
             long maxValueBytes,
             FetchLimits fetchLimits,
-            FilterDispatchExecutor dispatchExecutor
+            FilterDispatchExecutor dispatchExecutor,
+            LongSupplier nanoTime
     ) {
         this.resolver = resolver;
         this.objectStore = objectStore;
@@ -86,6 +95,7 @@ final class FetchRestorer {
         this.maxValueBytes = maxValueBytes;
         this.fetchLimits = fetchLimits;
         this.dispatchExecutor = dispatchExecutor;
+        this.nanoTime = nanoTime;
     }
 
     CompletionStage<ResponseFilterResult> restore(
@@ -93,6 +103,7 @@ final class FetchRestorer {
             FetchResponseData response,
             FilterContext context
     ) {
+        var deadline = Deadline.after(ClaimCheckFilter.STORE_TIME_BUDGET, nanoTime);
         if (!waitingPartitions.isEmpty()) {
             waitingPartitions.noteResponse(partitionIds(response));
         }
@@ -101,8 +112,8 @@ final class FetchRestorer {
             return context.forwardResponse(header, response);
         }
         var plans = waitingPartitions.longestWaitingFirst(scanned, PartitionPlan::id);
-        return lookUpTopicNames(plans, context)
-                .thenCompose(ignored -> download(header, response, plans, admit(plans), context));
+        return lookUpTopicNames(plans, deadline, context)
+                .thenCompose(ignored -> download(header, response, plans, admit(plans), deadline, context));
     }
 
     private List<PartitionPlan> scanResponse(FetchResponseData response) {
@@ -160,12 +171,13 @@ final class FetchRestorer {
      * Looks up, in one call, the names of the partitions that would download if every partition
      * before them succeeds.
      */
-    private CompletionStage<Void> lookUpTopicNames(List<PartitionPlan> plans, FilterContext context) {
+    private CompletionStage<Void> lookUpTopicNames(
+            List<PartitionPlan> plans, Deadline deadline, FilterContext context) {
         var topicIds = topicIdsThatWouldDownload(plans);
         if (topicIds.isEmpty()) {
             return CompletableFuture.completedStage(null);
         }
-        return context.topicNames(topicIds)
+        return TopicNameLookup.within(deadline, topicIds, context, dispatchExecutor)
                 .thenAccept(topicNames -> resolveTopicNames(plans, topicIds, topicNames));
     }
 
@@ -206,14 +218,9 @@ final class FetchRestorer {
         for (var plan : plans) {
             var allowanceWithPlan = new FetchAllowance(allowance);
             var planTasks = admitBatches(plan, allowanceWithPlan);
-            if (plan.isFailed()) {
-                waitingPartitions.stopWaiting(plan.id());
-            } else if (planTasks.isEmpty()) {
-                waitingPartitions.startWaiting(plan.id());
-            } else {
+            if (!planTasks.isEmpty()) {
                 allowance = allowanceWithPlan;
                 tasks.addAll(planTasks);
-                waitingPartitions.stopWaiting(plan.id());
             }
         }
         return tasks;
@@ -224,17 +231,51 @@ final class FetchRestorer {
             FetchResponseData response,
             List<PartitionPlan> plans,
             List<DownloadTask> tasks,
+            Deadline deadline,
             FilterContext context
     ) {
         if (tasks.isEmpty()) {
-            applyPlans(plans, context);
+            plans.forEach(PartitionPlan::cutBeforeFirstUnrestoredBatch);
+            takeTurnsAndApply(plans, context);
             return context.forwardResponse(header, response);
         }
-        return ClaimCheckSupport.runSequentially(tasks, this::downloadOne)
+        return BoundedRun.over(tasks, ClaimCheckFilter.MAX_CONCURRENT_STORE_CALLS,
+                        task -> downloadOne(task, deadline))
                 .thenApply(ignored -> {
-                    applyPlans(plans, context);
+                    reportDownloadsThatRanOutOfTime(tasks);
+                    plans.forEach(PartitionPlan::cutBeforeFirstUnrestoredBatch);
+                    failAFirstBatchThatRanOutOfTime(tasks.getFirst().plan);
+                    takeTurnsAndApply(plans, context);
                     return context.responseFilterResultBuilder().forward(header, response).build();
                 });
+    }
+
+    private static void reportDownloadsThatRanOutOfTime(List<DownloadTask> tasks) {
+        long leftOut = tasks.stream().filter(DownloadTask::isLeftOut).count();
+        if (leftOut > 0) {
+            LOGGER.warn("Fetch response ran out of time downloads={} notRestored={}", tasks.size(), leftOut);
+        }
+    }
+
+    private void failAFirstBatchThatRanOutOfTime(PartitionPlan first) {
+        if (!first.isFailed() && first.keptRecords().sizeInBytes() == 0) {
+            first.fail(Errors.UNKNOWN_SERVER_ERROR);
+            LOGGER.warn("First batch of a fetch response was not restored in time topic={} partition={}",
+                    first.resolvedTopic, first.partitionIndex());
+        }
+    }
+
+    private void takeTurnsAndApply(List<PartitionPlan> plans, FilterContext context) {
+        plans.forEach(this::takeTurn);
+        applyPlans(plans, context);
+    }
+
+    private void takeTurn(PartitionPlan plan) {
+        if (plan.isFailed() || plan.restoresItsFirstBatch()) {
+            waitingPartitions.stopWaiting(plan.id());
+        } else {
+            waitingPartitions.startWaiting(plan.id());
+        }
     }
 
     /**
@@ -244,10 +285,8 @@ final class FetchRestorer {
     private List<DownloadTask> admitBatches(PartitionPlan plan, FetchAllowance allowance) {
         var admitted = batchesWithin(plan, allowance);
         if (admitted.isEmpty() || plan.awaitsTopicName && admitted.getLast().defect == null) {
-            plan.cutAfter(0);
             return List.of();
         }
-        plan.cutAfter(admitted.size());
         var defect = admitted.getLast().defect;
         if (defect != null) {
             failOn(plan, defect);
@@ -332,25 +371,32 @@ final class FetchRestorer {
         };
     }
 
-    private CompletionStage<Boolean> downloadOne(DownloadTask task) {
-        if (task.plan.isFailed()) {
+    private CompletionStage<Boolean> downloadOne(DownloadTask task, Deadline deadline) {
+        if (task.plan.isFailed() || deadline.hasPassed()) {
             return CompletableFuture.completedStage(true);
         }
+        var timeLeft = deadline.timeLeft();
         return ClaimCheckSupport.safeAsync(
-                () -> downloadWithinDeclaredSize(task),
+                () -> downloadWithinDeclaredSize(task, timeLeft),
                 dispatchExecutor
         ).handle((bytes, throwable) -> {
-            if (throwable != null) {
-                recordDownloadFailure(task, throwable);
-            } else {
+            if (throwable == null) {
                 recordDownloadedBytes(task, bytes);
+            } else if (!ranOutOfTime(throwable, deadline)) {
+                recordDownloadFailure(task, throwable);
             }
             return true;
         });
     }
 
-    private CompletionStage<byte[]> downloadWithinDeclaredSize(DownloadTask task) {
-        return objectStore.get(task.target, task.objectKey, task.envelope.originalSize());
+    private static boolean ranOutOfTime(Throwable throwable, Deadline deadline) {
+        return deadline.hasPassed()
+                && ClaimCheckSupport.unwrap(throwable) instanceof ObjectStoreException storeException
+                && storeException.reason() == ObjectStoreException.Reason.TIMEOUT;
+    }
+
+    private CompletionStage<byte[]> downloadWithinDeclaredSize(DownloadTask task, Duration timeout) {
+        return objectStore.get(task.target, task.objectKey, task.envelope.originalSize(), timeout);
     }
 
     private void recordDownloadFailure(DownloadTask task, Throwable throwable) {
@@ -384,7 +430,7 @@ final class FetchRestorer {
                 plan.partitionData.setRecords(MemoryRecords.EMPTY);
             } else if (!plan.restoredValues.isEmpty()) {
                 var kept = plan.keptRecords();
-                long estimatedBytes = (long) kept.sizeInBytes() + plan.restoredBytesTotal;
+                long estimatedBytes = kept.sizeInBytes() + plan.restoredBytes();
                 var rewritten = RecordValueRewriter.replaceValues(
                         kept, plan.restoredValues, estimatedBytes, context);
                 plan.partitionData.setRecords(rewritten);
@@ -461,6 +507,9 @@ final class FetchRestorer {
             StorageTarget target,
             String objectKey
     ) {
+        boolean isLeftOut() {
+            return !plan.isFailed() && !plan.restoredValues.containsKey(recordIndex);
+        }
     }
 
     private record PartitionId(String topic, Uuid topicId, int partition) {
@@ -475,7 +524,6 @@ final class FetchRestorer {
         String resolvedTopic;
         boolean awaitsTopicName;
         Errors error;
-        long restoredBytesTotal;
         Long cutOffset;
         PlannedBatch latestBatch;
 
@@ -506,11 +554,30 @@ final class FetchRestorer {
             return latestBatch != null && latestBatch.defect != null && latestBatch.lastOffset != batchOffset;
         }
 
-        void cutAfter(int takenBatches) {
-            batches.values().stream()
-                    .skip(takenBatches)
-                    .findFirst()
-                    .ifPresent(batch -> cutOffset = batch.lastOffset);
+        void cutBeforeFirstUnrestoredBatch() {
+            var leftOut = batches.values().stream()
+                    .dropWhile(this::isRestored)
+                    .toList();
+            if (leftOut.isEmpty()) {
+                return;
+            }
+            cutOffset = leftOut.getFirst().lastOffset;
+            leftOut.forEach(this::discardRestoredValues);
+        }
+
+        private void discardRestoredValues(PlannedBatch batch) {
+            batch.envelopes.forEach(ref -> restoredValues.remove(ref.recordIndex()));
+        }
+
+        boolean restoresItsFirstBatch() {
+            return isRestored(batches.firstEntry().getValue());
+        }
+
+        private boolean isRestored(PlannedBatch batch) {
+            var restored = batch.envelopes.stream()
+                    .filter(ref -> restoredValues.containsKey(ref.recordIndex()))
+                    .count();
+            return restored == batch.envelopeCount;
         }
 
         PartitionId id() {
@@ -546,12 +613,19 @@ final class FetchRestorer {
         }
 
         void fail(Errors error) {
-            this.error = error;
+            if (this.error != Errors.CORRUPT_MESSAGE) {
+                this.error = error;
+            }
         }
 
         void addRestoredValue(int recordIndex, byte[] bytes) {
             restoredValues.put(recordIndex, bytes);
-            restoredBytesTotal += bytes.length;
+        }
+
+        long restoredBytes() {
+            return restoredValues.values().stream()
+                    .mapToLong(value -> value.length)
+                    .sum();
         }
     }
 }

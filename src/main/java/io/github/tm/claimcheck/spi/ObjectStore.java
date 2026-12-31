@@ -7,6 +7,7 @@
 
 package io.github.tm.claimcheck.spi;
 
+import java.time.Duration;
 import java.util.concurrent.CompletionStage;
 
 /**
@@ -15,14 +16,21 @@ import java.util.concurrent.CompletionStage;
  * <p>Implementations must never block the calling thread and must fail returned stages with
  * {@link ObjectStoreException} carrying an {@link ObjectStoreException.Reason}. The store
  * intentionally provides no delete operation (ADR 0005).
+ *
+ * <p>Every operation takes the time its caller will wait. The returned stage must complete by then,
+ * failing with {@link ObjectStoreException.Reason#TIMEOUT} if the operation has not finished, and
+ * the store must abandon the transfer rather than let it run on (ADR 0012).
  */
 public interface ObjectStore extends AutoCloseable {
 
     /**
      * Uploads {@code value} under {@code objectKey} in {@code target} without blocking the caller.
      * Repeated uploads for the same target and key overwrite the object in place.
+     *
+     * @param timeout how long the caller waits; with none left, the stage fails with
+     *     {@link ObjectStoreException.Reason#TIMEOUT}
      */
-    CompletionStage<Void> put(StorageTarget target, String objectKey, byte[] value);
+    CompletionStage<Void> put(StorageTarget target, String objectKey, byte[] value, Duration timeout);
 
     /**
      * Downloads the bytes stored under {@code objectKey} in {@code target} without blocking the caller.
@@ -35,8 +43,10 @@ public interface ObjectStore extends AutoCloseable {
      * {@link ObjectStoreException.Reason#OTHER} rather than returning a truncated payload.
      *
      * @param maxBytes maximum number of bytes to accept, never negative
+     * @param timeout how long the caller waits; with none left, the stage fails with
+     *     {@link ObjectStoreException.Reason#TIMEOUT}
      */
-    CompletionStage<byte[]> get(StorageTarget target, String objectKey, long maxBytes);
+    CompletionStage<byte[]> get(StorageTarget target, String objectKey, long maxBytes, Duration timeout);
 
     /**
      * Releases any clients, executors, and credentials providers owned by this store.
