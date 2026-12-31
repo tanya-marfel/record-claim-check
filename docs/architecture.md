@@ -75,14 +75,17 @@ Every produce failure in these steps rejects the whole request: partitions witho
 ### Fetch Path
 
 1. Inspect each non-control record value with a zero-copy `KRC1` magic prefix check followed by `EnvelopeCodec.decode`.
-   Values that do not begin with `KRC1` pass through unchanged.
+   Values that do not begin with `KRC1` pass through unchanged. This pass keeps only the envelope count and declared size
+   of each batch, and inspects a partition no further than the first batch with a defect, or the first batch that would
+   not fit even if the partition had the whole allowance of step 5.
 2. Malformed envelopes or envelopes whose declared `originalSize > maxValueBytes` fail the affected partition with
    `CORRUPT_MESSAGE` before calling `ObjectStore.get`, if their batch is within the fetch limits (step 5).
 3. When Fetch v13+ provides a `topicId` without a topic name, resolve names asynchronously via
    `FilterContext.topicNames(...)` (one call per response, for the partitions that would download if every partition
    before them succeeded; a failed lookup fails the partition with `UNKNOWN_SERVER_ERROR` once a batch of it is within
    the fetch limits, and a malformed or oversized envelope within them takes precedence).
-4. Resolve `(topic, storageId)` via `StorageResolver.resolveForFetch(topic, storageId)` (both `active` and `readOnly`
+4. Decode the envelopes of the admitted batches (step 5) again, so that references exist only for those, and resolve
+   `(topic, storageId)` via `StorageResolver.resolveForFetch(topic, storageId)` (both `active` and `readOnly`
    mappings qualify):
     - `UnknownStorageId` -> partition error `UNKNOWN_SERVER_ERROR` (transient retry on Java consumer).
     - `TopicNotCovered` -> partition error `CORRUPT_MESSAGE` (prevents cross-topic reference
@@ -250,7 +253,9 @@ filter carries on only once every call it started has ended.
 
 One fetch response restores a limited amount ([ADR 0012](adr/0012-bound-restored-data-per-fetch.md)). `FetchRestorer`
 keeps, for its connection, the partitions that are waiting for a turn in `WaitingTurns`, which remembers a limited number
-of absent ones. Nothing limits the total across connections.
+of absent ones. Until the batches are admitted, it keeps one count and declared size for each batch it inspected, at
+most `maxFetchRestoredRecords` + 1 batches in a partition, and it keeps envelope references only for admitted batches.
+Nothing limits the total across connections.
 
 ## Metrics
 

@@ -7,6 +7,7 @@
 
 package io.github.tm.claimcheck;
 
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -19,6 +20,7 @@ import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -100,6 +102,7 @@ class ClaimCheckFilterTest {
             FetchLimits.DEFAULT_MAX_RESTORED_BYTES, FetchLimits.DEFAULT_MAX_RESTORED_RECORDS);
     private static final byte[] LARGE_VALUE = "M".repeat(200).getBytes(StandardCharsets.UTF_8);
     private static final int SMALLEST_REWRITE_BUFFER = 1024;
+    private static final int PENDING_FETCH_RECORD_LIMIT = 20;
     private static final String ORDERS_TOPIC = "orders.large";
     private static final String PAYMENTS_TOPIC = "payments.large";
     private static final String UNMAPPED_TOPIC = "small.events";
@@ -670,6 +673,44 @@ class ClaimCheckFilterTest {
 
         assertServed(firstFetchedPartition(cut), List.of(0L));
         assertEndsWithAControlBatch(3, firstFetchedPartition(whole));
+    }
+
+    @ParameterizedTest(name = "{0} envelopes in batches of {1}")
+    @CsvSource({ "20, 1", "2000, 1", "20, 10", "2000, 10" })
+    void aPendingResponseKeepsNoReferencesToTheEnvelopesBeyondTheCut(int envelopes, int envelopesPerBatch) {
+        var tracking = trackTheDecodedEnvelopes();
+
+        var pending = fetchWithDownloadsPending(
+                tracking, fetchResponse(ORDERS_TOPIC, batchesOf(envelopes, envelopesPerBatch, storedEnvelope())));
+
+        assertEquals(PENDING_FETCH_RECORD_LIMIT, tracking.envelopesStillReferenced());
+        assertFalse(pending.toCompletableFuture().isDone());
+    }
+
+    @Test
+    void aPartitionThatFailsResolutionKeepsNoReferencesWhileTheOthersDownload() {
+        var unknownStorage = unrestorableEnvelope(Unrestorable.UNKNOWN_STORAGE_ID, LARGE_VALUE);
+        var fetch = fetchResponse(ORDERS_TOPIC, batchesOf(20, 1, unknownStorage));
+        addPartition(fetch, batchesOf(20, 1, storedEnvelope()));
+        var tracking = trackTheDecodedEnvelopes();
+
+        var pending = fetchWithDownloadsPending(tracking, fetch);
+
+        assertEquals(PENDING_FETCH_RECORD_LIMIT, tracking.envelopesStillReferenced());
+        assertFalse(pending.toCompletableFuture().isDone());
+    }
+
+    @ParameterizedTest(name = "{0} envelopes in the partition")
+    @ValueSource(ints = { 100, 2000 })
+    void readsNoFurtherInAPartitionThanTheFirstBatchThatCannotFit(int envelopes) {
+        var tracking = trackTheDecodedEnvelopes();
+
+        fetchWithDownloadsPending(
+                tracking, fetchResponse(ORDERS_TOPIC, batchesOf(envelopes, 1, storedEnvelope())));
+
+        var scannedToTheCut = PENDING_FETCH_RECORD_LIMIT + 1;
+        var decodedAgainForDownload = PENDING_FETCH_RECORD_LIMIT;
+        assertEquals(scannedToTheCut + decodedAgainForDownload, tracking.decodedEnvelopes());
     }
 
     @Test
@@ -1768,6 +1809,60 @@ class ClaimCheckFilterTest {
         return new ClaimCheckFilter(
                 customResolver, customStore, codec, DEFAULT_THRESHOLD, MAX_VALUE_BYTES, limits, sameThreadDispatch(),
                 System::nanoTime, metrics);
+    }
+
+    private ReferenceTrackingCodec trackTheDecodedEnvelopes() {
+        return new ReferenceTrackingCodec();
+    }
+
+    private CompletionStage<ResponseFilterResult> fetchWithDownloadsPending(
+            EnvelopeCodec envelopeCodec, FetchResponseData fetch) {
+        store.delayGets(true);
+        var limited = new ClaimCheckFilter(
+                resolver, store, envelopeCodec, DEFAULT_THRESHOLD, MAX_VALUE_BYTES,
+                new FetchLimits(FetchLimits.DEFAULT_MAX_RESTORED_BYTES, PENDING_FETCH_RECORD_LIMIT),
+                sameThreadDispatch(),
+                System::nanoTime, metrics);
+        return startFetch(limited, fetch);
+    }
+
+    private static MemoryRecords batchesOf(int envelopes, int envelopesPerBatch, byte[] envelope) {
+        var values = new byte[envelopesPerBatch][];
+        Arrays.fill(values, envelope);
+        var batches = new byte[envelopes / envelopesPerBatch][][];
+        Arrays.fill(batches, values);
+        return recordBatches(CompressionType.NONE, batches);
+    }
+
+    private static final class ReferenceTrackingCodec extends EnvelopeCodec {
+
+        private static final int MAX_COLLECTION_ATTEMPTS = 100;
+
+        private final List<WeakReference<ClaimCheckEnvelope>> decoded = new ArrayList<>();
+
+        @Override
+        public Optional<ClaimCheckEnvelope> decodeBuffer(ByteBuffer value) {
+            var envelope = super.decodeBuffer(value);
+            envelope.ifPresent(found -> decoded.add(new WeakReference<>(found)));
+            return envelope;
+        }
+
+        int decodedEnvelopes() {
+            return decoded.size();
+        }
+
+        long envelopesStillReferenced() {
+            awaitACollection();
+            return decoded.stream().filter(reference -> reference.get() != null).count();
+        }
+
+        private static void awaitACollection() {
+            var canary = new WeakReference<>(new Object());
+            for (int attempt = 0; attempt < MAX_COLLECTION_ATTEMPTS && canary.get() != null; attempt++) {
+                System.gc();
+            }
+            assertNull(canary.get(), "no garbage collection ran, so references cannot be counted");
+        }
     }
 
     private ClaimCheckFilter filterLimitedTo(long maxBytes, int maxRecords) {

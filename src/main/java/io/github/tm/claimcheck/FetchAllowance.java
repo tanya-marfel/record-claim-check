@@ -30,11 +30,15 @@ final class FetchAllowance {
         this.takenRecords = other.takenRecords;
     }
 
-    boolean tryTake(long batchBytes, int batchRecords) {
+    boolean allows(long batchBytes, int batchRecords) {
         boolean firstBatch = takenRecords == 0;
         boolean fits = takenBytes + batchBytes <= limits.maxRestoredBytes()
                 && takenRecords + batchRecords <= limits.maxRestoredRecords();
-        if (!firstBatch && !fits) {
+        return firstBatch || fits;
+    }
+
+    boolean tryTake(long batchBytes, int batchRecords) {
+        if (!allows(batchBytes, batchRecords)) {
             return false;
         }
         takenBytes += batchBytes;
