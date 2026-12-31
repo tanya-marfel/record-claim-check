@@ -16,6 +16,7 @@ dependencies {
     compileOnly(libs.kafka.clients)
     implementation(libs.kroxylicious.kafka.message.tools)
     compileOnly(libs.jackson.dataformat.yaml)
+    compileOnly(libs.micrometer.core)
 
     implementation(platform(libs.awssdk.bom))
     implementation(libs.awssdk.s3)
@@ -29,6 +30,7 @@ dependencies {
     testRuntimeOnly(libs.kroxylicious.runtime)
     testRuntimeOnly(libs.kafka.broker)
     testImplementation(libs.junit.jupiter)
+    testImplementation(libs.micrometer.core)
     testRuntimeOnly(libs.junit.platform.launcher)
 }
 

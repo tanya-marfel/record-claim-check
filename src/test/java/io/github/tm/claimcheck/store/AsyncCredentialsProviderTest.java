@@ -30,6 +30,8 @@ import software.amazon.awssdk.identity.spi.AwsCredentialsIdentity;
 import software.amazon.awssdk.identity.spi.ResolveIdentityRequest;
 import software.amazon.awssdk.utils.SdkAutoCloseable;
 
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+
 import io.github.tm.claimcheck.spi.ObjectStoreException;
 import io.github.tm.claimcheck.spi.ObjectStoreException.Reason;
 
@@ -47,6 +49,9 @@ class AsyncCredentialsProviderTest {
     private static final AwsBasicCredentials CREDENTIALS =
             AwsBasicCredentials.create("test-access-key", "test-secret-key");
 
+    private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    private final CredentialLookupMetrics metrics = new CredentialLookupMetrics(registry);
+
     @Test
     void resolvesOnTheExecutorRatherThanTheCallingThread() throws Exception {
         var executor = Executors.newSingleThreadExecutor();
@@ -57,7 +62,7 @@ class AsyncCredentialsProviderTest {
                         resolvingThread.set(Thread.currentThread());
                         return CREDENTIALS;
                     },
-                    executor);
+                    executor, metrics);
 
             var identity = provider.resolveIdentity(ResolveIdentityRequest.builder().build()).join();
 
@@ -74,7 +79,7 @@ class AsyncCredentialsProviderTest {
         Executor saturated = command -> {
             throw new RejectedExecutionException("resolver queue is full");
         };
-        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, saturated);
+        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, saturated, metrics);
 
         var failure = assertThrows(CompletionException.class,
                 () -> provider.resolveIdentity(ResolveIdentityRequest.builder().build()).join());
@@ -89,7 +94,7 @@ class AsyncCredentialsProviderTest {
         Executor saturated = command -> {
             throw new RejectedExecutionException("resolver queue is full");
         };
-        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, saturated);
+        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, saturated, metrics);
 
         var stage = provider.resolveIdentity(ResolveIdentityRequest.builder().build());
 
@@ -99,7 +104,7 @@ class AsyncCredentialsProviderTest {
 
     @Test
     void reportsTheAwsCredentialsIdentityType() {
-        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, Runnable::run);
+        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, Runnable::run, metrics);
 
         assertEquals(AwsCredentialsIdentity.class, provider.identityType());
     }
@@ -107,7 +112,7 @@ class AsyncCredentialsProviderTest {
     @Test
     void closeReleasesACloseableDelegateOnlyOnce() {
         var delegate = new CloseableProvider();
-        var provider = new AsyncCredentialsProvider(delegate, Runnable::run);
+        var provider = new AsyncCredentialsProvider(delegate, Runnable::run, metrics);
 
         assertFalse(delegate.closed);
         provider.close();
@@ -117,7 +122,7 @@ class AsyncCredentialsProviderTest {
 
     @Test
     void closeToleratesADelegateThatIsNotCloseable() {
-        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, Runnable::run);
+        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, Runnable::run, metrics);
 
         provider.close();
     }
@@ -133,7 +138,7 @@ class AsyncCredentialsProviderTest {
                 awaitQuietly(release);
             });
             assertTrue(occupied.await(WAIT_SECONDS, TimeUnit.SECONDS), "the resolver thread was never occupied");
-            var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, executor);
+            var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, executor, metrics);
             var queued = provider.resolveIdentity(ResolveIdentityRequest.builder().build());
             assertFalse(queued.isDone(), "the resolution is queued behind the occupied thread");
 
@@ -162,7 +167,7 @@ class AsyncCredentialsProviderTest {
                         resolves.incrementAndGet();
                         return CREDENTIALS;
                     },
-                    executor);
+                    executor, metrics);
             provider.close();
 
             var refused = provider.resolveIdentity(ResolveIdentityRequest.builder().build());
@@ -178,7 +183,7 @@ class AsyncCredentialsProviderTest {
     @Test
     void callsMadeWhileALookupIsUnderWayShareIt() {
         var lookups = new ArrayDeque<Runnable>();
-        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, lookups::add);
+        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, lookups::add, metrics);
 
         var calls = askForCredentials(provider, 8);
 
@@ -190,7 +195,7 @@ class AsyncCredentialsProviderTest {
     @Test
     void aCallMadeAfterALookupFailedStartsANewOne() {
         var lookups = new ArrayDeque<Runnable>();
-        var provider = new AsyncCredentialsProvider(failingOnce(), lookups::add);
+        var provider = new AsyncCredentialsProvider(failingOnce(), lookups::add, metrics);
         var failed = askForCredentials(provider);
         runNext(lookups);
         assertTrue(failed.isCompletedExceptionally(), "the first lookup fails");
@@ -204,7 +209,7 @@ class AsyncCredentialsProviderTest {
     @Test
     void aCallerThatGivesUpDoesNotFailTheOthersSharingItsLookup() {
         var lookups = new ArrayDeque<Runnable>();
-        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, lookups::add);
+        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, lookups::add, metrics);
         var impatient = askForCredentials(provider);
         var patient = askForCredentials(provider);
 
@@ -217,7 +222,7 @@ class AsyncCredentialsProviderTest {
     @Test
     void closingFailsEveryCallSharingALookup() {
         var lookups = new ArrayDeque<Runnable>();
-        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, lookups::add);
+        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, lookups::add, metrics);
         var calls = askForCredentials(provider, 3);
 
         provider.close();
@@ -234,7 +239,7 @@ class AsyncCredentialsProviderTest {
                     resolves.incrementAndGet();
                     return CREDENTIALS;
                 },
-                lookups::add);
+                lookups::add, metrics);
         var call = askForCredentials(provider);
 
         provider.close();
@@ -247,7 +252,7 @@ class AsyncCredentialsProviderTest {
     @Test
     void rejectsExcessCallersWhenTooManyShareALookup() {
         var lookups = new ArrayDeque<Runnable>();
-        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, lookups::add, 2);
+        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, lookups::add, 2, metrics);
 
         var admitted = askForCredentials(provider, 2);
         var rejected = askForCredentials(provider);
@@ -263,7 +268,7 @@ class AsyncCredentialsProviderTest {
     @Test
     void aCancelledCallerReleasesItsSlotForAnotherWaiter() {
         var lookups = new ArrayDeque<Runnable>();
-        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, lookups::add, 2);
+        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, lookups::add, 2, metrics);
         var first = askForCredentials(provider);
         var second = askForCredentials(provider);
 
@@ -279,7 +284,7 @@ class AsyncCredentialsProviderTest {
     @Test
     void closingWhileDeliveringCredentialsFailsRemainingWaiters() {
         var lookups = new ArrayDeque<Runnable>();
-        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, lookups::add);
+        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, lookups::add, metrics);
         var first = askForCredentials(provider);
         var second = askForCredentials(provider);
         first.thenRun(provider::close);
@@ -295,6 +300,73 @@ class AsyncCredentialsProviderTest {
                 .count();
         assertEquals(1, succeeded, "only the waiter that completed before close may receive credentials");
         assertEquals(1, failed, "remaining waiters must fail once the provider closes");
+    }
+
+    @Test
+    void showsBothRejectionCountsBeforeAnyLookupIsRejected() {
+        assertRejectionsCounted(0, 0);
+    }
+
+    @Test
+    void countsEachCallerRejectedAtTheWaiterLimit() {
+        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, new ArrayDeque<Runnable>()::add, 2, metrics);
+
+        askForCredentials(provider, 4);
+
+        assertRejectionsCounted(2, 0);
+    }
+
+    @Test
+    void countsALookupRejectedByAFullQueue() {
+        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, saturatedExecutor(), metrics);
+
+        askForCredentials(provider);
+
+        assertRejectionsCounted(0, 1);
+    }
+
+    @Test
+    void doesNotCountALookupRefusedByAClosedProviderAsRejected() {
+        var provider = new AsyncCredentialsProvider(() -> CREDENTIALS, Runnable::run, metrics);
+        provider.close();
+
+        askForCredentials(provider);
+
+        assertRejectionsCounted(0, 0);
+    }
+
+    @Test
+    void doesNotCountASubmissionRefusedWhileTheProviderClosesAsAFullQueue() {
+        var provider = providerClosedWhileItSubmitsItsLookup();
+
+        askForCredentials(provider);
+
+        assertRejectionsCounted(0, 0);
+    }
+
+    private AsyncCredentialsProvider providerClosedWhileItSubmitsItsLookup() {
+        var provider = new AtomicReference<AsyncCredentialsProvider>();
+        Executor shutDownByTheClose = command -> {
+            provider.get().close();
+            throw new RejectedExecutionException("resolver is shut down");
+        };
+        provider.set(new AsyncCredentialsProvider(() -> CREDENTIALS, shutDownByTheClose, metrics));
+        return provider.get();
+    }
+
+    private void assertRejectionsCounted(int atWaiterLimit, int byFullQueue) {
+        assertEquals(atWaiterLimit, rejections("waiter_limit"));
+        assertEquals(byFullQueue, rejections("queue_full"));
+    }
+
+    private double rejections(String cause) {
+        return registry.get("claim_check_credential_lookups_rejected").tag("cause", cause).counter().count();
+    }
+
+    private static Executor saturatedExecutor() {
+        return command -> {
+            throw new RejectedExecutionException("resolver queue is full");
+        };
     }
 
     private static CompletableFuture<? extends AwsCredentialsIdentity> askForCredentials(

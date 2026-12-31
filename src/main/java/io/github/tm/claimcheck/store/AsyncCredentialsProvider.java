@@ -61,22 +61,26 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
     private final AwsCredentialsProvider delegate;
     private final Executor executor;
     private final int maxWaiters;
+    private final CredentialLookupMetrics metrics;
     private final AtomicReference<PendingResolution> underWay = new AtomicReference<>();
     private final Set<PendingResolution> outstanding = ConcurrentHashMap.newKeySet();
 
     private volatile boolean closed;
 
-    AsyncCredentialsProvider(AwsCredentialsProvider delegate, Executor executor) {
-        this(delegate, executor, DEFAULT_MAX_WAITERS);
+    AsyncCredentialsProvider(
+            AwsCredentialsProvider delegate, Executor executor, CredentialLookupMetrics metrics) {
+        this(delegate, executor, DEFAULT_MAX_WAITERS, metrics);
     }
 
-    AsyncCredentialsProvider(AwsCredentialsProvider delegate, Executor executor, int maxWaiters) {
+    AsyncCredentialsProvider(
+            AwsCredentialsProvider delegate, Executor executor, int maxWaiters, CredentialLookupMetrics metrics) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.executor = Objects.requireNonNull(executor, "executor");
         if (maxWaiters < 1) {
             throw new IllegalArgumentException("maxWaiters must be at least 1");
         }
         this.maxWaiters = maxWaiters;
+        this.metrics = Objects.requireNonNull(metrics, "metrics");
     }
 
     @Override
@@ -118,10 +122,17 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
         try {
             executor.execute(() -> runLookup(pending));
         } catch (RejectedExecutionException e) {
+            countFullQueueUnlessClosing();
             settle(pending, null, resolverQueueFull());
         }
         if (closed) {
             abandon(pending);
+        }
+    }
+
+    private void countFullQueueUnlessClosing() {
+        if (!closed) {
+            metrics.rejectedByFullQueue();
         }
     }
 
@@ -231,6 +242,7 @@ final class AsyncCredentialsProvider implements IdentityProvider<AwsCredentialsI
             }
             int previous = activeWaiters.getAndUpdate(count -> count < maxWaiters ? count + 1 : count);
             if (previous >= maxWaiters) {
+                metrics.rejectedAtWaiterLimit();
                 return tooManyWaiters();
             }
             var waiter = new CompletableFuture<AwsCredentialsIdentity>();

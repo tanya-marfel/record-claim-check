@@ -104,5 +104,12 @@ Not verified:
   proxy's classpath directly.
 
 The 0.25.0 Proxy Guide describes registering Micrometer metrics on the global registry
-([Using Micrometer with filters](https://kroxylicious.io/documentation/0.25.0/html/kroxylicious-proxy/)). This decision
-does not use it, and that text has not been verified against the API.
+([Using Micrometer with filters](https://kroxylicious.io/documentation/0.25.0/html/kroxylicious-proxy/)).
+
+## Amendment 2026-12-31
+
+The plugin now publishes [metrics](../filter.md#metrics) that way. `micrometer-core` is a library the proxy supplies, so
+it is declared `compileOnly` at the version in the proxy's graph, 1.17.1, and is not bundled. The proxy adds its
+Prometheus registry to Micrometer's global registry at startup, and `ClaimCheckFilterIntegrationTest` checks that the
+filter's series are served from the proxy's `/metrics` endpoint. `PluginDistributionTest` fails if a bundled JAR holds a
+Micrometer class.

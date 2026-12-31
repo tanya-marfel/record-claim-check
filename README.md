@@ -13,6 +13,7 @@ The filter is implemented and tested. Production use needs the review and measur
 | Filter | Offload on produce and restore on fetch, with size and SHA-256 verification and fail-closed errors |
 | Storage | Per-topic storage mappings from a reloadable YAML file, and a non-blocking S3 store that assumes each mapping's role |
 | Plugins | `MappingSource` and `ObjectStore` interfaces for other implementations |
+| Metrics | On the proxy's `/metrics`: `claim_check_produce_requests_failed_total`, `claim_check_fetch_partitions_failed_total`, `claim_check_fetch_partitions_cut_total`, `claim_check_fetch_downloads_timed_out_total`, `claim_check_store_call_duration_seconds`, and `claim_check_credential_lookups_rejected_total` ([reference](docs/filter.md#metrics)) |
 | Packaging | A plugin zip, a proxy image, and a local kind environment |
 | Tests | Unit tests, an in-VM Kafka broker, a LocalStack container, a check of the proxy image, and end-to-end scenarios in kind |
 
@@ -26,7 +27,7 @@ Before production traffic:
 
 Not done yet:
 
-- A bound on in-flight work across connections, and metrics.
+- A bound on in-flight work across connections.
 - Building AWS clients off the filter thread.
 - Invalidating cached clients and credentials when a mapping reload no longer names them.
 

@@ -59,6 +59,7 @@ final class ProduceOffloader {
     private final long maxValueBytes;
     private final FilterDispatchExecutor dispatchExecutor;
     private final LongSupplier nanoTime;
+    private final ClaimCheckMetrics metrics;
 
     ProduceOffloader(
             StorageResolver resolver,
@@ -67,7 +68,8 @@ final class ProduceOffloader {
             long defaultThresholdBytes,
             long maxValueBytes,
             FilterDispatchExecutor dispatchExecutor,
-            LongSupplier nanoTime
+            LongSupplier nanoTime,
+            ClaimCheckMetrics metrics
     ) {
         this.resolver = resolver;
         this.objectStore = objectStore;
@@ -76,6 +78,7 @@ final class ProduceOffloader {
         this.maxValueBytes = maxValueBytes;
         this.dispatchExecutor = dispatchExecutor;
         this.nanoTime = nanoTime;
+        this.metrics = metrics;
     }
 
     CompletionStage<RequestFilterResult> offload(
@@ -259,6 +262,7 @@ final class ProduceOffloader {
             Map<PartitionKey, Errors> partitionErrors,
             FilterContext context
     ) {
+        metrics.produceRequestFailed(partitionErrors.values());
         if (request.acks() == 0) {
             LOGGER.warn("Closing connection after acks=0 produce failure");
             return context.requestFilterResultBuilder().withCloseConnection().build();

@@ -169,7 +169,7 @@ A failure covers one partition. The proxy sets the error on it and clears its re
 
 The two codes look different to an application:
 
-- `UNKNOWN_SERVER_ERROR`: the Java consumer logs a warning and fetches again, and the application sees no error. Watch for these in the proxy logs, where the filter reports each one at `WARN` ([troubleshooting](guides/set-up-claim-check.md#troubleshooting)). No metric shows them: the filter publishes none, and the metrics of Kroxylicious 0.25.0 do not record the error codes in responses.
+- `UNKNOWN_SERVER_ERROR`: the Java consumer logs a warning and fetches again, and the application sees no error. Watch for these in `claim_check_fetch_partitions_failed_total` ([Metrics](#metrics)), because the metrics of Kroxylicious 0.25.0 itself do not record the error codes in responses. The filter also reports each one at `WARN` ([troubleshooting](guides/set-up-claim-check.md#troubleshooting)).
 - `CORRUPT_MESSAGE`: the Java consumer raises an error to the application.
 
 Never use `INVALID_RECORD`, `REQUEST_TIMED_OUT`, or `KAFKA_STORAGE_ERROR` on fetch. The codes were checked against the Java clients in kafka-clients 4.3.1.
@@ -210,6 +210,37 @@ When the time runs out on a fetch, the filter cuts each partition before its fir
 A response's first batch is the first batch that the filter takes. Partitions that are waiting for a turn are taken first, so it can belong to a later partition of the response. If it is not restored in time and nothing comes before it in its partition, the partition fails with `UNKNOWN_SERVER_ERROR`, because an empty result would hide a batch that never fits. The consumer retries the same offset. A later fetch can succeed when the delay was passing, such as a slow topic name lookup or a stalled connection. A batch that itself needs more than the limit stays at its offset. Lowering `maxFetchRestoredRecords` does not help, because the first batch is restored whole.
 
 When the time runs out on a produce request, the whole request fails with `REQUEST_TIMED_OUT`, and nothing reaches the broker. A retry uploads every value again. A request whose uploads never fit in 15 seconds keeps failing until the producer gives up, and smaller producer requests (`batch.size`, `max.request.size`) help.
+
+## Metrics
+
+The filter registers its meters on Micrometer's global registry, to which the proxy adds its Prometheus registry. They therefore appear beside the proxy's own metrics on `/metrics`, once the proxy configuration enables that endpoint:
+
+```yaml
+management:
+  endpoints:
+    prometheus: {}
+```
+
+The endpoint listens on port 9190 by default and has no authentication ([Proxy Guide](https://kroxylicious.io/documentation/0.25.0/html/kroxylicious-proxy/)). Do not expose it outside the network that scrapes it.
+
+| Metric | Tags | What it counts |
+| --- | --- | --- |
+| `claim_check_produce_requests_failed_total` | `error`: `REQUEST_TIMED_OUT`, `MESSAGE_TOO_LARGE` | [Produce requests](#produce) that the filter failed, including those that closed an `acks=0` connection |
+| `claim_check_fetch_partitions_failed_total` | `error`: `UNKNOWN_SERVER_ERROR`, `CORRUPT_MESSAGE` | [Partitions of fetch responses](#fetch) that the filter failed |
+| `claim_check_fetch_partitions_cut_total` | `cause`: `fetch_limit`, `time_limit` | Partitions of fetch responses that the filter shortened without an error, for the consumer to fetch the rest |
+| `claim_check_fetch_downloads_timed_out_total` | none | Downloads of fetch responses that did not finish within the [time limit](#time-limit), including those never started |
+| `claim_check_store_call_duration_seconds` | `operation`: `put`, `get`; `outcome`: `success`, `not_found`, `access_denied`, `throttled_or_unavailable`, `timeout`, `other` | Object store calls and how long each took |
+| `claim_check_credential_lookups_rejected_total` | `cause`: `waiter_limit`, `queue_full` | [Credential lookups](#time-limit) that `S3ObjectStore` refused under load |
+
+Every series exists from the time the filter starts and reads zero until something happens. The filter registers the last meter only with `S3ObjectStore`. The values belong to one proxy process. All virtual clusters and `ClaimCheck` filter definitions of that process add to the same series.
+
+- **Failed produce requests.** A request adds one to each error that any of its partitions failed with on its own, so one request can add to both and the two do not sum to a number of requests. The `REQUEST_TIMED_OUT` that the other partitions of a failed request get is not counted: a request rejected only for the size of a value adds to `MESSAGE_TOO_LARGE` alone.
+- **Cut partitions.** `time_limit` means that a batch within the [fetch limits](#fetch-limits) was not restored in time. `fetch_limit` means that the limits left the batch out. It includes a partition left for the next response because its topic name was not looked up. A failed partition is not counted as cut.
+- **Downloads that timed out.** Downloads for a partition that had failed for another reason are not counted. A partition that fails because its [first batch](#time-limit) was not restored in time is counted in both places: its unfinished downloads here, and the partition under `UNKNOWN_SERVER_ERROR` in `claim_check_fetch_partitions_failed_total`. A download that had started also counts as a store call with outcome `timeout`.
+- **Store calls.** `claim_check_store_call_duration_seconds` is a histogram. Its `_count` is the number of calls, and its buckets end at 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, and 15 seconds. A call covers the wait for credentials and every attempt that the S3 store makes, and counts once. A download that arrives and then fails the size or digest check is a `success` here and a `CORRUPT_MESSAGE` partition above.
+- **Rejected credential lookups.** `waiter_limit` counts calls turned away because 256 calls already waited for the same lookup. `queue_full` counts lookups refused because the queue for the lookup threads was full. Calls refused because their credentials provider was closing are not counted. A store call that fails this way has outcome `throttled_or_unavailable`.
+
+No metric is tagged with a topic, partition, storage ID, role, bucket, object key, or digest. A topic name is not safe as a tag: a producer chooses the name, and a mapping pattern such as `orders.*` matches names that do not exist, so a client could create series without limit in the proxy and in the metrics database. Topic names can also describe the business to anyone who can read the endpoint. To find the topic behind a count, read the `WARN` log lines.
 
 ## Retention
 

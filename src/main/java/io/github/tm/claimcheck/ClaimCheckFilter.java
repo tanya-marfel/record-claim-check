@@ -23,6 +23,8 @@ import io.kroxylicious.proxy.filter.ProduceRequestFilter;
 import io.kroxylicious.proxy.filter.RequestFilterResult;
 import io.kroxylicious.proxy.filter.ResponseFilterResult;
 
+import io.micrometer.core.instrument.Metrics;
+
 import io.github.tm.claimcheck.envelope.EnvelopeCodec;
 import io.github.tm.claimcheck.mapping.StorageResolver;
 import io.github.tm.claimcheck.spi.ObjectStore;
@@ -52,7 +54,7 @@ public final class ClaimCheckFilter implements ProduceRequestFilter, FetchRespon
             FilterDispatchExecutor dispatchExecutor
     ) {
         this(resolver, objectStore, envelopeCodec, defaultThresholdBytes, maxValueBytes, fetchLimits,
-                dispatchExecutor, System::nanoTime);
+                dispatchExecutor, System::nanoTime, new ClaimCheckMetrics(Metrics.globalRegistry));
     }
 
     ClaimCheckFilter(
@@ -63,7 +65,8 @@ public final class ClaimCheckFilter implements ProduceRequestFilter, FetchRespon
             long maxValueBytes,
             FetchLimits fetchLimits,
             FilterDispatchExecutor dispatchExecutor,
-            LongSupplier nanoTime
+            LongSupplier nanoTime,
+            ClaimCheckMetrics metrics
     ) {
         Objects.requireNonNull(resolver, "resolver");
         Objects.requireNonNull(objectStore, "objectStore");
@@ -72,11 +75,14 @@ public final class ClaimCheckFilter implements ProduceRequestFilter, FetchRespon
         Objects.requireNonNull(fetchLimits, "fetchLimits");
         Objects.requireNonNull(dispatchExecutor, "dispatchExecutor");
         Objects.requireNonNull(nanoTime, "nanoTime");
+        Objects.requireNonNull(metrics, "metrics");
+        var meteredStore = new MeteredObjectStore(objectStore, metrics);
         this.produceOffloader = new ProduceOffloader(
-                resolver, objectStore, envelopeCodec, defaultThresholdBytes, maxValueBytes, dispatchExecutor,
-                nanoTime);
+                resolver, meteredStore, envelopeCodec, defaultThresholdBytes, maxValueBytes, dispatchExecutor,
+                nanoTime, metrics);
         this.fetchRestorer = new FetchRestorer(
-                resolver, objectStore, envelopeCodec, maxValueBytes, fetchLimits, dispatchExecutor, nanoTime);
+                resolver, meteredStore, envelopeCodec, maxValueBytes, fetchLimits, dispatchExecutor, nanoTime,
+                metrics);
     }
 
     @Override

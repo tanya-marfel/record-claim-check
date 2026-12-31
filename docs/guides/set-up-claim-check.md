@@ -189,7 +189,7 @@ The test suites cannot show what these cost in your deployment ([details](../arc
 
 ## Troubleshooting
 
-The proxy logs these messages at `WARN`. A store failure logs only its `reason`, not the HTTP status or AWS error code, so use CloudTrail or S3 access logs for those.
+The proxy's [metrics](../filter.md#metrics) count failures, but do not name the topic. The proxy logs these messages at `WARN`. A store failure logs only its `reason`, not the HTTP status or AWS error code, so use CloudTrail or S3 access logs for those.
 
 | What you see | Likely cause | What to do |
 | --- | --- | --- |

@@ -30,12 +30,13 @@ Continuous integration is GitHub Actions ([build.yml](../.github/workflows/build
 | `io.kroxylicious:kroxylicious-kafka-message-tools`         | `0.25.0` (BOM)        | `implementation`                | `RecordStream` for batch-preserving produce/fetch record rewrites (not provided transitively by `kroxylicious-runtime:0.25.0`)                                                         |
 | `org.apache.kafka:kafka-clients`                           | `4.3.1`               | `compileOnly`                   | Kafka protocol data types, record batches, and error codes (error behavior verified against 4.3.1 in [ADR 0004](adr/0004-fail-closed-on-storage-errors.md))                            |
 | `com.fasterxml.jackson.dataformat:jackson-dataformat-yaml` | `2.22.3`              | `compileOnly`                   | YAML parsing for `FileMappingSource` (with SnakeYAML `2.5` hardened `LoaderOptions`); version matches `kroxylicious-runtime:0.25.0`                                                    |
+| `io.micrometer:micrometer-core`                            | `1.17.1`              | `compileOnly`                   | Meters on the global registry that the proxy serves ([Metrics](filter.md#metrics)); version matches `kroxylicious-runtime:0.25.0`                                                      |
 | `org.slf4j:slf4j-api`                                      | `2.0.20` (transitive) | Provided by proxy / AWS SDK     | Logging facade; concrete logging backend is supplied by the Kroxylicious proxy runtime                                                                                                 |
 
 ### Dependency Scoping for Proxy Libraries
 
 Kroxylicious loads filter plugins into a proxy runtime that already supplies `kroxylicious-api`, `kafka-clients`,
-Jackson/YAML (`2.22.3`), and SLF4J, so those remain `compileOnly`. `kroxylicious-kafka-message-tools` is not included
+Jackson/YAML (`2.22.3`), Micrometer (`1.17.1`), and SLF4J, so those remain `compileOnly`. `kroxylicious-kafka-message-tools` is not included
 transitively by `kroxylicious-runtime:0.25.0`, so it is declared `implementation`. The AWS SDK modules, including both
 HTTP clients, are `implementation` because the proxy runtime does not supply them. How these scopes become a plugin
 distribution is described under [Plugin Distribution](#plugin-distribution).
@@ -88,6 +89,7 @@ file read by `FileMappingSource`, or a separate optional module implementing
 | Library                                                 | Version                                           | Scope                                                                        | Role                                                                                                                                                                           |
 |---------------------------------------------------------|---------------------------------------------------|------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `org.junit.jupiter:junit-jupiter`                       | `6.1.3`                                           | `testImplementation`                                                         | Unit and integration test framework (`@Test`, `@ParameterizedTest`, `@TempDir`)                                                                                                |
+| `io.micrometer:micrometer-core`                         | `1.17.1`                                          | `testImplementation`                                                         | `SimpleMeterRegistry` and `MockClock`, to read what the filter counts and times                                                                                                |
 | `org.junit.platform:junit-platform-launcher`            | `6.1.3`                                           | `testRuntimeOnly`                                                            | JUnit Platform test execution under Gradle                                                                                                                                     |
 | `io.kroxylicious:kroxylicious-filter-test-support`      | `0.25.0` (BOM)                                    | `testImplementation`                                                         | Unit test helpers and assertions for Kafka protocol filters                                                                                                                    |
 | `io.kroxylicious:kroxylicious-integration-test-support` | `0.25.0` (BOM)                                    | `testImplementation`                                                         | In-VM Kroxylicious proxy and real Kafka producer/consumer integration tests (also brings in Netty, AssertJ, Awaitility, and Testcontainers)                                    |
@@ -147,7 +149,7 @@ When upgrading `kroxylicious` or `kafka-clients` in `gradle/libs.versions.toml`:
 
 1. Re-verify Kafka Java producer/consumer handling of `REQUEST_TIMED_OUT`, `MESSAGE_TOO_LARGE`, `UNKNOWN_SERVER_ERROR`,
    and `CORRUPT_MESSAGE` ([ADR 0004](adr/0004-fail-closed-on-storage-errors.md)).
-2. Keep `jackson-dataformat-yaml` aligned with the Jackson version provided by `kroxylicious-runtime`.
+2. Keep `jackson-dataformat-yaml` and `micrometer-core` aligned with the versions provided by `kroxylicious-runtime`.
 3. Re-run `./gradlew check` and verify plugin discovery (`FileMappingSourceTest`) and `RecordStream` compatibility.
 4. Confirm that `PluginDistributionTest` passes and that the Netty version the proxy supplies still works with the AWS
    async HTTP client in the LocalStack suite ([ADR 0011](adr/0011-plugin-distribution-layout.md)).
