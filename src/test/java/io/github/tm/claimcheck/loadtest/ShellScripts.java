@@ -35,6 +35,11 @@ final class ShellScripts {
 
     static Run run(String script, Path standIns, Map<String, String> environment, List<String> arguments)
             throws IOException, InterruptedException {
+        return start(script, standIns, environment, arguments).await();
+    }
+
+    static Running start(String script, Path standIns, Map<String, String> environment, List<String> arguments)
+            throws IOException {
         var command = new ArrayList<>(List.of("sh",
                 Path.of(System.getProperty("claimcheck.deployDirectory"), "loadtest", script).toString()));
         command.addAll(arguments);
@@ -43,9 +48,7 @@ final class ShellScripts {
         builder.environment().clear();
         builder.environment().put("PATH", standIns + ":/usr/bin:/bin");
         builder.environment().putAll(environment);
-        var process = builder.start();
-        awaitExit(process);
-        return new Run(process.exitValue(), Files.readString(output, UTF_8));
+        return new Running(builder.start(), output);
     }
 
     private static void awaitExit(Process process) throws InterruptedException {
@@ -55,6 +58,14 @@ final class ShellScripts {
             process.destroyForcibly();
         }
         assertTrue(finished, "the script did not finish");
+    }
+
+    record Running(Process process, Path output) {
+
+        Run await() throws IOException, InterruptedException {
+            awaitExit(process);
+            return new Run(process.exitValue(), Files.readString(output, UTF_8));
+        }
     }
 
     record Run(int exitCode, String output) {

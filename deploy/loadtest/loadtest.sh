@@ -149,7 +149,8 @@ compose() {
 }
 
 client() {
-    compose exec -T client sh /loadtest/client.sh "$@" </dev/null
+    compose exec -T client sh /loadtest/client.sh "$@" </dev/null &
+    wait "$!"
 }
 
 stop_load() {

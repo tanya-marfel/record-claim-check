@@ -10,6 +10,7 @@ package io.github.tm.claimcheck.loadtest;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 
@@ -20,6 +21,7 @@ import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -205,15 +207,42 @@ class LoadTestScriptTest {
         assertTrue(dockerCalls().contains("down --volumes --remove-orphans"), dockerCalls());
     }
 
-    @Test
-    void anInterruptedRunStopsTheLoadInTheClientContainer() throws Exception {
-        dockerThatRunsOn("client.sh batch", "kill -TERM $PPID");
+    @ParameterizedTest
+    @ValueSource(strings = {"TERM", "HUP"})
+    void aSignalStopsTheLoadWhileItIsStillRunning(String signal) throws Exception {
+        dockerWhoseLoadKeepsRunning();
+        var script = startLoadTest(SETTINGS, "batch");
+        var load = runningLoad();
 
-        var run = loadTest(SETTINGS);
+        send(signal, script.process());
+        var run = script.await();
 
+        assertTrue(load.isAlive(), "the script waited for the load to end");
+        load.destroyForcibly();
         assertEquals(130, run.exitCode(), run.output());
         assertTrue(dockerCalls().contains("kill client"), dockerCalls());
         assertFalse(run.output().contains("DONE"), run.output());
+    }
+
+    private void dockerWhoseLoadKeepsRunning() throws IOException {
+        dockerThatRunsOn("client.sh batch", "echo $$ > '%s'; exec sleep 30".formatted(loadPid()));
+    }
+
+    private Path loadPid() {
+        return directory.resolve("load.pid");
+    }
+
+    private ProcessHandle runningLoad() throws IOException, InterruptedException {
+        var deadline = Instant.now().plusSeconds(30);
+        while (!Files.exists(loadPid()) || !Files.readString(loadPid(), UTF_8).endsWith("\n")) {
+            assertTrue(Instant.now().isBefore(deadline), "the load did not start");
+            Thread.sleep(20);
+        }
+        return ProcessHandle.of(Long.parseLong(Files.readString(loadPid(), UTF_8).strip())).orElseThrow();
+    }
+
+    private static void send(String signal, Process process) throws IOException, InterruptedException {
+        new ProcessBuilder("kill", "-s", signal, Long.toString(process.pid())).inheritIO().start().waitFor();
     }
 
     private void dockerThatFailsOn(String argument) throws IOException {
@@ -242,8 +271,12 @@ class LoadTestScriptTest {
     }
 
     private ShellScripts.Run loadTest(String settings, String command) throws IOException, InterruptedException {
+        return startLoadTest(settings, command).await();
+    }
+
+    private ShellScripts.Running startLoadTest(String settings, String command) throws IOException {
         var envFile = Files.writeString(directory.resolve("test.env"), settings, UTF_8);
-        return ShellScripts.run("loadtest.sh", directory.resolve("bin"),
+        return ShellScripts.start("loadtest.sh", directory.resolve("bin"),
                 Map.of("RESULTS_ROOT", results.toString(), "RUN_ID", "test"),
                 List.of(envFile.toString(), command));
     }
