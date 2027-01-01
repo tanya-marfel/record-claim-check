@@ -18,6 +18,8 @@ instance role. No figure in this repository says how the filter performs against
 | `proxy`   | The proxy image with the plugin built from your checkout, under the CPU, memory, and heap limits you set |
 | `loadgen` | Java producers and consumers ([source](../../src/loadTest/java)) on the `apache/kafka` image             |
 
+A rehearsal adds `localstack` in place of S3 and STS, and `store-delay` if [a delay](#rehearse-a-slow-store) is set.
+
 Values are random, so they do not compress and every record is its own object. Each carries a checksum, and a consumer
 counts any value that was not restored unchanged. The load generator reads the proxy's `claim_check_*`
 [metrics](../filter.md#metrics) before and after each step. Throughput comes from the load generator, because the filter
@@ -47,6 +49,32 @@ deploy/loadtest/loadtest.sh deploy/loadtest/local.env down
 ```
 
 It ends with `DONE:` and the path of `summary.md`. Its figures show the shape of the output and nothing else.
+
+### Rehearse a slow store
+
+LocalStack answers almost at once, so a plain rehearsal says little about a slow store. To see how the proxy behaves
+then, set `S3_DELAY_MILLIS` in `local.env`, or in a copy of it, and run as above:
+
+```properties
+S3_DELAY_MILLIS=1500
+```
+
+| `S3_DELAY_MILLIS`     | Meaning                                                                          |
+|-----------------------|----------------------------------------------------------------------------------|
+| unset or `0`, default | No delay. The proxy talks to LocalStack directly                                 |
+| `1` to `60000`        | The `store-delay` container holds back the answer to each request by that long   |
+| anything else         | `loadtest.sh` stops before it starts a container                                 |
+
+A run against AWS cannot be delayed: with `STORE=aws`, a delay above 0 stops `loadtest.sh` before it starts a
+container, and the relay is defined only in the LocalStack Compose file. `summary.md` states the delay in its header.
+
+The delay is added once to each request, whatever its size, to S3 and to STS alike. It imitates latency only, not
+bandwidth, throttling, errors, or a spread of response times. A batch of `r` offloaded values takes at least `r / 8`,
+rounded up, times the delay, so 48 values at 1500 ms take at least 9 s, and at 2500 ms they cannot fit the 15 s budget:
+the batch fails, with **produce requests failed** and **store calls timed out**. A step that asks for a rate the delayed
+store cannot keep up with, such as `steady` or the load across a restart, sends less than asked, and its latencies
+include the time records waited in the producer.
+**No figure from a delayed run is a measurement of S3**, and none of them decides an issue.
 
 ## What you supply
 

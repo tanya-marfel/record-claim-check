@@ -62,6 +62,10 @@ class LoadTestScriptTest {
             ROLE_ARN='arn: {}'                        | ROLE_ARN has a character that is not allowed
             EXTERNAL_ID='two words'                   | EXTERNAL_ID has a character that is not allowed
             STORE=gcs                                 | STORE must be aws or localstack
+            S3_DELAY_MILLIS=-1                        | S3_DELAY_MILLIS has a character that is not allowed
+            S3_DELAY_MILLIS=1.5                       | S3_DELAY_MILLIS has a character that is not allowed
+            S3_DELAY_MILLIS=60001                     | S3_DELAY_MILLIS must be at most 60000
+            S3_DELAY_MILLIS=500                       | S3_DELAY_MILLIS needs STORE=localstack
             """)
     void anInvalidSettingIsRefusedBeforeAnyContainer(String override, String message) throws Exception {
         var run = loadTest(SETTINGS + override + "\n", "batch");
@@ -85,6 +89,23 @@ class LoadTestScriptTest {
 
         assertTrue(generated("proxy-config.yaml").contains("endpointOverride: http://localstack:4566"));
         assertTrue(dockerCalls().contains("compose.localstack.yaml"));
+    }
+
+    @Test
+    void aRehearsalAddsNoDelayUnlessOneIsSet() throws Exception {
+        loadTest(SETTINGS + "STORE=localstack\n", "batch").assertSucceeded();
+
+        assertFalse(dockerCalls().contains("store-delay"), dockerCalls());
+        assertTrue(summary().contains("- artificial S3 delay: none\n"), summary());
+    }
+
+    @Test
+    void aDelayedRehearsalGoesThroughTheRelayAndSaysSo() throws Exception {
+        loadTest(SETTINGS + "STORE=localstack\nS3_DELAY_MILLIS=500\n", "batch").assertSucceeded();
+
+        assertTrue(generated("proxy-config.yaml").contains("endpointOverride: http://store-delay:4566"));
+        assertTrue(dockerCalls().contains("up --detach --wait --force-recreate --no-deps store-delay"), dockerCalls());
+        assertTrue(summary().contains("artificial S3 delay: 500 ms added to each request"), summary());
     }
 
     @Test
@@ -127,6 +148,10 @@ class LoadTestScriptTest {
 
     private String generated(String file) throws IOException {
         return Files.readString(results.resolve("test/config").resolve(file), UTF_8);
+    }
+
+    private String summary() throws IOException {
+        return Files.readString(results.resolve("test/summary.md"), UTF_8);
     }
 
     private String dockerCalls() throws IOException {

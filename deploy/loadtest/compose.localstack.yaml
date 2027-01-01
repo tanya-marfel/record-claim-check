@@ -12,6 +12,25 @@ services:
       timeout: 10s
       retries: 30
 
+  store-delay:
+    image: apache/kafka:4.3.1
+    user: "${HOST_UID}:${HOST_GID}"
+    entrypoint:
+      - java
+      - -Xmx256m
+      - -cp
+      - /loadtest/load-generator.jar
+      - io.github.tm.claimcheck.loadtest.StoreDelayRelay
+    environment:
+      S3_DELAY_MILLIS: ${S3_DELAY_MILLIS}
+    volumes:
+      - ${JAR_DIR}:/loadtest:ro
+    healthcheck:
+      test: ["CMD", "bash", "-c", "</dev/tcp/localhost/4566"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
   proxy:
     environment:
       - AWS_ACCESS_KEY_ID=test

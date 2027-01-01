@@ -117,8 +117,8 @@ Tests must remain deterministic and must never require production AWS credential
 - **End-to-end harness:** `KindEnvironmentTest` runs the harness's port forwarding and its stopping and restoring of
   LocalStack against a stand-in `kubectl` in the same way.
 - **Load test harness:** `LoadGeneratorScenariosTest` runs every scenario of the load generator against an in-VM broker
-  and proxy with the in-memory store, and `LoadTestScriptTest` runs `deploy/loadtest/loadtest.sh` against a stand-in
-  `docker`. Neither needs Docker.
+  and proxy with the in-memory store, `LoadTestScriptTest` runs `deploy/loadtest/loadtest.sh` against a stand-in
+  `docker`, and `StoreDelayRelayTest` runs the delay relay in front of an in-VM HTTP server. None of them needs Docker.
 - **Windows:** `DeployScriptsTest`, `KindEnvironmentTest`, and `LoadTestScriptTest` are skipped there, where their POSIX
   shell scripts do not run.
 - **End-to-end scenarios:** The classes tagged `kind-e2e` (`io.github.tm.claimcheck.e2e`) need the kind cluster from
@@ -146,7 +146,8 @@ Docker VM.
 
 - **Load test (rehearsed against LocalStack on arm64 only):** Docker Compose runs `apache/kafka:4.3.1`, the proxy
   image, the load generator on a second `apache/kafka` container, and, for a rehearsal, `localstack/localstack:4.9` on a
-  network with no route out. Against AWS it is meant for one EC2 host in the bucket's region. See the
+  network with no route out. A rehearsal can add S3 latency with a relay from the load generator's jar, on a third
+  `apache/kafka` container. Against AWS it is meant for one EC2 host in the bucket's region. See the
   [load test runbook](guides/load-test.md).
 - **Cloud verification (planned):** Amazon EKS with IAM Roles for Service Accounts (IRSA) for the proxy role (`sts:AssumeRole`
   only) and team-owned IAM roles and encrypted S3 buckets.

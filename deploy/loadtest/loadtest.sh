@@ -61,6 +61,11 @@ require_only ROLE_ARN 'A-Za-z0-9_+=,.@:/-'
 require_only KEY_PREFIX 'A-Za-z0-9_./-'
 require_only THRESHOLD_BYTES '0-9'
 [ -z "${EXTERNAL_ID:-}" ] || require_only EXTERNAL_ID 'A-Za-z0-9_+=,.@:/-'
+export S3_DELAY_MILLIS="${S3_DELAY_MILLIS:-0}"
+require_only S3_DELAY_MILLIS '0-9'
+[ "${#S3_DELAY_MILLIS}" -le 5 ] && [ "$S3_DELAY_MILLIS" -le 60000 ] || fail "S3_DELAY_MILLIS must be at most 60000"
+[ "$STORE" = localstack ] || [ "$S3_DELAY_MILLIS" -eq 0 ] ||
+    fail "S3_DELAY_MILLIS needs STORE=localstack: a run against AWS takes no added delay"
 
 export PROXY_IMAGE="${PROXY_IMAGE:-claim-check-proxy:loadtest}"
 export PROXY_CPUS="${PROXY_CPUS:-2}"
@@ -137,9 +142,11 @@ CONFIG
             [ $# -eq 1 ] || echo "      $1: $2"
         done
         if [ "$STORE" = localstack ]; then
+            store_host=localstack
+            [ "$S3_DELAY_MILLIS" -eq 0 ] || store_host=store-delay
             cat <<CONFIG
       objectStoreConfig:
-        endpointOverride: http://localstack:4566
+        endpointOverride: http://$store_host:4566
         pathStyleAccess: true
         allowPlaintextEndpoint: true
 CONFIG
@@ -175,6 +182,11 @@ record_environment() {
         echo "# Load test $RUN_ID"
         echo
         echo "- store: $STORE, bucket region $BUCKET_REGION"
+        if [ "$S3_DELAY_MILLIS" -eq 0 ]; then
+            echo "- artificial S3 delay: none"
+        else
+            echo "- **artificial S3 delay: $S3_DELAY_MILLIS ms added to each request to LocalStack. Not a measurement of S3.**"
+        fi
         echo "- revision: $(git -C "$repository_root" describe --always --dirty 2>/dev/null || echo unknown)"
         echo "- proxy: image $PROXY_IMAGE, cpus $PROXY_CPUS, memory $PROXY_MEMORY, heap ${PROXY_HEAP:-the image default}"
         echo "- host: $(uname -sm), $(docker info --format '{{.NCPU}} CPUs, {{.MemTotal}} bytes of memory')"
@@ -193,6 +205,7 @@ prepare() {
 start_dependencies() {
     if [ "$STORE" = localstack ]; then
         compose up --detach --wait kafka localstack
+        [ "$S3_DELAY_MILLIS" -eq 0 ] || compose up --detach --wait --force-recreate --no-deps store-delay
     else
         compose up --detach --wait kafka
     fi

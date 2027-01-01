@@ -313,7 +313,9 @@ and the endpoint that serves them has no authentication, so it belongs inside th
 - **`io.github.tm.claimcheck.loadtest`** (under `src/loadTest`): the public `LoadGenerator` entry point, and
   package-private scenarios for batch latency, lagging consumers, steady load, first use, and shutdown.
   `deploy/loadtest/loadtest.sh` runs it beside one broker and the proxy image in Docker Compose, against S3 or
-  LocalStack. It drives the proxy only through Kafka and the management endpoint.
+  LocalStack. It drives the proxy only through Kafka and the management endpoint. A rehearsal with `S3_DELAY_MILLIS`
+  set also runs the public `StoreDelayRelay` between the proxy and LocalStack, which holds back the answer to each
+  request. It is not part of a run against S3.
 
 ## Plugin and Extension Architecture
 

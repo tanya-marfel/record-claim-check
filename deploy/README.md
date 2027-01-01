@@ -148,6 +148,8 @@ against LocalStack as a rehearsal or against S3, as [the load test runbook](../d
 deploy/loadtest/loadtest.sh deploy/loadtest/local.env all
 ```
 
+`S3_DELAY_MILLIS` in the env file [slows the rehearsal's store](../docs/guides/load-test.md#rehearse-a-slow-store).
+
 ## What is deployed
 
 | Deployment          | Image                       | Role                                                                                                                          |
