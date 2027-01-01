@@ -253,7 +253,7 @@ record_environment() {
 start_dependencies() {
     if [ "$STORE" = localstack ]; then
         compose up --detach --wait kafka localstack
-        compose up --detach --force-recreate toxiproxy
+        compose up --detach --wait --force-recreate toxiproxy
         [ "$S3_DELAY_MILLIS" -eq 0 ] || compose exec -T toxiproxy \
             /toxiproxy-cli toxic add --type latency --attribute "latency=$S3_DELAY_MILLIS" store
     else

@@ -130,6 +130,18 @@ class LoadTestScriptTest {
     }
 
     @Test
+    void theDelayIsAddedOnlyOnceToxiproxyIsReady() throws Exception {
+        docker(on("up --detach --wait --force-recreate toxiproxy", "touch '%s'".formatted(toxiproxyReady())),
+                on("toxic add", "[ -e '%s' ] || exit 1".formatted(toxiproxyReady())));
+
+        loadTest(SETTINGS + "STORE=localstack\nS3_DELAY_MILLIS=500\n").assertSucceeded();
+    }
+
+    private Path toxiproxyReady() {
+        return directory.resolve("toxiproxy-ready");
+    }
+
+    @Test
     void aStepReportsTheHeapFromTheGcLog() throws Exception {
         loadTest(SETTINGS).assertSucceeded();
 

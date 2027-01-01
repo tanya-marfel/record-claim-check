@@ -66,6 +66,20 @@ class LoadTestClientTest {
 
     @ParameterizedTest
     @CsvSource(delimiter = '|', textBlock = """
+            10 21       | median 15.5, worst 21
+            40 10 30 20 | median 25, worst 40
+            """)
+    void theMedianOfAnEvenNumberOfSamplesLiesBetweenTheMiddleTwo(String millis, String reported) throws Exception {
+        produceWithRequestMillis(millis, 2);
+
+        var run = client(Map.of("BATCH_SAMPLES", String.valueOf(millis.split(" ").length)), "batch", SHAPE);
+
+        run.assertSucceeded();
+        run.assertPrinted("  - produce request ms: " + reported + "\n");
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', textBlock = """
             0 | 2 | 0 of 3 batches acknowledged, 0 fetched back
             2 | 1 | 3 of 3 batches acknowledged, 0 fetched back
             """)

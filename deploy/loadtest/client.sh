@@ -81,7 +81,11 @@ fetch_millis() {
 
 median_and_worst() {
     sort -n "$1" | awk '{ value[NR] = $1 }
-        END { if (NR) print "median " value[int((NR + 1) / 2)] ", worst " value[NR]; else print "none" }'
+        END {
+            if (!NR) { print "none"; exit }
+            median = (value[int((NR + 1) / 2)] + value[int(NR / 2) + 1]) / 2
+            print "median " median ", worst " value[NR]
+        }'
 }
 
 fewest() {
