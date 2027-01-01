@@ -87,6 +87,8 @@ class LoadTestScriptTest {
             LAG_CONSUMERS=""                          | LAG_CONSUMERS is not set
             LAG_SHAPE=                                | LAG_SHAPE is not set
             STEADY_SECONDS=                           | STEADY_SECONDS is not set
+            BATCH_SHAPES=1x16777217                   | BATCH_SHAPES has values of 16777217 bytes, which the filter rejects
+            MAX_VALUE_BYTES=2000000                   | LAG_SHAPE has values of 2097152 bytes, which the filter rejects
             S3_DELAY_MILLIS=-1                        | S3_DELAY_MILLIS has a character that is not allowed
             S3_DELAY_MILLIS=60001                     | S3_DELAY_MILLIS must be at most 60000
             S3_DELAY_MILLIS=500                       | S3_DELAY_MILLIS needs STORE=localstack
@@ -109,7 +111,9 @@ class LoadTestScriptTest {
 
     @Test
     void theFilterGetsTheThresholdSoThatASmallerValueLimitIsAccepted() throws Exception {
-        loadTest(SETTINGS + "THRESHOLD_BYTES=1024\nMAX_VALUE_BYTES=65536\n").assertSucceeded();
+        var smallShapes = "BATCH_SHAPES=1x4096\nLAG_SHAPE=1x4096\nSTEADY_SHAPE=1x4096\n";
+
+        loadTest(SETTINGS + smallShapes + "THRESHOLD_BYTES=1024\nMAX_VALUE_BYTES=65536\n").assertSucceeded();
 
         assertTrue(generated("proxy-config.yaml").contains("      thresholdBytes: 1024\n      maxValueBytes: 65536\n"),
                 generated("proxy-config.yaml"));
@@ -143,6 +147,13 @@ class LoadTestScriptTest {
 
     private Path toxiproxyReady() {
         return directory.resolve("toxiproxy-ready");
+    }
+
+    @Test
+    void theProxyIsAskedForItsUptimeUnderATimeLimit() throws Exception {
+        loadTest(SETTINGS).assertSucceeded();
+
+        assertTrue(dockerCalls().contains("exec claim-check-proxy timeout -k 5 15 sh -c"), dockerCalls());
     }
 
     @Test

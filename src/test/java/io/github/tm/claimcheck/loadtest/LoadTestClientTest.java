@@ -109,6 +109,42 @@ class LoadTestClientTest {
     }
 
     @Test
+    void aValueThatCameBackShorterThanItWasSentFailsTheWarmUp() throws Exception {
+        produceWithRequestMillis("20", 1);
+        consume(1, "0.0002");
+
+        var run = client("warm-up");
+
+        run.assertFailedWith("the value did not come back");
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', textBlock = """
+            lag 1  | 10485 | 0 of 1 consumers read all 10485 records
+            steady | 8     | - consumer group 1: read 8 of 8 records, without their full values
+            """)
+    void recordsReadWithoutTheirFullValuesAreNotCountedAsRestored(String command, int read, String reported)
+            throws Exception {
+        consume(read, "0.0001");
+
+        var run = client(command.split(" "));
+
+        run.assertPrinted(reported);
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', textBlock = """
+            wait-live | -k 1 2 wget
+            metrics   | -k 5 10 wget
+            """)
+    void aProbeOfTheProxyIsGivenATimeLimit(String command, String limit) throws Exception {
+        client(command).assertSucceeded();
+
+        assertTrue(Files.readString(timeLimits(), UTF_8).startsWith(limit),
+                Files.readString(timeLimits(), UTF_8));
+    }
+
+    @Test
     void anIncompleteBacklogStopsTheStep() throws Exception {
         produceWithRequestMillis("20", 10484);
 
@@ -272,10 +308,14 @@ class LoadTestClientTest {
     }
 
     private void consume(int records) throws IOException {
+        consume(records, "1.0");
+    }
+
+    private void consume(int records, String megabytes) throws IOException {
         ShellScripts.standIn(tools(), "kafka-consumer-perf-test.sh", """
                 echo 'start.time, end.time, data.consumed.in.MB, MB.sec, data.consumed.in.nMsg, nMsg.sec, rebalance.time.ms, fetch.time.ms'
-                echo '2027-01-01 00:00:00:000, 2027-01-01 00:00:01:000, 1.0, 1.0, %d, 2.0, 3000, 7'
-                """.formatted(records));
+                echo '2027-01-01 00:00:00:000, 2027-01-01 00:00:01:000, %s, 1.0, %d, 2.0, 3000, 7'
+                """.formatted(megabytes, records));
     }
 
     private void successfulPuts(int count) throws IOException {

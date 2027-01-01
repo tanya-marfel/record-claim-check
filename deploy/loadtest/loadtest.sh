@@ -95,6 +95,9 @@ require_offloaded_shape() {
     esac
     [ "${2#*x}" -gt "$THRESHOLD_BYTES" ] ||
         fail "$1 has values of ${2#*x} bytes, which are not offloaded with THRESHOLD_BYTES=$THRESHOLD_BYTES"
+    largest=${MAX_VALUE_BYTES:-16777216}
+    [ "${2#*x}" -le "$largest" ] ||
+        fail "$1 has values of ${2#*x} bytes, which the filter rejects with MAX_VALUE_BYTES=$largest"
 }
 
 case "$STORE" in
@@ -114,6 +117,10 @@ require_only BATCH_SHAPES '0-9x '
 require_only LAG_SHAPE '0-9x'
 require_only STEADY_SHAPE '0-9x'
 require_only LAG_CONSUMERS '0-9 '
+for limit in MAX_VALUE_BYTES MAX_FETCH_RESTORED_BYTES MAX_FETCH_RESTORED_RECORDS; do
+    eval "value=\${$limit:-}"
+    [ -z "$value" ] || require_positive "$limit"
+done
 require_listed BATCH_SHAPES
 require_listed LAG_CONSUMERS
 for consumers in $LAG_CONSUMERS; do
@@ -124,10 +131,6 @@ for shape in $BATCH_SHAPES; do
 done
 require_offloaded_shape LAG_SHAPE "$LAG_SHAPE"
 require_offloaded_shape STEADY_SHAPE "$STEADY_SHAPE"
-for limit in MAX_VALUE_BYTES MAX_FETCH_RESTORED_BYTES MAX_FETCH_RESTORED_RECORDS; do
-    eval "value=\${$limit:-}"
-    [ -z "$value" ] || require_positive "$limit"
-done
 require_only S3_DELAY_MILLIS '0-9'
 [ "${#S3_DELAY_MILLIS}" -le 5 ] && [ "$S3_DELAY_MILLIS" -le 60000 ] || fail "S3_DELAY_MILLIS must be at most 60000"
 [ "$STORE" = localstack ] || [ "$S3_DELAY_MILLIS" -eq 0 ] ||
@@ -277,7 +280,7 @@ report_proxy_heap() {
         "$container")
     peak=$(docker exec "$container" cat /sys/fs/cgroup/memory.peak 2>/dev/null) || peak=unknown
     uptime=$(docker exec "$container" \
-        sh -c 'jcmd "$(jcmd -l | awk "/kroxylicious/ { print \$1; exit }")" VM.uptime' 2>/dev/null |
+        timeout -k 5 15 sh -c 'jcmd "$(jcmd -l | awk "/kroxylicious/ { print \$1; exit }")" VM.uptime' 2>/dev/null |
         awk '$2 == "s" { print $1 }') || uptime=
     echo "- proxy: $state, peak container memory $peak bytes"
     awk -v uptime="$uptime" '

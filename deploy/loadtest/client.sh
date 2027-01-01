@@ -75,6 +75,11 @@ consumed() {
     consumer_column 5 "$1"
 }
 
+read_in_full() {
+    awk -F', ' -v records="$2" -v bytes="$3" '/^[0-9][0-9][0-9][0-9]-/ { megabytes = $3; count = $5 }
+        END { exit !(count + 0 >= records && megabytes + 0 >= records * bytes / 1048576 - 0.0001) }' "$1"
+}
+
 fetch_millis() {
     consumer_column 8 "$1"
 }
@@ -101,7 +106,7 @@ prime() {
     produce "$1" 1 $((THRESHOLD_BYTES + 1)) 1 0 -1 "$raw/$1.prime.produce" "$sample_produce_seconds"
     [ "$(acknowledged "$raw/$1.prime.produce")" -eq 1 ] || return 1
     consume "$1" "$1" 1 120 "$raw/$1.prime.consume"
-    [ "$(consumed "$raw/$1.prime.consume")" -ge 1 ]
+    read_in_full "$raw/$1.prime.consume" 1 $((THRESHOLD_BYTES + 1))
 }
 
 warm_up() {
@@ -111,7 +116,8 @@ warm_up() {
         fail "the proxy did not acknowledge a value: see the proxy log"
     [ "$(successful_puts)" -gt 0 ] || fail "the proxy did not offload a value: see the proxy log"
     consume "$topic" "$topic" 1 120 "$raw/warm-up.consume"
-    [ "$(consumed "$raw/warm-up.consume")" -ge 1 ] || fail "the value did not come back: see the proxy log"
+    read_in_full "$raw/warm-up.consume" 1 $((THRESHOLD_BYTES + 1)) ||
+        fail "the value did not come back: see the proxy log"
 }
 
 batch() {
@@ -147,7 +153,7 @@ batch() {
         producer_metric request-latency-max "$out.produce" >>"$raw/batch-$shape.produce-ms"
         producer_metric records-per-request-avg "$out.produce" >>"$raw/batch-$shape.per-request"
         consume "$topic" "$topic" "$records" 120 "$out.consume"
-        if [ "$(consumed "$out.consume")" -lt "$records" ]; then
+        if ! read_in_full "$out.consume" "$records" "$bytes"; then
             primed=false
             continue
         fi
@@ -193,7 +199,7 @@ lag() {
     : >"$raw/lag-$consumers.fetch-ms"
     for consumer in $(seq 1 "$consumers"); do
         out=$raw/lag-$consumers-$consumer.consume
-        [ "$(consumed "$out")" -ge "$total" ] || continue
+        read_in_full "$out" "$total" "$(bytes_of "$LAG_SHAPE")" || continue
         caught_up=$((caught_up + 1))
         fetch_millis "$out" >>"$raw/lag-$consumers.fetch-ms"
     done
@@ -229,21 +235,25 @@ steady() {
             "worst $(producer_metric request-latency-max "$out")"
     done
     for group in $(seq 1 "$STEADY_CONSUMERS"); do
-        echo "- consumer group $group: read $(consumed "$raw/steady-$group.consume") of $total records"
+        out=$raw/steady-$group.consume
+        shortfall=
+        [ "$(consumed "$out")" -lt "$total" ] || read_in_full "$out" "$total" "$(bytes_of "$STEADY_SHAPE")" ||
+            shortfall=", without their full values"
+        echo "- consumer group $group: read $(consumed "$out") of $total records$shortfall"
     done
     [ "$unreported" -eq 0 ] || fail "a steady producer gave no final report: see the proxy log"
 }
 
 wait_live() {
     for _ in $(seq 1 60); do
-        wget -qO /dev/null "$management/livez" 2>/dev/null && return 0
+        timeout -k 1 2 wget -qO /dev/null "$management/livez" 2>/dev/null && return 0
         sleep 1
     done
     fail "the proxy did not come up"
 }
 
 metrics() {
-    wget -qO- "$management/metrics"
+    timeout -k 5 10 wget -qO- "$management/metrics"
 }
 
 mkdir -p "$raw"

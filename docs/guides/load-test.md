@@ -287,7 +287,7 @@ filter's produce side. That is a judgement about who can write to your topics.
 
 - Start-up, first use, and shutdown cost. Use [measuring the accepted risks](measuring-accepted-risks.md), which
   measures them on the deployment.
-- Whether restored values are correct. The filter's tests do that. This test counts records.
+- Whether restored values are correct. The filter's tests do that. This test counts records and their bytes.
 - Exact batches under `lagging` and `steady`. The producer tool groups records itself, and the backlog line says how
   many went into a request on average.
 - End-to-end latency under steady load. The producer tool's latencies there include the wait for its batch.
