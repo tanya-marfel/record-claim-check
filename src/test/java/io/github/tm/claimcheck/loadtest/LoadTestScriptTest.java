@@ -26,6 +26,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Runs {@code deploy/loadtest/loadtest.sh} against a stand-in for {@code docker}. */
@@ -210,22 +211,57 @@ class LoadTestScriptTest {
     @ParameterizedTest
     @ValueSource(strings = {"TERM", "HUP"})
     void aSignalStopsTheLoadWhileItIsStillRunning(String signal) throws Exception {
-        dockerWhoseLoadKeepsRunning();
-        var script = startLoadTest(SETTINGS, "batch");
-        var load = runningLoad();
+        docker(aLoadThatKeepsRunning());
 
-        send(signal, script.process());
-        var run = script.await();
+        var run = signalWhileTheLoadRuns(signal);
 
-        assertTrue(load.isAlive(), "the script waited for the load to end");
-        load.destroyForcibly();
         assertEquals(130, run.exitCode(), run.output());
         assertTrue(dockerCalls().contains("kill client"), dockerCalls());
         assertFalse(run.output().contains("DONE"), run.output());
     }
 
-    private void dockerWhoseLoadKeepsRunning() throws IOException {
-        dockerThatRunsOn("client.sh batch", "echo $$ > '%s'; exec sleep 30".formatted(loadPid()));
+    @Test
+    void aSecondSignalDoesNotAbortTheCleanup() throws Exception {
+        docker(aLoadThatKeepsRunning(), on("kill client", "kill -TERM $PPID"));
+
+        var run = signalWhileTheLoadRuns("TERM");
+
+        assertEquals(130, run.exitCode(), run.output());
+    }
+
+    @Test
+    void aLoadThatCouldNotBeStoppedIsReported() throws Exception {
+        docker(aLoadThatKeepsRunning(), on("kill client", "exit 1"));
+
+        var run = signalWhileTheLoadRuns("TERM");
+
+        run.assertFailedWith("the load could not be stopped: run the down command");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"logs claim-check-proxy", "inspect"})
+    void aProxyThatCannotBeReadAfterAStepFailsTheRun(String dockerCommand) throws Exception {
+        dockerThatFailsOn(dockerCommand);
+
+        var run = loadTest(SETTINGS);
+
+        assertNotEquals(0, run.exitCode(), run.output());
+        assertFalse(run.output().contains("DONE"), run.output());
+        assertSummaryContains("## batch-1x1048577\n");
+    }
+
+    private ShellScripts.Run signalWhileTheLoadRuns(String signal) throws IOException, InterruptedException {
+        var script = startLoadTest(SETTINGS, "batch");
+        var load = runningLoad();
+        send(signal, script.process());
+        var run = script.await();
+        assertTrue(load.isAlive(), "the script waited for the load to end");
+        load.destroyForcibly();
+        return run;
+    }
+
+    private String aLoadThatKeepsRunning() {
+        return on("client.sh batch", "echo $$ > '%s'; exec sleep 30".formatted(loadPid()));
     }
 
     private Path loadPid() {
@@ -246,13 +282,17 @@ class LoadTestScriptTest {
     }
 
     private void dockerThatFailsOn(String argument) throws IOException {
-        dockerThatRunsOn(argument, "exit 1");
+        docker(on(argument, "exit 1"));
     }
 
-    private void dockerThatRunsOn(String argument, String action) throws IOException {
+    private static String on(String argument, String action) {
+        return "case \"$*\" in *'%s'*) %s ;; esac".formatted(argument, action);
+    }
+
+    private void docker(String... reactions) throws IOException {
         ShellScripts.standIn(directory.resolve("bin"), "docker", """
                 echo "$*" >> '%s'
-                case "$*" in *'%s'*) %s ;; esac
+                %s
                 case "$*" in
                     *'ps --all --quiet proxy') echo claim-check-proxy ;;
                     logs*) cat '%s' ;;
@@ -263,7 +303,7 @@ class LoadTestScriptTest {
                         echo 'claim_check_fetch_partitions_cut_total{cause="fetch_limit"} 0.0'
                         echo 'claim_check_fetch_partitions_cut_total{cause="time_limit"} 2.0' ;;
                 esac
-                """.formatted(calls, argument, action, proxyLog));
+                """.formatted(calls, String.join("\n", reactions), proxyLog));
     }
 
     private ShellScripts.Run loadTest(String settings) throws IOException, InterruptedException {

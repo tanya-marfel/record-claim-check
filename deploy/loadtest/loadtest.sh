@@ -154,9 +154,10 @@ client() {
 }
 
 stop_load() {
-    trap - INT TERM HUP
+    trap '' INT TERM HUP
     echo "interrupted: stopping the load in the client container" >&2
-    compose kill client >/dev/null 2>&1 || true
+    compose kill client >/dev/null 2>&1 ||
+        echo "the load could not be stopped: run the down command" >&2
     exit 130
 }
 
@@ -322,9 +323,12 @@ measure() {
         echo "## $step"
         echo
         cat "$RESULTS_DIR/$step.txt"
+    } | tee -a "$RESULTS_DIR/summary.md"
+    {
         report_proxy_heap "$step"
         report_filter_counters "$step"
-    } | tee -a "$RESULTS_DIR/summary.md"
+    } >"$RESULTS_DIR/$step.report"
+    tee -a "$RESULTS_DIR/summary.md" <"$RESULTS_DIR/$step.report"
     [ "$finished" = true ] || fail "step $step did not finish: see $RESULTS_DIR/proxy-$step.log"
 }
 

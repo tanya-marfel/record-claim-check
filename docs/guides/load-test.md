@@ -264,7 +264,8 @@ In `steady`, it is also necessary if `REQUEST_TIMED_OUT` keeps rising while stor
 is fast enough for each value, and the request as a whole does not fit.
 
 A sample that was not timed because priming failed counts neither way: the proxy log says why the single value did not
-go through, so look there and run the shape again.
+go through, so look there and run the shape again. The run stops at a shape of which no sample could be primed, and at a
+`steady` step in which a producer gave no final report.
 
 **Not necessary** if the largest shape stays well below that and none of these appears. Failed store calls that are not
 timeouts are S3's or IAM's, and the [troubleshooting table](set-up-claim-check.md#troubleshooting) says what to check.

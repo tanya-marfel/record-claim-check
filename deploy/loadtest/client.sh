@@ -155,6 +155,7 @@ batch() {
     echo "  - produce request ms: $(median_and_worst "$raw/batch-$shape.produce-ms")"
     echo "  - fetch ms: $(median_and_worst "$raw/batch-$shape.fetch-ms")"
     echo "  - records in a produce request, fewest: $(fewest "$raw/batch-$shape.per-request")"
+    [ "$unprimed" -lt "$BATCH_SAMPLES" ] || fail "no sample of $shape could be primed: see the proxy log"
 }
 
 lag_records() {
@@ -214,9 +215,11 @@ steady() {
     done
     wait
     echo "- asked for $per_second records/s for $STEADY_SECONDS s"
+    unreported=0
     for producer in $(seq 1 "$STEADY_PRODUCERS"); do
         out=$raw/steady-$producer.produce
         report=$(summary_line "$out")
+        [ -n "$report" ] || unreported=$((unreported + 1))
         echo "- producer $producer, of $per_producer records: ${report:-no final report, see $out}"
         echo "  - produce request ms: average $(producer_metric request-latency-avg "$out")," \
             "worst $(producer_metric request-latency-max "$out")"
@@ -224,6 +227,7 @@ steady() {
     for group in $(seq 1 "$STEADY_CONSUMERS"); do
         echo "- consumer group $group: read $(consumed "$raw/steady-$group.consume") of $total records"
     done
+    [ "$unreported" -eq 0 ] || fail "a steady producer gave no final report: see the proxy log"
 }
 
 wait_live() {

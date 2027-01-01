@@ -165,13 +165,13 @@ class LoadTestClientTest {
             0 | 2
             1 | 0
             """)
-    void aSampleWhosePrimingFailedIsNotTimed(int primersAcknowledged, int read) throws Exception {
+    void aShapeWithoutAPrimedSampleIsNotTimedAndFailsTheStep(int primersAcknowledged, int read) throws Exception {
         acknowledgePrimers(primersAcknowledged);
         consume(read);
 
         var run = client("batch", SHAPE);
 
-        run.assertSucceeded();
+        run.assertFailedWith("no sample of 2x100 could be primed");
         run.assertPrinted("- 2x100: 0 of 0 batches acknowledged, 0 fetched back\n");
         run.assertPrinted("  - samples not timed because priming failed: 3\n");
         var arguments = Files.readString(producerArguments(), UTF_8);
@@ -209,13 +209,14 @@ class LoadTestClientTest {
     }
 
     @Test
-    void aSteadyProducerWithoutAFinalReportIsNamed() throws Exception {
+    void aSteadyProducerWithoutAFinalReportIsNamedAndFailsTheStep() throws Exception {
         ShellScripts.standIn(tools(), "kafka-producer-perf-test.sh", "");
 
         var run = client("steady");
 
-        run.assertSucceeded();
+        run.assertFailedWith("a steady producer gave no final report");
         run.assertPrinted("- producer 1, of 8 records: no final report, see ");
+        run.assertPrinted("- consumer group 1: read ");
     }
 
     @ParameterizedTest
