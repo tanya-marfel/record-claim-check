@@ -44,8 +44,17 @@ final class ShellScripts {
         builder.environment().put("PATH", standIns + ":/usr/bin:/bin");
         builder.environment().putAll(environment);
         var process = builder.start();
-        assertTrue(process.waitFor(60, TimeUnit.SECONDS), "the script did not finish");
+        awaitExit(process);
         return new Run(process.exitValue(), Files.readString(output, UTF_8));
+    }
+
+    private static void awaitExit(Process process) throws InterruptedException {
+        var finished = process.waitFor(60, TimeUnit.SECONDS);
+        if (!finished) {
+            process.descendants().forEach(ProcessHandle::destroyForcibly);
+            process.destroyForcibly();
+        }
+        assertTrue(finished, "the script did not finish");
     }
 
     record Run(int exitCode, String output) {

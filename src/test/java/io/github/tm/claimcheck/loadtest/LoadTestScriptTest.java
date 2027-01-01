@@ -22,6 +22,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -75,6 +76,10 @@ class LoadTestScriptTest {
             MAX_VALUE_BYTES='1 2'                     | MAX_VALUE_BYTES has a character that is not allowed
             MAX_FETCH_RESTORED_BYTES='*'              | MAX_FETCH_RESTORED_BYTES has a character that is not allowed
             MAX_FETCH_RESTORED_RECORDS=0              | MAX_FETCH_RESTORED_RECORDS must be a positive whole number
+            BATCH_SHAPES='  '                         | BATCH_SHAPES lists nothing
+            LAG_CONSUMERS='  '                        | LAG_CONSUMERS lists nothing
+            LAG_CONSUMERS='1 0'                       | LAG_CONSUMERS must list positive whole numbers
+            CONSUMER_TIMEOUT_MILLIS=0                 | CONSUMER_TIMEOUT_MILLIS must be a positive whole number
             S3_DELAY_MILLIS=-1                        | S3_DELAY_MILLIS has a character that is not allowed
             S3_DELAY_MILLIS=60001                     | S3_DELAY_MILLIS must be at most 60000
             S3_DELAY_MILLIS=500                       | S3_DELAY_MILLIS needs STORE=localstack
@@ -200,10 +205,25 @@ class LoadTestScriptTest {
         assertTrue(dockerCalls().contains("down --volumes --remove-orphans"), dockerCalls());
     }
 
+    @Test
+    void anInterruptedRunStopsTheLoadInTheClientContainer() throws Exception {
+        dockerThatRunsOn("client.sh batch", "kill -TERM $PPID");
+
+        var run = loadTest(SETTINGS);
+
+        assertEquals(130, run.exitCode(), run.output());
+        assertTrue(dockerCalls().contains("kill client"), dockerCalls());
+        assertFalse(run.output().contains("DONE"), run.output());
+    }
+
     private void dockerThatFailsOn(String argument) throws IOException {
+        dockerThatRunsOn(argument, "exit 1");
+    }
+
+    private void dockerThatRunsOn(String argument, String action) throws IOException {
         ShellScripts.standIn(directory.resolve("bin"), "docker", """
                 echo "$*" >> '%s'
-                case "$*" in *'%s'*) exit 1 ;; esac
+                case "$*" in *'%s'*) %s ;; esac
                 case "$*" in
                     *'ps --all --quiet proxy') echo claim-check-proxy ;;
                     logs*) cat '%s' ;;
@@ -214,7 +234,7 @@ class LoadTestScriptTest {
                         echo 'claim_check_fetch_partitions_cut_total{cause="fetch_limit"} 0.0'
                         echo 'claim_check_fetch_partitions_cut_total{cause="time_limit"} 2.0' ;;
                 esac
-                """.formatted(calls, argument, proxyLog));
+                """.formatted(calls, argument, action, proxyLog));
     }
 
     private ShellScripts.Run loadTest(String settings) throws IOException, InterruptedException {

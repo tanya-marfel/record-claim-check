@@ -183,7 +183,7 @@ production:
 | `LAG_CONSUMERS`                                               | Counts up to and beyond what can catch up at once on one proxy |
 | `LAG_SHAPE`, `LAG_PARTITIONS`                                 | The shape and partition count of the busiest topic         |
 | `LAG_BACKLOG_MIB`                                             | Much more than the 64 MiB one response restores            |
-| `LAG_TIMEOUT_SECONDS`                                         | How long a consumer may take to catch up                   |
+| `LAG_TIMEOUT_SECONDS`                                         | How long a consumer may take to catch up, and the producer to write the backlog |
 | `STEADY_SHAPE`, `STEADY_BATCHES_PER_SECOND`, `STEADY_SECONDS` | The peak write rate of one proxy                           |
 | `STEADY_PRODUCERS`, `STEADY_CONSUMERS`, `STEADY_PARTITIONS`   | Its producers, consumer groups, and partitions             |
 | `GRAFANA_PORT`                                                | A free port, if 3000 is taken                              |
@@ -205,7 +205,8 @@ deploy/loadtest/loadtest.sh deploy/loadtest/aws.env batch
 ```
 
 It stops with `FAIL:` if the proxy cannot offload a value and return it, and the proxy log says why. Then run
-everything, in `tmux` or a similar session so that a lost connection does not end it:
+everything, in `tmux` or a similar session so that a lost connection does not end it. Interrupting the script, with
+Ctrl-C for example, stops the producers and consumers; `down` removes the other containers:
 
 ```sh
 deploy/loadtest/loadtest.sh deploy/loadtest/aws.env all

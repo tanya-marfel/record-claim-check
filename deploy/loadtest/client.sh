@@ -6,6 +6,7 @@ kafka_bin=${KAFKA_BIN:-/opt/kafka/bin}
 raw=${RAW_DIR:-/results/raw}
 proxy=proxy:9192
 management=http://proxy:9190
+sample_produce_seconds=180
 
 fail() {
     echo "FAIL: $*" >&2
@@ -28,8 +29,9 @@ produce() (
     linger=$5
     rate=$6
     output=$7
-    shift 7
-    KAFKA_HEAP_OPTS="-Xmx$PRODUCER_HEAP" "$kafka_bin/kafka-producer-perf-test.sh" \
+    limit_seconds=$8
+    shift 8
+    KAFKA_HEAP_OPTS="-Xmx$PRODUCER_HEAP" timeout -k 10 "$limit_seconds" "$kafka_bin/kafka-producer-perf-test.sh" \
         --bootstrap-server "$proxy" --topic "$topic" --num-records "$records" --record-size "$value_bytes" \
         --throughput "$rate" --print-metrics --command-property acks=all "linger.ms=$linger" "batch.size=$batch_bytes" \
         "max.request.size=$((batch_bytes + 1048576))" "buffer.memory=$((batch_bytes * 4 + 134217728))" \
@@ -43,7 +45,7 @@ consume() (
     records=$3
     limit_seconds=$4
     output=$5
-    KAFKA_HEAP_OPTS="-Xmx$CONSUMER_HEAP" timeout "$limit_seconds" "$kafka_bin/kafka-consumer-perf-test.sh" \
+    KAFKA_HEAP_OPTS="-Xmx$CONSUMER_HEAP" timeout -k 10 "$limit_seconds" "$kafka_bin/kafka-consumer-perf-test.sh" \
         --bootstrap-server "$proxy" --topic "$topic" --group "$group" --num-records "$records" \
         --timeout "$CONSUMER_TIMEOUT_MILLIS" >"$output" 2>&1 || true
 )
@@ -92,7 +94,7 @@ successful_puts() {
 }
 
 prime() {
-    produce "$1" 1 $((THRESHOLD_BYTES + 1)) 1 0 -1 "$raw/$1.prime.produce"
+    produce "$1" 1 $((THRESHOLD_BYTES + 1)) 1 0 -1 "$raw/$1.prime.produce" "$sample_produce_seconds"
     [ "$(acknowledged "$raw/$1.prime.produce")" -eq 1 ] || return 1
     consume "$1" "$1" 1 120 "$raw/$1.prime.consume"
     [ "$(consumed "$raw/$1.prime.consume")" -ge 1 ]
@@ -100,7 +102,7 @@ prime() {
 
 warm_up() {
     topic=loadtest.warm-up-$RUN_ID
-    produce "$topic" 1 $((THRESHOLD_BYTES + 1)) 1 0 -1 "$raw/warm-up.produce"
+    produce "$topic" 1 $((THRESHOLD_BYTES + 1)) 1 0 -1 "$raw/warm-up.produce" "$sample_produce_seconds"
     [ "$(acknowledged "$raw/warm-up.produce")" -eq 1 ] ||
         fail "the proxy did not acknowledge a value: see the proxy log"
     [ "$(successful_puts)" -gt 0 ] || fail "the proxy did not offload a value: see the proxy log"
@@ -131,7 +133,8 @@ batch() {
             primed=true
         fi
         out=$raw/batch-$shape-$sample
-        produce "$topic" "$records" "$bytes" "$records" 60000 -1 "$out.produce" retries=0 enable.idempotence=false
+        produce "$topic" "$records" "$bytes" "$records" 60000 -1 "$out.produce" "$sample_produce_seconds" \
+            retries=0 enable.idempotence=false
         if [ "$(acknowledged "$out.produce")" -ne "$records" ]; then
             primed=false
             continue
@@ -163,7 +166,8 @@ backlog() {
     total=$(lag_records)
     [ "$total" -gt 0 ] || fail "LAG_BACKLOG_MIB holds no value of LAG_SHAPE"
     create_topic "$topic" "$LAG_PARTITIONS"
-    produce "$topic" "$total" "$(bytes_of "$LAG_SHAPE")" "$(records_of "$LAG_SHAPE")" 500 -1 "$raw/backlog.produce"
+    produce "$topic" "$total" "$(bytes_of "$LAG_SHAPE")" "$(records_of "$LAG_SHAPE")" 500 -1 "$raw/backlog.produce" \
+        "$LAG_TIMEOUT_SECONDS"
     sent=$(acknowledged "$raw/backlog.produce")
     echo "- backlog: $sent of $total records acknowledged," \
         "$(producer_metric records-per-request-avg "$raw/backlog.produce") in a produce request on average"
@@ -206,13 +210,14 @@ steady() {
     done
     for producer in $(seq 1 "$STEADY_PRODUCERS"); do
         produce "$topic" "$per_producer" "$(bytes_of "$STEADY_SHAPE")" "$records" 500 "$rate" \
-            "$raw/steady-$producer.produce" &
+            "$raw/steady-$producer.produce" $((STEADY_SECONDS + 180)) &
     done
     wait
     echo "- asked for $per_second records/s for $STEADY_SECONDS s"
     for producer in $(seq 1 "$STEADY_PRODUCERS"); do
         out=$raw/steady-$producer.produce
-        echo "- producer $producer, of $per_producer records: $(summary_line "$out")"
+        report=$(summary_line "$out")
+        echo "- producer $producer, of $per_producer records: ${report:-no final report, see $out}"
         echo "  - produce request ms: average $(producer_metric request-latency-avg "$out")," \
             "worst $(producer_metric request-latency-max "$out")"
     done

@@ -43,7 +43,11 @@ class LoadTestClientTest {
         produceWithRequestMillis("20 20 20", 2);
         consume(2);
         successfulPuts(1);
-        ShellScripts.standIn(tools(), "timeout", "shift\nexec \"$@\"\n");
+        ShellScripts.standIn(tools(), "timeout", """
+                echo "$*" >> '%s'
+                shift 3
+                exec "$@"
+                """.formatted(timeLimits()));
         ShellScripts.standIn(tools(), "kafka-topics.sh", "");
     }
 
@@ -202,6 +206,40 @@ class LoadTestClientTest {
 
         run.assertFailedWith("the proxy did not offload a value");
         assertFalse(Files.exists(directory.resolve("raw/warm-up.consume")));
+    }
+
+    @Test
+    void aSteadyProducerWithoutAFinalReportIsNamed() throws Exception {
+        ShellScripts.standIn(tools(), "kafka-producer-perf-test.sh", "");
+
+        var run = client("steady");
+
+        run.assertSucceeded();
+        run.assertPrinted("- producer 1, of 8 records: no final report, see ");
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', textBlock = """
+            batch 2x100 | 180
+            backlog     | 60
+            steady      | 181
+            """)
+    void aProducerThatHangsIsKilledAfterItsTimeLimit(String command, int limitSeconds) throws Exception {
+        produceWithRequestMillis("20 20 20", 10485);
+        successfulPuts(10485);
+
+        client(command.split(" "));
+
+        var producers = Files.readAllLines(timeLimits(), UTF_8).stream()
+                .filter(call -> call.contains("kafka-producer-perf-test.sh"))
+                .toList();
+        assertFalse(producers.isEmpty(), "no producer ran under a time limit");
+        assertTrue(producers.stream().allMatch(call -> call.startsWith("-k 10 " + limitSeconds + " ")),
+                producers.toString());
+    }
+
+    private Path timeLimits() {
+        return directory.resolve("time-limits");
     }
 
     private void produceWithRequestMillis(String millisOfEachCall, int acknowledged) throws IOException {

@@ -81,6 +81,12 @@ require_positive() {
     case "$value" in 0*) fail "$1 must be a positive whole number" ;; esac
 }
 
+require_listed() {
+    eval "value=\${$1:-}"
+    set -- "$1" $value
+    [ $# -gt 1 ] || fail "$1 lists nothing"
+}
+
 require_offloaded_shape() {
     case "$2" in
         *x*x* | x* | *x | 0* | *x0*) fail "$1 must be {records}x{bytes}, not '$2'" ;;
@@ -100,7 +106,7 @@ require_only BUCKET_REGION 'a-z0-9-'
 require_only ROLE_ARN 'A-Za-z0-9_+=,.@:/-'
 require_only KEY_PREFIX 'A-Za-z0-9_./-'
 [ -z "${EXTERNAL_ID:-}" ] || require_only EXTERNAL_ID 'A-Za-z0-9_+=,.@:/-'
-for number in THRESHOLD_BYTES BATCH_SAMPLES LAG_PARTITIONS LAG_BACKLOG_MIB LAG_TIMEOUT_SECONDS \
+for number in THRESHOLD_BYTES CONSUMER_TIMEOUT_MILLIS BATCH_SAMPLES LAG_PARTITIONS LAG_BACKLOG_MIB LAG_TIMEOUT_SECONDS \
     STEADY_BATCHES_PER_SECOND STEADY_SECONDS STEADY_PRODUCERS STEADY_CONSUMERS STEADY_PARTITIONS; do
     require_positive "$number"
 done
@@ -108,6 +114,11 @@ require_only BATCH_SHAPES '0-9x '
 require_only LAG_SHAPE '0-9x'
 require_only STEADY_SHAPE '0-9x'
 require_only LAG_CONSUMERS '0-9 '
+require_listed BATCH_SHAPES
+require_listed LAG_CONSUMERS
+for consumers in $LAG_CONSUMERS; do
+    case "$consumers" in 0*) fail "LAG_CONSUMERS must list positive whole numbers" ;; esac
+done
 for shape in $BATCH_SHAPES; do
     require_offloaded_shape BATCH_SHAPES "$shape"
 done
@@ -139,6 +150,13 @@ compose() {
 
 client() {
     compose exec -T client sh /loadtest/client.sh "$@" </dev/null
+}
+
+stop_load() {
+    trap - INT TERM HUP
+    echo "interrupted: stopping the load in the client container" >&2
+    compose kill client >/dev/null 2>&1 || true
+    exit 130
 }
 
 write_proxy_config() {
@@ -332,6 +350,7 @@ measure_steady() {
     measure steady steady
 }
 
+trap stop_load INT TERM HUP
 mkdir -p "$RESULTS_DIR/raw"
 [ "${SKIP_BUILD:-false}" = true ] || "$repository_root/deploy/docker/build-image.sh" "$PROXY_IMAGE"
 write_proxy_config
