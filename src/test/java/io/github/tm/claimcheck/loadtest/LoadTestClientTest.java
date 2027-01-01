@@ -39,6 +39,7 @@ class LoadTestClientTest {
 
     @BeforeEach
     void installTools() throws IOException {
+        acknowledgePrimers(1);
         produceWithRequestMillis("20 20 20", 2);
         consume(2);
         successfulPuts(1);
@@ -155,6 +156,24 @@ class LoadTestClientTest {
         assertEquals(List.of(topic + " 1", topic + " 2", topic + " 2", topic + " 2"), records);
     }
 
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', textBlock = """
+            0 | 2
+            1 | 0
+            """)
+    void aSampleWhosePrimingFailedIsNotTimed(int primersAcknowledged, int read) throws Exception {
+        acknowledgePrimers(primersAcknowledged);
+        consume(read);
+
+        var run = client("batch", SHAPE);
+
+        run.assertSucceeded();
+        run.assertPrinted("- 2x100: 0 of 0 batches acknowledged, 0 fetched back\n");
+        run.assertPrinted("  - samples not timed because priming failed: 3\n");
+        var arguments = Files.readString(producerArguments(), UTF_8);
+        assertFalse(arguments.contains("--num-records 2 "), arguments);
+    }
+
     @Test
     void aSampleThatFailedIsFollowedByAFreshTopic() throws Exception {
         produceWithRequestMillis("20 20 20", 0);
@@ -189,14 +208,14 @@ class LoadTestClientTest {
         var millis = Files.writeString(directory.resolve("millis"), millisOfEachCall.replace(' ', '\n') + "\n", UTF_8);
         ShellScripts.standIn(tools(), "kafka-producer-perf-test.sh", """
                 echo "$*" >> '%3$s'
-                case "$*" in *'--num-records 1 '*) echo '1 records sent, 99.9th.'; exit 0 ;; esac
+                case "$*" in *'--num-records 1 '*) echo "$(cat '%4$s') records sent, 99.9th."; exit 0 ;; esac
                 millis=$(head -n 1 '%1$s')
                 sed 1d '%1$s' > '%1$s.rest'
                 mv '%1$s.rest' '%1$s'
                 echo '%2$d records sent, 1.0 records/sec (1.00 MB/sec), 5.00 ms avg latency, 9 ms 99.9th.'
                 echo 'producer-metrics:records-per-request-avg:{client-id=perf} : 2.000'
                 echo "producer-metrics:request-latency-max:{client-id=perf} : $millis.000"
-                """.formatted(millis, acknowledged, producerArguments()));
+                """.formatted(millis, acknowledged, producerArguments(), directory.resolve("primers-acknowledged")));
     }
 
     private void consume(int records) throws IOException {
@@ -211,6 +230,10 @@ class LoadTestClientTest {
                 echo 'claim_check_store_call_duration_seconds_count{operation="put",outcome="success"} %d'
                 echo 'claim_check_store_call_duration_seconds_count{operation="put",outcome="timeout"} 3'
                 """.formatted(count));
+    }
+
+    private void acknowledgePrimers(int count) throws IOException {
+        Files.writeString(directory.resolve("primers-acknowledged"), count + "\n", UTF_8);
     }
 
     private Path producerArguments() {

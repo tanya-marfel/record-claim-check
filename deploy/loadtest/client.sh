@@ -93,7 +93,9 @@ successful_puts() {
 
 prime() {
     produce "$1" 1 $((THRESHOLD_BYTES + 1)) 1 0 -1 "$raw/$1.prime.produce"
+    [ "$(acknowledged "$raw/$1.prime.produce")" -eq 1 ] || return 1
     consume "$1" "$1" 1 120 "$raw/$1.prime.consume"
+    [ "$(consumed "$raw/$1.prime.consume")" -ge 1 ]
 }
 
 warm_up() {
@@ -117,11 +119,15 @@ batch() {
     : >"$raw/batch-$shape.per-request"
     topics_used=0
     primed=false
+    unprimed=0
     for sample in $(seq 1 "$BATCH_SAMPLES"); do
         if [ "$primed" = false ]; then
             topics_used=$((topics_used + 1))
             topic=loadtest.batch-$RUN_ID-$shape-$topics_used
-            prime "$topic"
+            if ! prime "$topic"; then
+                unprimed=$((unprimed + 1))
+                continue
+            fi
             primed=true
         fi
         out=$raw/batch-$shape-$sample
@@ -141,7 +147,8 @@ batch() {
         fetched=$((fetched + 1))
         fetch_millis "$out.consume" >>"$raw/batch-$shape.fetch-ms"
     done
-    echo "- $shape: $produced of $BATCH_SAMPLES batches acknowledged, $fetched fetched back"
+    echo "- $shape: $produced of $((BATCH_SAMPLES - unprimed)) batches acknowledged, $fetched fetched back"
+    [ "$unprimed" -eq 0 ] || echo "  - samples not timed because priming failed: $unprimed"
     echo "  - produce request ms: $(median_and_worst "$raw/batch-$shape.produce-ms")"
     echo "  - fetch ms: $(median_and_worst "$raw/batch-$shape.fetch-ms")"
     echo "  - records in a produce request, fewest: $(fewest "$raw/batch-$shape.per-request")"

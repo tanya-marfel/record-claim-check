@@ -29,6 +29,10 @@ case "$command" in
     batch | lagging | steady | all | down) ;;
     *) usage ;;
 esac
+if [ "$command" = down ]; then
+    cd /
+    exec docker compose --project-name claim-check-loadtest down --volumes --remove-orphans
+fi
 [ -f "$env_file" ] || fail "no env file at $env_file"
 env_file=$(cd "$(dirname "$env_file")" && pwd)/$(basename "$env_file")
 
@@ -132,11 +136,6 @@ compose() {
         docker compose --file "$harness/compose.yaml" "$@"
     fi
 }
-
-if [ "$command" = down ]; then
-    compose down --volumes --remove-orphans
-    exit 0
-fi
 
 client() {
     compose exec -T client sh /loadtest/client.sh "$@" </dev/null

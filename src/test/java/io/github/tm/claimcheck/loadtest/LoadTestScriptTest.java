@@ -177,6 +177,29 @@ class LoadTestScriptTest {
         assertFalse(run.output().contains("DONE"), run.output());
     }
 
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', textBlock = """
+            THRESHOLD_BYTES=99999999
+            BUCKET_NAME=
+            fail() { exit 3; }; fail
+            """)
+    void downRemovesTheContainersWhateverTheSettingsSay(String override) throws Exception {
+        var run = loadTest(SETTINGS + override + "\n", "down");
+
+        run.assertSucceeded();
+        assertTrue(dockerCalls().contains("compose --project-name claim-check-loadtest down --volumes --remove-orphans"),
+                dockerCalls());
+    }
+
+    @Test
+    void downNeedsNoEnvFile() throws Exception {
+        var run = ShellScripts.run("loadtest.sh", directory.resolve("bin"), Map.of(),
+                List.of(directory.resolve("deleted.env").toString(), "down"));
+
+        run.assertSucceeded();
+        assertTrue(dockerCalls().contains("down --volumes --remove-orphans"), dockerCalls());
+    }
+
     private void dockerThatFailsOn(String argument) throws IOException {
         ShellScripts.standIn(directory.resolve("bin"), "docker", """
                 echo "$*" >> '%s'
@@ -195,10 +218,14 @@ class LoadTestScriptTest {
     }
 
     private ShellScripts.Run loadTest(String settings) throws IOException, InterruptedException {
+        return loadTest(settings, "batch");
+    }
+
+    private ShellScripts.Run loadTest(String settings, String command) throws IOException, InterruptedException {
         var envFile = Files.writeString(directory.resolve("test.env"), settings, UTF_8);
         return ShellScripts.run("loadtest.sh", directory.resolve("bin"),
                 Map.of("RESULTS_ROOT", results.toString(), "RUN_ID", "test"),
-                List.of(envFile.toString(), "batch"));
+                List.of(envFile.toString(), command));
     }
 
     private String generated(String file) throws IOException {

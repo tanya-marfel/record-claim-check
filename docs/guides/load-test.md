@@ -262,6 +262,9 @@ another, rounded up, for a batch of `r` values.
 In `steady`, it is also necessary if `REQUEST_TIMED_OUT` keeps rising while store calls are far below 15 s: the store
 is fast enough for each value, and the request as a whole does not fit.
 
+A sample that was not timed because priming failed counts neither way: the proxy log says why the single value did not
+go through, so look there and run the shape again.
+
 **Not necessary** if the largest shape stays well below that and none of these appears. Failed store calls that are not
 timeouts are S3's or IAM's, and the [troubleshooting table](set-up-claim-check.md#troubleshooting) says what to check.
 
