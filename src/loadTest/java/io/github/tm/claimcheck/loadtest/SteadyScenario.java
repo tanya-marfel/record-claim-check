@@ -30,6 +30,7 @@ import org.apache.kafka.common.header.internals.RecordHeader;
 final class SteadyScenario {
 
     private static final String BATCH_HEADER = "batch";
+    private static final Duration READERS_PATIENCE = Duration.ofSeconds(60);
     private static final Duration DRAIN_PATIENCE = Duration.ofSeconds(60);
     private static final String HEADER = "| batch shape | batches/s asked | batches/s acknowledged | MiB/s acknowledged "
             + "| batches ok | batches failed | producer retries | produce ms p50 | p95 | p99 | max "
@@ -41,6 +42,7 @@ final class SteadyScenario {
     private final KafkaLoad kafka;
     private final ProxyProbe proxy;
     private final Report report;
+    private final Duration readersPatience;
 
     private final Map<Long, Long> sentAt = new ConcurrentHashMap<>();
     private final AtomicLong batchIds = new AtomicLong();
@@ -53,6 +55,11 @@ final class SteadyScenario {
     private final AtomicBoolean producersDone = new AtomicBoolean();
 
     SteadyScenario(Settings settings, KafkaLoad kafka, ProxyProbe proxy, Report report) {
+        this(settings, kafka, proxy, report, READERS_PATIENCE);
+    }
+
+    SteadyScenario(Settings settings, KafkaLoad kafka, ProxyProbe proxy, Report report, Duration readersPatience) {
+        this.readersPatience = readersPatience;
         this.settings = settings;
         this.kafka = kafka;
         this.proxy = proxy;
@@ -67,13 +74,14 @@ final class SteadyScenario {
         try (var consumers = Executors.newFixedThreadPool(settings.steadyConsumers())) {
             var assigned = new CountDownLatch(settings.steadyConsumers());
             var readers = start(consumers, settings.steadyConsumers(), () -> tail(topic, assigned));
-            assigned.await(60, TimeUnit.SECONDS);
-            long started = System.nanoTime();
-            try (var producers = Executors.newFixedThreadPool(settings.steadyProducers())) {
-                start(producers, settings.steadyProducers(), () -> produce(topic, started)).forEach(SteadyScenario::await);
+            try {
+                requireReady(readers, assigned);
+                long started = System.nanoTime();
+                produceFromEveryProducer(topic, started);
+                seconds = (System.nanoTime() - started) / 1e9;
+            } finally {
+                producersDone.set(true);
             }
-            seconds = (System.nanoTime() - started) / 1e9;
-            producersDone.set(true);
             readers.forEach(SteadyScenario::await);
         }
         var gained = proxy.metrics().since(before);
@@ -93,6 +101,20 @@ final class SteadyScenario {
                 Report.storeCallSeconds(gained, "put"),
                 Report.storeCallSeconds(gained, "get"),
                 Report.filterCounters(gained)) + " |");
+    }
+
+    private void requireReady(List<Future<?>> readers, CountDownLatch assigned) throws InterruptedException {
+        if (!assigned.await(readersPatience.toMillis(), TimeUnit.MILLISECONDS)) {
+            readers.stream().filter(Future::isDone).forEach(SteadyScenario::await);
+            throw new IllegalStateException("the consumers were not ready within " + readersPatience
+                    + ", so nothing was produced");
+        }
+    }
+
+    private void produceFromEveryProducer(String topic, long started) {
+        try (var producers = Executors.newFixedThreadPool(settings.steadyProducers())) {
+            start(producers, settings.steadyProducers(), () -> produce(topic, started)).forEach(SteadyScenario::await);
+        }
     }
 
     private void produce(String topic, long started) {

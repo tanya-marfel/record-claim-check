@@ -12,12 +12,15 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -39,8 +42,11 @@ import io.github.tm.claimcheck.store.InMemoryObjectStoreConfig;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Runs every scenario of the load generator against an in-VM broker and proxy with a store in memory. */
@@ -147,6 +153,49 @@ class LoadGeneratorScenariosTest {
     }
 
     @Test
+    void theSteadyStepDoesNotProduceBeforeItsReadersAreReady() throws Exception {
+        var run = runWith(Map.of("STEADY_SECONDS", "2", "STEADY_SHAPE", "1x4096", "STEADY_PARTITIONS", "2"));
+        var steady = new SteadyScenario(run.settings, run.kafka, run.proxy, run.report, Duration.ZERO);
+
+        var failure = assertThrows(IllegalStateException.class, steady::run);
+
+        assertTrue(failure.getMessage().contains("not ready"), failure.getMessage());
+        assertEquals(List.of(), valuesOnTheBroker(run.kafka.topic("steady"), 2));
+    }
+
+    @Test
+    void theSteadyStepEndsWhenAProducerFails() throws Exception {
+        var run = runWith(Map.of("STEADY_SECONDS", "not-a-number", "STEADY_SHAPE", "1x4096", "STEADY_PARTITIONS", "2"));
+        var steady = new SteadyScenario(run.settings, run.kafka, run.proxy, run.report);
+
+        var failure = assertTimeoutPreemptively(Duration.ofSeconds(60),
+                () -> assertThrows(IllegalStateException.class, steady::run));
+
+        assertInstanceOf(IllegalArgumentException.class, failure.getCause());
+    }
+
+    @Test
+    void aFirstUseStepThatFailsStopsItsSmallRecords() throws Exception {
+        var run = runWith(Map.of("FIRST_USE_VALUE_BYTES", "100000"));
+        var firstUse = new FirstUseScenario(run.settings, run.kafka, run.report);
+
+        assertThrows(KafkaLoad.BatchFailedException.class, () -> firstUse.run(1));
+
+        assertFalse(isRunning(FirstUseScenario.SMALL_RECORDS_THREAD), "the small records are still being produced");
+    }
+
+    @Test
+    void theSmallRecordsOfTheFirstUseStepAreNotAboveTheThreshold() throws Exception {
+        var run = runWith(Map.of("FIRST_USE_VALUE_BYTES", "4096", "THRESHOLD_BYTES", "10"));
+
+        new FirstUseScenario(run.settings, run.kafka, run.report).run(1);
+
+        var inline = inlineValuesOnTheBroker(run.kafka.topic("first-use"), 1);
+        assertFalse(inline.isEmpty(), "no small record reached the broker");
+        assertEquals(10, inline.stream().mapToInt(value -> value.length).max().orElseThrow());
+    }
+
+    @Test
     void theShutdownStepReadsBackEveryAcknowledgedRecord() throws Exception {
         var run = runWith(Map.of("SHUTDOWN_SHAPE", "1x4096", "SHUTDOWN_SECONDS", "2"));
 
@@ -155,6 +204,37 @@ class LoadGeneratorScenariosTest {
         var row = run.row("Clients across a proxy restart", null);
         assertEquals(row.get("acknowledged"), row.get("acknowledged records read back"));
         assertCells(row, Map.of("given up by the producer", "0", "wrong values", "0", "producer errors", "none"));
+    }
+
+    private static List<ConsumerRecord<byte[], byte[]>> recordsOnTheBroker(String topic, int partitionCount) {
+        var broker = new KafkaLoad(new Settings(Map.of("PROXY_BOOTSTRAP", cluster.getBootstrapServers())));
+        try (var consumer = broker.consumer(Map.of())) {
+            var partitions = KafkaLoad.partitions(topic, partitionCount);
+            consumer.assign(partitions);
+            consumer.seekToBeginning(partitions);
+            var end = consumer.endOffsets(partitions);
+            var records = new ArrayList<ConsumerRecord<byte[], byte[]>>();
+            while (partitions.stream().anyMatch(partition -> consumer.position(partition) < end.get(partition))) {
+                consumer.poll(Duration.ofMillis(200)).forEach(records::add);
+            }
+            return records;
+        }
+    }
+
+    private static List<byte[]> valuesOnTheBroker(String topic, int partitionCount) {
+        return recordsOnTheBroker(topic, partitionCount).stream().map(ConsumerRecord::value).toList();
+    }
+
+    private static List<byte[]> inlineValuesOnTheBroker(String topic, int partitionCount) {
+        return recordsOnTheBroker(topic, partitionCount).stream()
+                .filter(KafkaLoad::isRestoredUnchanged)
+                .map(ConsumerRecord::value)
+                .toList();
+    }
+
+    private static boolean isRunning(String threadName) {
+        return Thread.getAllStackTraces().keySet().stream()
+                .anyMatch(thread -> thread.getName().equals(threadName) && thread.isAlive());
     }
 
     private static ClaimCheckConfig filterConfig() throws IOException {
