@@ -35,7 +35,8 @@ public final class LoadGenerator {
             case "steady" -> new SteadyScenario(settings, kafka, proxy, report).run();
             case "first-use" -> new FirstUseScenario(settings, kafka, report).run(Integer.parseInt(arguments[1]));
             case "shutdown-load" -> new ShutdownScenario(settings, kafka, report).run();
-            case "heap-report" -> new ProxyLogReport(report).heap(arguments[1], Path.of(arguments[2]), arguments[3], arguments[4]);
+            case "heap-report" -> new ProxyLogReport(report)
+                    .heap(arguments[1], Path.of(arguments[2]), arguments[3], arguments[4], arguments[5], arguments[6]);
             case "lifecycle-report" -> new ProxyLogReport(report)
                     .lifecycle(arguments[1], Path.of(arguments[2]), arguments[3], arguments[4]);
             default -> throw new IllegalArgumentException("unknown command " + arguments[0]);

@@ -37,7 +37,8 @@ final class ProxyLogReport {
         this.report = report;
     }
 
-    void heap(String step, Path log, String containerPeakBytes, String proxyState) {
+    void heap(String step, Path log, String containerPeakBytes, String proxyState, String startedAt,
+              String measuredUntil) {
         var gc = GcLog.parse(read(log).stream());
         report.table("Proxy heap", HEAP_HEADER, "| " + String.join(" | ",
                 step,
@@ -46,9 +47,15 @@ final class ProxyLogReport {
                 gc.peakAfterFullMib().isPresent() ? Integer.toString(gc.peakAfterFullMib().getAsInt()) : "-",
                 Integer.toString(gc.collections()),
                 Integer.toString(gc.fullCollections()),
-                String.format(Locale.ROOT, "%.1f %%", gc.pauseShare() * 100),
+                shareOfTimeInPauses(gc, Duration.between(Instant.parse(startedAt), Instant.parse(measuredUntil))),
                 containerPeakBytes.matches("\\d+") ? Long.toString(Long.parseLong(containerPeakBytes) / 1_048_576) : "-",
                 proxyState) + " |");
+    }
+
+    private static String shareOfTimeInPauses(GcLog gc, Duration lifeOfTheProcess) {
+        return lifeOfTheProcess.isPositive()
+                ? String.format(Locale.ROOT, "%.1f %%", gc.pauseShare(lifeOfTheProcess) * 100)
+                : "-";
     }
 
     /** Takes a log written with {@code docker logs --timestamps}. */

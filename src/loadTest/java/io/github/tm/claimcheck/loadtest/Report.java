@@ -78,10 +78,16 @@ final class Report {
         if (calls == 0) {
             return "0 | - | - | -";
         }
-        return String.format(Locale.ROOT, "%.0f | %.2f | %.2f | %.2f", calls,
+        return String.format(Locale.ROOT, "%.0f | %.2f | %.2f | %s", calls,
                 gained.quantile(STORE_CALLS, labels, 0.5),
                 gained.quantile(STORE_CALLS, labels, 0.99),
-                gained.quantile(STORE_CALLS, labels, 1));
+                boundOfEveryStoreCall(gained, labels));
+    }
+
+    private static String boundOfEveryStoreCall(ProxyMetrics gained, Map<String, String> labels) {
+        double largestFiniteBound = gained.quantile(STORE_CALLS, labels, 1);
+        boolean someCallWasSlower = Double.isInfinite(gained.upperBound(STORE_CALLS, labels));
+        return String.format(Locale.ROOT, someCallWasSlower ? "> %.2f" : "%.2f", largestFiniteBound);
     }
 
     private void insertAtEndOfSection(String heading, String line) {

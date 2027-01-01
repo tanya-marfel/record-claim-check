@@ -7,7 +7,6 @@
 
 package io.github.tm.claimcheck.loadtest;
 
-import java.io.UncheckedIOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -25,7 +24,6 @@ import java.util.stream.IntStream;
 /** Many consumers, each on its own connection, that all start a full backlog behind. */
 final class LaggingScenario {
 
-    private static final int FAILED_CHECKS_BEFORE_THE_PROXY_IS_GONE = 3;
     private static final Duration CLIENTS_READY_PATIENCE = Duration.ofSeconds(120);
     private static final String HEADER = "| consumers | caught up | records restored | wrong values | MiB/s, all consumers "
             + "| seconds to catch up, slowest | ms between polls with records p50 | p95 | p99 | max | consumer errors "
@@ -75,7 +73,7 @@ final class LaggingScenario {
         long backlog = LoadPlan.lagBacklogRecords(settings);
         var before = proxy.metrics();
         var progress = new Progress();
-        var watch = new ProxyWatch();
+        var watch = new ProxyWatch(proxy);
         var stop = new AtomicBoolean();
         var lined = new CyclicBarrier(consumers);
         long started = System.nanoTime();
@@ -94,7 +92,8 @@ final class LaggingScenario {
         }
         double seconds = (System.nanoTime() - started) / 1e9;
         var secondsToCatchUp = readers.stream().map(LaggingScenario::await).filter(value -> value >= 0).toList();
-        var gained = watch.isGone() || !proxy.isLive() ? ProxyMetrics.unavailable() : proxy.metrics().since(before);
+        var verdict = watch.conclude();
+        var gained = verdict.countersReadable() ? proxy.metrics().since(before) : ProxyMetrics.unavailable();
         double mib = progress.records.get() * (double) settings.lagShape().valueBytes() / 1_048_576;
         report.table("Consumers lagging at once", HEADER, "| " + String.join(" | ",
                 Integer.toString(consumers),
@@ -108,8 +107,8 @@ final class LaggingScenario {
                 Integer.toString(progress.errors.get()),
                 Report.storeCallSeconds(gained, "get"),
                 Report.filterCounters(gained),
-                String.format(Locale.ROOT, "%.0f", watch.nettyPeakBytes / 1_048_576),
-                watch.isGone() ? "no: counters lost" : "yes") + " |");
+                String.format(Locale.ROOT, "%.0f", watch.nettyPeakBytes() / 1_048_576),
+                verdict.stayedUp()) + " |");
     }
 
     /** Returns the seconds this consumer needed to read the backlog, or -1 if it did not finish. */
@@ -144,29 +143,6 @@ final class LaggingScenario {
                 }
             }
             return read >= backlog ? (System.nanoTime() - started) / 1e9 : -1;
-        }
-    }
-
-    /** A proxy under memory pressure can miss a check, so only several misses in a row mean it is gone. */
-    private final class ProxyWatch {
-        private int failedChecksInARow;
-        private double nettyPeakBytes;
-
-        void check() {
-            if (!proxy.isLive()) {
-                failedChecksInARow++;
-                return;
-            }
-            failedChecksInARow = 0;
-            try {
-                nettyPeakBytes = Math.max(nettyPeakBytes, proxy.metrics().sum("netty_allocator_memory_used", Map.of()));
-            } catch (UncheckedIOException e) {
-                System.err.println("a memory sample was missed");
-            }
-        }
-
-        boolean isGone() {
-            return failedChecksInARow >= FAILED_CHECKS_BEFORE_THE_PROXY_IS_GONE;
         }
     }
 

@@ -259,13 +259,14 @@ uneven load, not limits the filter has. Change them if your deployment warrants 
 
 Tables **Consumers lagging at once** and **Proxy heap**, rows `lagging-{count}`.
 
-| Column                              | Meaning                                                                                   |
-|-------------------------------------|-------------------------------------------------------------------------------------------|
-| peak after a GC, after a full GC    | Heap still in use after a collection. The first includes garbage the collection did not reach, the second is what was live |
-| time in GC pauses                   | Over the life of that proxy process                                                       |
-| container memory peak               | Heap, direct buffers, and the rest of the JVM. The pod limit has to cover it              |
-| proxy at the end                    | `exited exit=3` is an `OutOfMemoryError`                                                  |
-| caught up, MiB/s                    | Consumers that read the whole backlog, and the rate of all of them together               |
+| Column                           | Meaning                                                                                                                    |
+|----------------------------------|----------------------------------------------------------------------------------------------------------------------------|
+| peak after a GC, after a full GC | Heap still in use after a collection. The first includes garbage the collection did not reach, the second is what was live |
+| time in GC pauses                | Over the life of that proxy process                                                                                        |
+| container memory peak            | Heap, direct buffers, and the rest of the JVM. The pod limit has to cover it                                               |
+| proxy at the end                 | `exited exit=3` is an `OutOfMemoryError`                                                                                   |
+| proxy stayed up                  | `unknown` means that the last probe failed, too few times to call the proxy gone. The counters of that row are then `-`    |
+| caught up, MiB/s                 | Consumers that read the whole backlog, and the rate of all of them together                                                |
 
 **#39 is necessary** if, for a count up to `N`, any of these happens with `PROXY_HEAP` set to `H`:
 
@@ -291,7 +292,8 @@ Table **Latency per batch**, one row for each shape, one batch in flight at a ti
 - **fetch ms**: between one batch arriving at the consumer and the next. The first of a shape includes connecting.
 - **put s, get s**: the filter's own store call times, which include the wait for credentials and the SDK's retries.
   They are interpolated within coarse buckets (up to 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, and 15 s). The
-  **bound** column is the smallest bucket that held every call.
+  **bound** column is the smallest bucket that held every call. `> 15.00` there means that some call took longer than
+  the largest bucket, and a percentile that falls beyond it reads 15.
 
 The filter runs 8 store calls at a time, so a batch of `r` offloaded values takes at least `r / 8`, rounded up, store
 calls one after another. Use that to extrapolate to a shape you did not run.

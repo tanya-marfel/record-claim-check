@@ -225,10 +225,13 @@ proxy_container() {
 report_proxy_heap() {
     step=$1
     container=$(proxy_container)
-    docker logs "$container" >"$RESULTS_DIR/proxy-$step.log" 2>&1
+    started_at=$(docker inspect --format '{{.State.StartedAt}}' "$container")
+    docker logs --since "$started_at" "$container" >"$RESULTS_DIR/proxy-$step.log" 2>&1
+    measured_until=$(docker exec "$container" date -u +%Y-%m-%dT%H:%M:%S.%NZ 2>/dev/null) ||
+        measured_until=$(docker inspect --format '{{.State.FinishedAt}}' "$container")
     peak=$(docker exec "$container" cat /sys/fs/cgroup/memory.peak 2>/dev/null) || peak=unknown
     state=$(docker inspect --format '{{.State.Status}} exit={{.State.ExitCode}} oomKilled={{.State.OOMKilled}}' "$container")
-    loadgen heap-report "$step" "/results/proxy-$step.log" "$peak" "$state"
+    loadgen heap-report "$step" "/results/proxy-$step.log" "$peak" "$state" "$started_at" "$measured_until"
 }
 
 report_proxy_stop() {

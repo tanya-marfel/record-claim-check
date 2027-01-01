@@ -83,6 +83,16 @@ final class ProxyMetrics {
         return lowerBound;
     }
 
+    /** The bound of the smallest bucket that holds every observation, which is infinite beyond the last finite one. */
+    double upperBound(String histogram, Map<String, String> labels) {
+        var buckets = cumulativeBuckets(histogram, labels);
+        return buckets.stream()
+                .filter(bucket -> bucket.count() >= buckets.getLast().count())
+                .mapToDouble(Bucket::bound)
+                .findFirst()
+                .orElse(Double.NaN);
+    }
+
     private List<Bucket> cumulativeBuckets(String histogram, Map<String, String> labels) {
         var byBound = new LinkedHashMap<Double, Double>();
         samples.forEach((series, count) -> {

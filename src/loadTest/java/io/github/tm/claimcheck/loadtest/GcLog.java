@@ -7,6 +7,7 @@
 
 package io.github.tm.claimcheck.loadtest;
 
+import java.time.Duration;
 import java.util.OptionalInt;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -14,10 +15,10 @@ import java.util.stream.Stream;
 
 /** Heap occupancy read from the lines that {@code -Xlog:gc:stdout:uptime} writes into the proxy log. */
 record GcLog(int collections, int fullCollections, int peakBeforeMib, int peakAfterMib, OptionalInt peakAfterFullMib,
-        double pauseMillis, double uptimeSeconds) {
+        double pauseMillis) {
 
     private static final Pattern PAUSE = Pattern.compile(
-            "^\\[([0-9]+\\.[0-9]+)s].*GC\\(\\d+\\) Pause (Young|Full|Remark|Cleanup)\\b.* (\\d+)M->(\\d+)M\\(\\d+M\\) ([0-9.]+)ms");
+            "^\\[[0-9]+\\.[0-9]+s].*GC\\(\\d+\\) Pause (Young|Full|Remark|Cleanup)\\b.* (\\d+)M->(\\d+)M\\(\\d+M\\) ([0-9.]+)ms");
 
     static GcLog parse(Stream<String> lines) {
         var totals = new Totals();
@@ -25,8 +26,8 @@ record GcLog(int collections, int fullCollections, int peakBeforeMib, int peakAf
         return totals.toGcLog();
     }
 
-    double pauseShare() {
-        return uptimeSeconds == 0 ? 0 : pauseMillis / 1000 / uptimeSeconds;
+    double pauseShare(Duration lifeOfTheProcess) {
+        return pauseMillis / lifeOfTheProcess.toMillis();
     }
 
     private static final class Totals {
@@ -36,25 +37,23 @@ record GcLog(int collections, int fullCollections, int peakBeforeMib, int peakAf
         private int peakAfterMib;
         private int peakAfterFullMib = -1;
         private double pauseMillis;
-        private double uptimeSeconds;
 
         void add(Matcher pause) {
-            int before = Integer.parseInt(pause.group(3));
-            int after = Integer.parseInt(pause.group(4));
+            int before = Integer.parseInt(pause.group(2));
+            int after = Integer.parseInt(pause.group(3));
             collections++;
             peakBeforeMib = Math.max(peakBeforeMib, before);
             peakAfterMib = Math.max(peakAfterMib, after);
-            if (pause.group(2).equals("Full")) {
+            if (pause.group(1).equals("Full")) {
                 fullCollections++;
                 peakAfterFullMib = Math.max(peakAfterFullMib, after);
             }
-            pauseMillis += Double.parseDouble(pause.group(5));
-            uptimeSeconds = Double.parseDouble(pause.group(1));
+            pauseMillis += Double.parseDouble(pause.group(4));
         }
 
         GcLog toGcLog() {
             var afterFull = peakAfterFullMib < 0 ? OptionalInt.empty() : OptionalInt.of(peakAfterFullMib);
-            return new GcLog(collections, fullCollections, peakBeforeMib, peakAfterMib, afterFull, pauseMillis, uptimeSeconds);
+            return new GcLog(collections, fullCollections, peakBeforeMib, peakAfterMib, afterFull, pauseMillis);
         }
     }
 }

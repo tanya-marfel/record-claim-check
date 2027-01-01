@@ -19,6 +19,7 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -104,6 +105,37 @@ class LoadGeneratorMeasurementsTest {
         assertEquals(1.0, calls.quantile(Report.STORE_CALLS, Map.of("operation", "get"), 0.99));
     }
 
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', textBlock = """
+            2 | 4 | 4 | 1.00
+            0 | 0 | 3 | > 1.00
+            4 | 4 | 5 | > 1.00
+            """)
+    void theBoundOfTheStoreCallsIsTheSmallestBucketThatHoldsThemAll(int upToHalf, int upToOne, int all, String bound) {
+        var calls = bucketsOf(upToHalf, upToOne, all, all, 0);
+
+        var columns = Report.storeCallSeconds(calls, "get");
+
+        assertTrue(columns.endsWith("| " + bound), columns);
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', textBlock = """
+            2027-01-01T00:00:00Z           | 2027-01-01T00:00:10Z           | 2.0 %
+            2027-01-01T00:00:00.500000000Z | 2027-01-01T00:00:04.500000000Z | 5.0 %
+            2027-01-01T00:00:00Z           | 0001-01-01T00:00:00Z           | -
+            """)
+    void theShareOfGcPausesIsOverTheWholeLifeOfTheProxy(String startedAt, String measuredUntil, String share)
+            throws IOException {
+        var log = Files.writeString(directory.resolve("proxy.log"),
+                "[1.000s] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 120M->40M(512M) 200.000ms\n", UTF_8);
+
+        new ProxyLogReport(new Report(directory))
+                .heap("batch", log, "unknown", "running exit=0 oomKilled=false", startedAt, measuredUntil);
+
+        assertSummaryContains("| 1 | 0 | " + share + " | - | running exit=0 oomKilled=false |");
+    }
+
     @Test
     void theCountersOfAGoneProxyAreShownAsUnknown() {
         assertEquals("- | - | - | - | - | - | - | -", Report.filterCounters(ProxyMetrics.unavailable()));
@@ -127,8 +159,8 @@ class LoadGeneratorMeasurementsTest {
                 "[2.000s] GC(1) Pause Full (Allocation Failure) 300M->200M(512M) 30.000ms",
                 "[4.000s] GC(2) Pause Young (Allocation Failure) 400M->250M(512M) 20.000ms"));
 
-        assertEquals(new GcLog(3, 1, 400, 250, OptionalInt.of(200), 60, 4), gc);
-        assertEquals(0.015, gc.pauseShare(), 0.0001);
+        assertEquals(new GcLog(3, 1, 400, 250, OptionalInt.of(200), 60), gc);
+        assertEquals(0.015, gc.pauseShare(Duration.ofSeconds(4)), 0.0001);
     }
 
     @Test
@@ -193,7 +225,8 @@ class LoadGeneratorMeasurementsTest {
         var log = Files.writeString(directory.resolve("proxy.log"),
                 "[1.000s] GC(0) Pause Full (Allocation Failure) 148M->148M(160M) 100.000ms\n", UTF_8);
 
-        new ProxyLogReport(new Report(directory)).heap("lagging-8", log, "unknown", "exited exit=3 oomKilled=false");
+        new ProxyLogReport(new Report(directory)).heap("lagging-8", log, "unknown", "exited exit=3 oomKilled=false",
+                "2027-01-01T00:00:00Z", "2027-01-01T00:00:01Z");
 
         assertSummaryContains("| lagging-8 | 148 | 148 | 148 | 1 | 1 | 10.0 % | - | exited exit=3 oomKilled=false |");
     }

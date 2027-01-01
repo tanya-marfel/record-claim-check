@@ -109,6 +109,20 @@ class LoadTestScriptTest {
         assertTrue(summary().contains("artificial S3 delay: 500 ms added to each request"), summary());
     }
 
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', textBlock = """
+            nothing-fails | 2027-01-01T00:00:10Z
+            date -u       | 2027-01-01T00:00:07Z
+            """)
+    void aStepReportsItsHeapOverTheLifeOfTheProxy(String failingCall, String measuredUntil) throws Exception {
+        dockerThatFailsOn(failingCall);
+
+        loadTest(SETTINGS, "batch").assertSucceeded();
+
+        assertTrue(dockerCalls().contains("logs --since 2027-01-01T00:00:00Z"), dockerCalls());
+        assertTrue(dockerCalls().contains("2027-01-01T00:00:00Z " + measuredUntil), dockerCalls());
+    }
+
     @Test
     void aStepThatFailsStillReportsTheHeapAndIsNotDone() throws Exception {
         dockerThatFailsOn("loadgen batch");
@@ -126,6 +140,11 @@ class LoadTestScriptTest {
                 #!/bin/sh
                 echo "$*" >> '%s'
                 case "$*" in *'%s'*) exit 1 ;; esac
+                case "$1 $*" in
+                    inspect*StartedAt*) echo 2027-01-01T00:00:00Z ;;
+                    inspect*FinishedAt*) echo 2027-01-01T00:00:07Z ;;
+                    exec*'date -u'*) echo 2027-01-01T00:00:10Z ;;
+                esac
                 """.formatted(calls, argument), UTF_8);
         Files.setPosixFilePermissions(docker, PosixFilePermissions.fromString("rwxr-xr-x"));
     }
