@@ -83,6 +83,10 @@ class LoadTestScriptTest {
             LAG_CONSUMERS='  '                        | LAG_CONSUMERS lists nothing
             LAG_CONSUMERS='1 0'                       | LAG_CONSUMERS must list positive whole numbers
             CONSUMER_TIMEOUT_MILLIS=0                 | CONSUMER_TIMEOUT_MILLIS must be a positive whole number
+            BATCH_SHAPES=                             | BATCH_SHAPES is not set
+            LAG_CONSUMERS=""                          | LAG_CONSUMERS is not set
+            LAG_SHAPE=                                | LAG_SHAPE is not set
+            STEADY_SECONDS=                           | STEADY_SECONDS is not set
             S3_DELAY_MILLIS=-1                        | S3_DELAY_MILLIS has a character that is not allowed
             S3_DELAY_MILLIS=60001                     | S3_DELAY_MILLIS must be at most 60000
             S3_DELAY_MILLIS=500                       | S3_DELAY_MILLIS needs STORE=localstack
