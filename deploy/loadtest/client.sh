@@ -20,7 +20,7 @@ bytes_of() {
     echo "${1#*x}"
 }
 
-produce() {
+produce() (
     topic=$1
     records=$2
     value_bytes=$3
@@ -32,11 +32,12 @@ produce() {
     KAFKA_HEAP_OPTS="-Xmx$PRODUCER_HEAP" "$kafka_bin/kafka-producer-perf-test.sh" \
         --bootstrap-server "$proxy" --topic "$topic" --num-records "$records" --record-size "$value_bytes" \
         --throughput "$rate" --print-metrics --command-property acks=all "linger.ms=$linger" "batch.size=$batch_bytes" \
-        "max.request.size=$((batch_bytes + 1048576))" "buffer.memory=$((batch_bytes * 4 + 134217728))" "$@" \
+        "max.request.size=$((batch_bytes + 1048576))" "buffer.memory=$((batch_bytes * 4 + 134217728))" \
+        metrics.sample.window.ms=86400000 "$@" \
         >"$output" 2>&1 || true
-}
+)
 
-consume() {
+consume() (
     topic=$1
     group=$2
     records=$3
@@ -45,7 +46,7 @@ consume() {
     KAFKA_HEAP_OPTS="-Xmx$CONSUMER_HEAP" timeout "$limit_seconds" "$kafka_bin/kafka-consumer-perf-test.sh" \
         --bootstrap-server "$proxy" --topic "$topic" --group "$group" --num-records "$records" \
         --timeout "$CONSUMER_TIMEOUT_MILLIS" >"$output" 2>&1 || true
-}
+)
 
 create_topic() {
     "$kafka_bin/kafka-topics.sh" --bootstrap-server kafka:9092 --create --if-not-exists \
@@ -85,13 +86,22 @@ fewest() {
     sort -n "$1" | awk 'NR == 1 { print; found = 1 } END { if (!found) print "none" }'
 }
 
+successful_puts() {
+    metrics | awk '/^claim_check_store_call_duration_seconds_count[{]/ && /operation="put"/ && /outcome="success"/ {
+        puts += $NF } END { print puts + 0 }'
+}
+
+prime() {
+    produce "$1" 1 $((THRESHOLD_BYTES + 1)) 1 0 -1 "$raw/$1.prime.produce"
+    consume "$1" "$1" 1 120 "$raw/$1.prime.consume"
+}
+
 warm_up() {
     topic=loadtest.warm-up-$RUN_ID
     produce "$topic" 1 $((THRESHOLD_BYTES + 1)) 1 0 -1 "$raw/warm-up.produce"
     [ "$(acknowledged "$raw/warm-up.produce")" -eq 1 ] ||
         fail "the proxy did not acknowledge a value: see the proxy log"
-    metrics | grep 'store_call_duration_seconds_count' | grep 'operation="put"' | grep -q 'outcome="success"' ||
-        fail "the proxy did not offload a value: see the proxy log"
+    [ "$(successful_puts)" -gt 0 ] || fail "the proxy did not offload a value: see the proxy log"
     consume "$topic" "$topic" 1 120 "$raw/warm-up.consume"
     [ "$(consumed "$raw/warm-up.consume")" -ge 1 ] || fail "the value did not come back: see the proxy log"
 }
@@ -105,16 +115,29 @@ batch() {
     : >"$raw/batch-$shape.produce-ms"
     : >"$raw/batch-$shape.fetch-ms"
     : >"$raw/batch-$shape.per-request"
+    topics_used=0
+    primed=false
     for sample in $(seq 1 "$BATCH_SAMPLES"); do
-        topic=loadtest.batch-$RUN_ID-$shape-$sample
+        if [ "$primed" = false ]; then
+            topics_used=$((topics_used + 1))
+            topic=loadtest.batch-$RUN_ID-$shape-$topics_used
+            prime "$topic"
+            primed=true
+        fi
         out=$raw/batch-$shape-$sample
         produce "$topic" "$records" "$bytes" "$records" 60000 -1 "$out.produce" retries=0 enable.idempotence=false
-        [ "$(acknowledged "$out.produce")" -eq "$records" ] || continue
+        if [ "$(acknowledged "$out.produce")" -ne "$records" ]; then
+            primed=false
+            continue
+        fi
         produced=$((produced + 1))
         producer_metric request-latency-max "$out.produce" >>"$raw/batch-$shape.produce-ms"
         producer_metric records-per-request-avg "$out.produce" >>"$raw/batch-$shape.per-request"
         consume "$topic" "$topic" "$records" 120 "$out.consume"
-        [ "$(consumed "$out.consume")" -ge "$records" ] || continue
+        if [ "$(consumed "$out.consume")" -lt "$records" ]; then
+            primed=false
+            continue
+        fi
         fetched=$((fetched + 1))
         fetch_millis "$out.consume" >>"$raw/batch-$shape.fetch-ms"
     done
@@ -131,12 +154,15 @@ lag_records() {
 backlog() {
     topic=loadtest.lag-$RUN_ID
     total=$(lag_records)
+    [ "$total" -gt 0 ] || fail "LAG_BACKLOG_MIB holds no value of LAG_SHAPE"
     create_topic "$topic" "$LAG_PARTITIONS"
     produce "$topic" "$total" "$(bytes_of "$LAG_SHAPE")" "$(records_of "$LAG_SHAPE")" 500 -1 "$raw/backlog.produce"
     sent=$(acknowledged "$raw/backlog.produce")
     echo "- backlog: $sent of $total records acknowledged," \
         "$(producer_metric records-per-request-avg "$raw/backlog.produce") in a produce request on average"
     [ "$sent" -eq "$total" ] || fail "the backlog is incomplete: see the proxy log"
+    offloaded=$(successful_puts)
+    [ "$offloaded" -ge "$total" ] || fail "only $offloaded of $total values were offloaded: see the proxy log"
 }
 
 lag() {
@@ -164,6 +190,7 @@ steady() {
     records=$(records_of "$STEADY_SHAPE")
     per_second=$((STEADY_BATCHES_PER_SECOND * records))
     per_producer=$((per_second * STEADY_SECONDS / STEADY_PRODUCERS))
+    [ "$per_producer" -gt 0 ] || fail "each of the $STEADY_PRODUCERS steady producers would send nothing"
     total=$((per_producer * STEADY_PRODUCERS))
     rate=$(awk "BEGIN { printf \"%.3f\", $per_second / $STEADY_PRODUCERS }")
     create_topic "$topic" "$STEADY_PARTITIONS"

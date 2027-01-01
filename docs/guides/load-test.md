@@ -170,8 +170,9 @@ Copy the example and edit it. Git ignores `aws.env`:
 cp deploy/loadtest/aws.env.example deploy/loadtest/aws.env
 ```
 
-The script reads the file as shell, so quote a value that has spaces. The test is only as good as how closely these
-match production:
+The script reads the file as shell, so quote a value that has spaces. It refuses a shape whose values are not larger
+than `THRESHOLD_BYTES`, because they would never be offloaded. The test is only as good as how closely these match
+production:
 
 | Setting                                                       | Set it to                                                  |
 |---------------------------------------------------------------|------------------------------------------------------------|
@@ -187,8 +188,7 @@ match production:
 | `STEADY_PRODUCERS`, `STEADY_CONSUMERS`, `STEADY_PARTITIONS`   | Its producers, consumer groups, and partitions             |
 | `GRAFANA_PORT`                                                | A free port, if 3000 is taken                              |
 
-The top of `loadtest.sh` lists every setting with its default. A value is offloaded only if the shape makes it larger
-than `THRESHOLD_BYTES`.
+The top of `loadtest.sh` lists every setting with its default.
 
 > **The proxy image sets no heap size.** Unless the deployment sets one, the JVM takes a quarter of the container's
 > memory limit: 256 MiB of a 1 GiB pod. One fetch response can hold about 128 MiB at the default limits. Set the heap in
@@ -232,6 +232,7 @@ Steps `lagging-{count}`, with `PROXY_HEAP` set to `H`.
 **Necessary** if, for a count up to `N`: the proxy exits or ran out of heap, fewer consumers than the count caught up
 while smaller counts all did, the peak heap after a GC is above 70% of `H`, or more than 10% of the time was GC pauses.
 If `N` is above what you could measure, extend the growth of the peak per consumer between the two largest counts.
+A peak reported as unknown, because no GC pause was logged, decides nothing.
 **peak container memory** also counts what lies outside the heap: if it reaches `PROXY_MEMORY`, note it with the result.
 In a rehearsal, 4 consumers took a 1 GiB proxy with a 512 MiB heap to its limit, without a kill.
 
@@ -244,7 +245,8 @@ The filter keeps the most state per byte with one record in each batch, so run `
 
 ### #45: batches that exceed the 15 s budget
 
-Steps `batch-{shape}`, one batch in flight. Each batch gets one attempt. **produce request ms** is the time of the
+Steps `batch-{shape}`, one batch in flight. Each batch gets one attempt, on a topic that a single value has already gone
+through, so that the time leaves out the first use of the topic. **produce request ms** is the time of the
 produce request, and **fetch ms** is what the consumer tool took to read the batch. Together they are the batch's end
 to end time without queueing. To extrapolate to a shape you did not run, count at least `r / 8` store calls one after
 another, rounded up, for a batch of `r` values.
@@ -304,8 +306,8 @@ in `aws.env.example`. Retries, downloads after a cut, and repeated runs add to t
   values once for each consumer group.
 - **Data transfer**, about 17 GiB up and 107 GiB down. Within one region through a gateway endpoint it is not charged.
   Through a NAT gateway, across regions, or to a machine outside AWS, it is, and is then the largest item.
-- **Storage**, up to about 17 GiB for as long as you keep it. The producer tool seeds its values, so some repeat and
-  overwrite the same object.
+- **Storage**, about 4 GiB for as long as you keep it. The producer tool seeds its values, so the samples of a shape,
+  and the producers of `steady`, repeat each other and overwrite the same objects.
 - **KMS requests**, if the bucket uses SSE-KMS, and **CloudTrail data events**, if the account records them.
 
 ## Cleanup

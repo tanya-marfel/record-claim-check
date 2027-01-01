@@ -68,6 +68,13 @@ class LoadTestScriptTest {
             THRESHOLD_BYTES=0                         | THRESHOLD_BYTES must be a positive whole number
             BATCH_SAMPLES=0                           | BATCH_SAMPLES must be a positive whole number
             BATCH_SHAPES='1x1; true'                  | BATCH_SHAPES has a character that is not allowed
+            BATCH_SHAPES=1048577                      | BATCH_SHAPES must be {records}x{bytes}
+            LAG_SHAPE=0x2097152                       | LAG_SHAPE must be {records}x{bytes}
+            BATCH_SHAPES='1x1048577 4x1024'           | BATCH_SHAPES has values of 1024 bytes, which are not offloaded
+            STEADY_SHAPE=4x1048576                    | STEADY_SHAPE has values of 1048576 bytes, which are not offloaded
+            MAX_VALUE_BYTES='1 2'                     | MAX_VALUE_BYTES has a character that is not allowed
+            MAX_FETCH_RESTORED_BYTES='*'              | MAX_FETCH_RESTORED_BYTES has a character that is not allowed
+            MAX_FETCH_RESTORED_RECORDS=0              | MAX_FETCH_RESTORED_RECORDS must be a positive whole number
             S3_DELAY_MILLIS=-1                        | S3_DELAY_MILLIS has a character that is not allowed
             S3_DELAY_MILLIS=60001                     | S3_DELAY_MILLIS must be at most 60000
             S3_DELAY_MILLIS=500                       | S3_DELAY_MILLIS needs STORE=localstack
@@ -86,6 +93,14 @@ class LoadTestScriptTest {
         assertFalse(generated("proxy-config.yaml").contains("endpointOverride"));
         assertFalse(dockerCalls().contains("compose.localstack.yaml"));
         assertTrue(generated("mappings.yaml").contains("    externalId: \"example-external-id-change-me\"\n"));
+    }
+
+    @Test
+    void theFilterGetsTheThresholdSoThatASmallerValueLimitIsAccepted() throws Exception {
+        loadTest(SETTINGS + "THRESHOLD_BYTES=1024\nMAX_VALUE_BYTES=65536\n").assertSucceeded();
+
+        assertTrue(generated("proxy-config.yaml").contains("      thresholdBytes: 1024\n      maxValueBytes: 65536\n"),
+                generated("proxy-config.yaml"));
     }
 
     @Test
@@ -122,6 +137,15 @@ class LoadTestScriptTest {
         loadTest(SETTINGS).assertSucceeded();
 
         assertSummaryContains("- **the proxy ran out of heap**\n");
+    }
+
+    @Test
+    void aStepWithoutAGcPauseDoesNotReportAHeapPeak() throws Exception {
+        Files.writeString(proxyLog, "[1.000s] Using G1\n", UTF_8);
+
+        loadTest(SETTINGS).assertSucceeded();
+
+        assertSummaryContains("- peak heap after a GC: unknown, no GC pause was logged\n");
     }
 
     @Test

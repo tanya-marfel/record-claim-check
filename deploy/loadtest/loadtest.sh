@@ -77,6 +77,16 @@ require_positive() {
     case "$value" in 0*) fail "$1 must be a positive whole number" ;; esac
 }
 
+require_offloaded_shape() {
+    case "$2" in
+        *x*x* | x* | *x | 0* | *x0*) fail "$1 must be {records}x{bytes}, not '$2'" ;;
+        *x*) ;;
+        *) fail "$1 must be {records}x{bytes}, not '$2'" ;;
+    esac
+    [ "${2#*x}" -gt "$THRESHOLD_BYTES" ] ||
+        fail "$1 has values of ${2#*x} bytes, which are not offloaded with THRESHOLD_BYTES=$THRESHOLD_BYTES"
+}
+
 case "$STORE" in
     aws | localstack) ;;
     *) fail "STORE must be aws or localstack, not '$STORE'" ;;
@@ -94,6 +104,15 @@ require_only BATCH_SHAPES '0-9x '
 require_only LAG_SHAPE '0-9x'
 require_only STEADY_SHAPE '0-9x'
 require_only LAG_CONSUMERS '0-9 '
+for shape in $BATCH_SHAPES; do
+    require_offloaded_shape BATCH_SHAPES "$shape"
+done
+require_offloaded_shape LAG_SHAPE "$LAG_SHAPE"
+require_offloaded_shape STEADY_SHAPE "$STEADY_SHAPE"
+for limit in MAX_VALUE_BYTES MAX_FETCH_RESTORED_BYTES MAX_FETCH_RESTORED_RECORDS; do
+    eval "value=\${$limit:-}"
+    [ -z "$value" ] || require_positive "$limit"
+done
 require_only S3_DELAY_MILLIS '0-9'
 [ "${#S3_DELAY_MILLIS}" -le 5 ] && [ "$S3_DELAY_MILLIS" -le 60000 ] || fail "S3_DELAY_MILLIS must be at most 60000"
 [ "$STORE" = localstack ] || [ "$S3_DELAY_MILLIS" -eq 0 ] ||
@@ -155,6 +174,7 @@ filterDefinitions:
       topicOwnership:
         - namespace: loadtest
           topics: ["loadtest.*"]
+      thresholdBytes: $THRESHOLD_BYTES
 CONFIG
         for setting in "maxValueBytes ${MAX_VALUE_BYTES:-}" "maxFetchRestoredBytes ${MAX_FETCH_RESTORED_BYTES:-}" \
             "maxFetchRestoredRecords ${MAX_FETCH_RESTORED_RECORDS:-}"; do
@@ -253,7 +273,8 @@ report_proxy_heap() {
         /java\.lang\.OutOfMemoryError/ { exhausted = 1 }
         END {
             if (exhausted) print "- **the proxy ran out of heap**"
-            printf "- peak heap after a GC: %d MiB\n", peak
+            if (pauses) printf "- peak heap after a GC: %d MiB\n", peak
+            else print "- peak heap after a GC: unknown, no GC pause was logged"
             printf "- GC pauses: %d, %.1f ms", pauses, paused
             if (uptime > 0) printf ", %.2f%% of %d s up\n", paused / (uptime * 10), uptime
             else printf ", share unknown\n"

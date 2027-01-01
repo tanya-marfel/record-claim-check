@@ -10,6 +10,7 @@ package io.github.tm.claimcheck.loadtest;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -23,7 +24,9 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Map.entry;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Runs {@code deploy/loadtest/client.sh} against stand-ins for Kafka's tools that print in their format. */
 @DisabledOnOs(OS.WINDOWS)
@@ -38,6 +41,7 @@ class LoadTestClientTest {
     void installTools() throws IOException {
         produceWithRequestMillis("20 20 20", 2);
         consume(2);
+        successfulPuts(1);
         ShellScripts.standIn(tools(), "timeout", "shift\nexec \"$@\"\n");
         ShellScripts.standIn(tools(), "kafka-topics.sh", "");
     }
@@ -95,6 +99,72 @@ class LoadTestClientTest {
         run.assertPrinted("- backlog: 10484 of 10485 records acknowledged, 2 in a produce request on average");
     }
 
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', textBlock = """
+            10485 | 0
+            10485 | 10484
+            """)
+    void aBacklogThatWasNotOffloadedStopsTheStep(int acknowledged, int offloaded) throws Exception {
+        produceWithRequestMillis("20", acknowledged);
+        successfulPuts(offloaded);
+
+        var run = client("backlog");
+
+        run.assertFailedWith("only " + offloaded + " of 10485 values were offloaded");
+    }
+
+    @Test
+    void aBacklogThatWasOffloadedPasses() throws Exception {
+        produceWithRequestMillis("20", 10485);
+        successfulPuts(10485);
+
+        client("backlog").assertSucceeded();
+    }
+
+    @Test
+    void aBacklogTooSmallForOneValueIsRefused() throws Exception {
+        var run = client(Map.of("LAG_SHAPE", "4x2097152"), "backlog");
+
+        run.assertFailedWith("LAG_BACKLOG_MIB holds no value of LAG_SHAPE");
+        assertFalse(Files.exists(producerArguments()), "a producer was started");
+    }
+
+    @Test
+    void aSteadyRateTooLowForItsProducersIsRefused() throws Exception {
+        var run = client(Map.of("STEADY_PRODUCERS", "10"), "steady");
+
+        run.assertFailedWith("each of the 10 steady producers would send nothing");
+        assertFalse(Files.exists(producerArguments()), "a producer was started");
+    }
+
+    @Test
+    void theProducerMetricsCoverTheWholeRun() throws Exception {
+        client("batch", SHAPE).assertSucceeded();
+
+        assertTrue(Files.readString(producerArguments(), UTF_8).contains("metrics.sample.window.ms=86400000"));
+    }
+
+    @Test
+    void eachMeasuredTopicIsUsedOnceBeforeItIsTimed() throws Exception {
+        client("batch", SHAPE).assertSucceeded();
+
+        var records = Files.readAllLines(producerArguments(), UTF_8).stream()
+                .map(arguments -> arguments.replaceAll(".*--topic (\\S+) --num-records (\\d+).*", "$1 $2"))
+                .toList();
+        var topic = "loadtest.batch-test-2x100-1";
+        assertEquals(List.of(topic + " 1", topic + " 2", topic + " 2", topic + " 2"), records);
+    }
+
+    @Test
+    void aSampleThatFailedIsFollowedByAFreshTopic() throws Exception {
+        produceWithRequestMillis("20 20 20", 0);
+
+        client("batch", SHAPE).assertSucceeded();
+
+        var arguments = Files.readString(producerArguments(), UTF_8);
+        assertTrue(arguments.contains("loadtest.batch-test-2x100-3 "), arguments);
+    }
+
     @Test
     void theWarmUpPassesWhenTheValueWasOffloadedAndCameBack() throws Exception {
         produceWithRequestMillis("20", 1);
@@ -118,13 +188,15 @@ class LoadTestClientTest {
     private void produceWithRequestMillis(String millisOfEachCall, int acknowledged) throws IOException {
         var millis = Files.writeString(directory.resolve("millis"), millisOfEachCall.replace(' ', '\n') + "\n", UTF_8);
         ShellScripts.standIn(tools(), "kafka-producer-perf-test.sh", """
+                echo "$*" >> '%3$s'
+                case "$*" in *'--num-records 1 '*) echo '1 records sent, 99.9th.'; exit 0 ;; esac
                 millis=$(head -n 1 '%1$s')
                 sed 1d '%1$s' > '%1$s.rest'
                 mv '%1$s.rest' '%1$s'
                 echo '%2$d records sent, 1.0 records/sec (1.00 MB/sec), 5.00 ms avg latency, 9 ms 99.9th.'
                 echo 'producer-metrics:records-per-request-avg:{client-id=perf} : 2.000'
                 echo "producer-metrics:request-latency-max:{client-id=perf} : $millis.000"
-                """.formatted(millis, acknowledged));
+                """.formatted(millis, acknowledged, producerArguments()));
     }
 
     private void consume(int records) throws IOException {
@@ -136,8 +208,13 @@ class LoadTestClientTest {
 
     private void successfulPuts(int count) throws IOException {
         ShellScripts.standIn(tools(), "wget", """
-                echo 'claim_check_store_call_duration_seconds_count{operation="put",outcome="%s"} 1'
-                """.formatted(count > 0 ? "success" : "timeout"));
+                echo 'claim_check_store_call_duration_seconds_count{operation="put",outcome="success"} %d'
+                echo 'claim_check_store_call_duration_seconds_count{operation="put",outcome="timeout"} 3'
+                """.formatted(count));
+    }
+
+    private Path producerArguments() {
+        return directory.resolve("producer-arguments");
     }
 
     private Path tools() {
@@ -145,7 +222,12 @@ class LoadTestClientTest {
     }
 
     private ShellScripts.Run client(String... command) throws IOException, InterruptedException {
-        var settings = Map.ofEntries(
+        return client(Map.of(), command);
+    }
+
+    private ShellScripts.Run client(Map<String, String> overrides, String... command)
+            throws IOException, InterruptedException {
+        var settings = new HashMap<>(Map.ofEntries(
                 entry("KAFKA_BIN", tools().toString()),
                 entry("RAW_DIR", directory.resolve("raw").toString()),
                 entry("RUN_ID", "test"),
@@ -157,7 +239,14 @@ class LoadTestClientTest {
                 entry("LAG_SHAPE", "4x100"),
                 entry("LAG_PARTITIONS", "1"),
                 entry("LAG_BACKLOG_MIB", "1"),
-                entry("LAG_TIMEOUT_SECONDS", "60"));
+                entry("LAG_TIMEOUT_SECONDS", "60"),
+                entry("STEADY_SHAPE", "4x100"),
+                entry("STEADY_BATCHES_PER_SECOND", "2"),
+                entry("STEADY_SECONDS", "1"),
+                entry("STEADY_PRODUCERS", "1"),
+                entry("STEADY_CONSUMERS", "1"),
+                entry("STEADY_PARTITIONS", "1")));
+        settings.putAll(overrides);
         return ShellScripts.run("client.sh", tools(), settings, List.of(command));
     }
 }
