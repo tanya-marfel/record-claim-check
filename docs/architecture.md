@@ -288,6 +288,7 @@ and the endpoint that serves them has no authentication, so it belongs inside th
 | `io.github.tm.claimcheck.mapping`  | Mapping validation, glob matching, topic ownership, immutable snapshots, lock-free resolver, and YAML file plugin                                                 | Implemented and unit tested                                                          |
 | `io.github.tm.claimcheck.store`    | Object store implementations behind `ObjectStoreFactory`, plus the AWS clients, assumed-role credentials, bounded streaming, and failure classification they need | Implemented; unit tested and round-tripped against a disposable LocalStack container |
 | `io.github.tm.claimcheck`          | Kroxylicious filter factory, configuration, and non-blocking produce/fetch protocol filter                                                                        | Implemented; unit and in-VM Kafka integration tested                                 |
+| `io.github.tm.claimcheck.loadtest` | Load generator of the [load test](guides/load-test.md), in the `loadTest` source set: not part of the plugin or the proxy image                                   | Implemented; tested in-VM and rehearsed against LocalStack, not run against AWS      |
 
 ### Key types
 
@@ -309,6 +310,10 @@ and the endpoint that serves them has no authentication, so it belongs inside th
   (`ProduceRequestFilter`, `FetchResponseFilter`), plus package-private `ProduceOffloader`, `FetchRestorer`,
   `RecordValueRewriter`, `ClaimCheckSupport`, `FetchAllowance`, `WaitingTurns`, `BoundedRun`, `Deadline`,
   `ClaimCheckMetrics`, `MeteredObjectStore`, and the public `FetchLimits`
+- **`io.github.tm.claimcheck.loadtest`** (under `src/loadTest`): the public `LoadGenerator` entry point, and
+  package-private scenarios for batch latency, lagging consumers, steady load, first use, and shutdown.
+  `deploy/loadtest/loadtest.sh` runs it beside one broker and the proxy image in Docker Compose, against S3 or
+  LocalStack. It drives the proxy only through Kafka and the management endpoint.
 
 ## Plugin and Extension Architecture
 
@@ -562,6 +567,7 @@ nor can make it.
 - [Filter behavior reference](filter.md)
 - [Filter implementation rules](implementation-rules.md)
 - [Set up claim check for a team's topics](guides/set-up-claim-check.md)
+- [Load test against S3](guides/load-test.md)
 - [Technology stack and dependencies](tech-stack.md)
 - [Architecture Decision Records (0001-0012)](adr)
 - [Binary arithmetic guide for the envelope codec](guides/binary-arithmetic.md)

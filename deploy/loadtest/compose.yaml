@@ -1,0 +1,55 @@
+name: claim-check-loadtest
+
+services:
+  kafka:
+    image: apache/kafka:4.3.1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_HEAP_OPTS: -Xms1g -Xmx1g
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:9092"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+  proxy:
+    image: ${PROXY_IMAGE}
+    command: ["--config", "/etc/claim-check/proxy-config.yaml"]
+    cpus: ${PROXY_CPUS}
+    mem_limit: ${PROXY_MEMORY}
+    environment:
+      - JAVA_OPTIONS=${PROXY_JAVA_OPTIONS}
+      - KROXYLICIOUS_ROOT_LOG_LEVEL=INFO
+      - AWS_ACCESS_KEY_ID
+      - AWS_SECRET_ACCESS_KEY
+      - AWS_SESSION_TOKEN
+    volumes:
+      - ${CONFIG_DIR}/proxy-config.yaml:/etc/claim-check/proxy-config.yaml:ro
+      - ${CONFIG_DIR}/mappings.yaml:/etc/claim-check/mappings.yaml:ro
+
+  loadgen:
+    image: apache/kafka:4.3.1
+    profiles: ["tools"]
+    user: "${HOST_UID}:${HOST_GID}"
+    entrypoint:
+      - java
+      - -Xmx${LOADGEN_HEAP}
+      - -cp
+      - /loadtest/load-generator.jar:/opt/kafka/libs/*
+      - io.github.tm.claimcheck.loadtest.LoadGenerator
+    env_file: ${LOADTEST_ENV_FILE}
+    environment:
+      RUN_ID: ${RUN_ID}
+      RESULTS_DIR: /results
+    volumes:
+      - ${JAR_DIR}:/loadtest:ro
+      - ${RESULTS_DIR}:/results

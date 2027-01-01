@@ -139,6 +139,15 @@ export KUBECONFIG=build/kind/kubeconfig
 kubectl --context kind-claim-check --namespace claim-check get pods
 ```
 
+## Load test
+
+`deploy/loadtest` runs the proxy image, one broker, and a load generator in Docker Compose, without kind. It runs
+against LocalStack as a rehearsal or against S3, as [the load test runbook](../docs/guides/load-test.md) describes:
+
+```sh
+deploy/loadtest/loadtest.sh deploy/loadtest/local.env all
+```
+
 ## What is deployed
 
 | Deployment          | Image                       | Role                                                                                                                          |

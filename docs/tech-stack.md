@@ -95,6 +95,7 @@ file read by `FileMappingSource`, or a separate optional module implementing
 | `io.kroxylicious:kroxylicious-integration-test-support` | `0.25.0` (BOM)                                    | `testImplementation`                                                         | In-VM Kroxylicious proxy and real Kafka producer/consumer integration tests (also brings in Netty, AssertJ, Awaitility, and Testcontainers)                                    |
 | `io.kroxylicious:kroxylicious-runtime`                  | `0.25.0` (BOM)                                    | `testRuntimeOnly` (and transitive test compile via integration test support) | Runs real Kroxylicious plugin discovery (`ServiceBasedPluginFactoryRegistry`, `NettyFilterContext`, `ConfigParser`) and YAML parsing during tests                              |
 | `org.apache.kafka:kafka_2.13`                           | `4.3.1`                                           | `testRuntimeOnly`                                                            | Provides the in-VM KRaft Kafka broker for `InVMKafkaCluster` integration tests (`ClaimCheckFilterIntegrationTest`) without Docker                                              |
+| `org.apache.kafka:kafka-clients`                        | `4.3.1`                                           | `loadTestImplementation`                                                     | Producers, consumers, and admin client of the load generator. At run time the `apache/kafka` image supplies it                                                                 |
 | `org.testcontainers:testcontainers`                     | `2.0.5` (transitive via integration test support) | `testImplementation`                                                         | Runs the disposable LocalStack container (`localstack/localstack:4.9`) behind `S3StoreIntegrationTest`, and builds and runs the containers of `e2eImage`; the core module is used directly, with no LocalStack module dependency |
 
 Tests must remain deterministic and must never require production AWS credentials or a personal AWS account.
@@ -115,8 +116,11 @@ Tests must remain deterministic and must never require production AWS credential
   `src/test/resources/deploy-stubs/`, each checked with `sh -n`; the test writes the short ones itself.
 - **End-to-end harness:** `KindEnvironmentTest` runs the harness's port forwarding and its stopping and restoring of
   LocalStack against a stand-in `kubectl` in the same way.
-- **Windows:** `DeployScriptsTest` and `KindEnvironmentTest` are skipped there, where their POSIX shell scripts do not
-  run.
+- **Load test harness:** `LoadGeneratorScenariosTest` runs every scenario of the load generator against an in-VM broker
+  and proxy with the in-memory store, and `LoadTestScriptTest` runs `deploy/loadtest/loadtest.sh` against a stand-in
+  `docker`. Neither needs Docker.
+- **Windows:** `DeployScriptsTest`, `KindEnvironmentTest`, and `LoadTestScriptTest` are skipped there, where their POSIX
+  shell scripts do not run.
 - **End-to-end scenarios:** The classes tagged `kind-e2e` (`io.github.tm.claimcheck.e2e`) need the kind cluster from
   `deploy/kind/up.sh`. `check` leaves them out, and `./gradlew e2eKind` runs only them with the same Kafka clients,
   through `kubectl port-forward` and the private kubeconfig.
@@ -140,6 +144,10 @@ already exercises that path; MinIO was not tried. A plain Kafka image stands in 
 filter does not depend on the operator, which would add an operator, its CRDs, and more images to a memory-limited local
 Docker VM.
 
+- **Load test (rehearsed against LocalStack on arm64 only):** Docker Compose runs `apache/kafka:4.3.1`, the proxy
+  image, the load generator on a second `apache/kafka` container, and, for a rehearsal, `localstack/localstack:4.9` on a
+  network with no route out. Against AWS it is meant for one EC2 host in the bucket's region. See the
+  [load test runbook](guides/load-test.md).
 - **Cloud verification (planned):** Amazon EKS with IAM Roles for Service Accounts (IRSA) for the proxy role (`sts:AssumeRole`
   only) and team-owned IAM roles and encrypted S3 buckets.
 

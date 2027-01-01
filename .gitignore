@@ -31,3 +31,6 @@ Thumbs.db
 
 # Local implementation plan
 /plan.md
+
+# Load test settings of one deployment
+/deploy/loadtest/aws.env
