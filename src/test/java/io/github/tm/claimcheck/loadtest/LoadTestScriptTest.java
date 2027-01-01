@@ -62,6 +62,7 @@ class LoadTestScriptTest {
             ROLE_ARN='arn: {}'                        | ROLE_ARN has a character that is not allowed
             EXTERNAL_ID='two words'                   | EXTERNAL_ID has a character that is not allowed
             STORE=gcs                                 | STORE must be aws or localstack
+            THRESHOLD_BYTES=0                         | THRESHOLD_BYTES must be a positive whole number
             S3_DELAY_MILLIS=-1                        | S3_DELAY_MILLIS has a character that is not allowed
             S3_DELAY_MILLIS=1.5                       | S3_DELAY_MILLIS has a character that is not allowed
             S3_DELAY_MILLIS=60001                     | S3_DELAY_MILLIS must be at most 60000

@@ -60,6 +60,7 @@ require_only BUCKET_REGION 'a-z0-9-'
 require_only ROLE_ARN 'A-Za-z0-9_+=,.@:/-'
 require_only KEY_PREFIX 'A-Za-z0-9_./-'
 require_only THRESHOLD_BYTES '0-9'
+case "$THRESHOLD_BYTES" in 0*) fail "THRESHOLD_BYTES must be a positive whole number" ;; esac
 [ -z "${EXTERNAL_ID:-}" ] || require_only EXTERNAL_ID 'A-Za-z0-9_+=,.@:/-'
 export S3_DELAY_MILLIS="${S3_DELAY_MILLIS:-0}"
 require_only S3_DELAY_MILLIS '0-9'
