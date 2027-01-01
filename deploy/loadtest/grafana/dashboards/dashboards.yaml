@@ -1,0 +1,6 @@
+apiVersion: 1
+providers:
+  - name: claim-check
+    type: file
+    options:
+      path: /etc/grafana/provisioning/dashboards

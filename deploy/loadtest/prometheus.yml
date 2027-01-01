@@ -1,0 +1,6 @@
+global:
+  scrape_interval: 2s
+scrape_configs:
+  - job_name: claim-check-proxy
+    static_configs:
+      - targets: ["proxy:9190"]

@@ -9,10 +9,6 @@ Every number below depends on the CPU limit, the node, the network path to the o
 from another environment, including the rehearsal at the end of this guide, shows what the procedure produces and bounds
 nothing. Run it where the proxy will run.
 
-The [load test](load-test.md) takes the same figures from a proxy in Docker, along with heap, latency, and failures.
-This guide measures the Kubernetes deployment itself. [How the load tests are designed](../load-testing.md) compares
-the two.
-
 ## What to collect
 
 | Question                                                                                                                                                   | Why it matters                                                                                                         | Section                                                       |

@@ -14,6 +14,7 @@ services:
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_HEAP_OPTS: -Xms1g -Xmx1g
     healthcheck:
       test: ["CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:9092"]
@@ -36,20 +37,54 @@ services:
       - ${CONFIG_DIR}/proxy-config.yaml:/etc/claim-check/proxy-config.yaml:ro
       - ${CONFIG_DIR}/mappings.yaml:/etc/claim-check/mappings.yaml:ro
 
-  loadgen:
+  client:
     image: apache/kafka:4.3.1
-    profiles: ["tools"]
+    entrypoint: ["sleep", "infinity"]
+    init: true
     user: "${HOST_UID}:${HOST_GID}"
-    entrypoint:
-      - java
-      - -Xmx${LOADGEN_HEAP}
-      - -cp
-      - /loadtest/load-generator.jar:/opt/kafka/libs/*
-      - io.github.tm.claimcheck.loadtest.LoadGenerator
-    env_file: ${LOADTEST_ENV_FILE}
     environment:
-      RUN_ID: ${RUN_ID}
-      RESULTS_DIR: /results
+      - LOG_DIR=/tmp
+      - RUN_ID
+      - THRESHOLD_BYTES
+      - PRODUCER_HEAP
+      - CONSUMER_HEAP
+      - CONSUMER_TIMEOUT_MILLIS
+      - BATCH_SAMPLES
+      - LAG_SHAPE
+      - LAG_PARTITIONS
+      - LAG_BACKLOG_MIB
+      - LAG_TIMEOUT_SECONDS
+      - STEADY_SHAPE
+      - STEADY_BATCHES_PER_SECOND
+      - STEADY_SECONDS
+      - STEADY_PRODUCERS
+      - STEADY_CONSUMERS
+      - STEADY_PARTITIONS
     volumes:
-      - ${JAR_DIR}:/loadtest:ro
+      - ./client.sh:/loadtest/client.sh:ro
       - ${RESULTS_DIR}:/results
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+  grafana:
+    image: grafana/grafana:13.4.1
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT}:3000"
+    networks: [default, viewer]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_AUTH_BASIC_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/provisioning/dashboards/claim-check.json
+    volumes:
+      - ./grafana:/etc/grafana/provisioning:ro
+
+networks:
+  viewer: {}

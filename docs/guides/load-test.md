@@ -10,26 +10,34 @@ instance role. No figure in this repository says how the filter performs against
 
 ## How it works
 
-`deploy/loadtest/loadtest.sh` runs a broker, the proxy image with the plugin from your checkout, and a load generator on
-one host with Docker Compose. It uses no Kubernetes cluster.
+`deploy/loadtest/loadtest.sh` runs everything on one host with Docker Compose, without a Kubernetes cluster. It uses
+standard tools:
 
-- [How the load tests are designed](../load-testing.md) says what each measurement answers and what it cannot show.
-- The [load test reference](../load-test-reference.md) defines every command, setting, metric, and report column.
+| Part                                                              | Job                              |
+|-------------------------------------------------------------------|----------------------------------|
+| The proxy image, with the plugin from your checkout               | What is measured                 |
+| One Kafka broker                                                  | Behind the proxy                 |
+| `kafka-producer-perf-test` and `kafka-consumer-perf-test`         | The load, run by `client.sh`     |
+| The proxy's `claim_check_*` metrics, GC log, and container memory | What the proxy did               |
+| Prometheus and Grafana, on `http://127.0.0.1:3000`                | The metrics over time            |
+| LocalStack behind Toxiproxy                                       | A rehearsal's store, and a delay |
 
-| Command     | What it does                                                                                                   |
-|-------------|----------------------------------------------------------------------------------------------------------------|
-| `plan`      | Prints the least number of S3 requests and bytes the settings will cause. Sends nothing to AWS                 |
-| `batch`     | Produces and fetches one batch at a time, for each batch shape                                                  |
-| `lagging`   | Writes a backlog, then, for each consumer count, restarts the proxy and starts that many consumers at once      |
-| `steady`    | Produces at a fixed rate with consumers that keep up                                                            |
-| `lifecycle` | Cold and warm produce after a restart, start-up and shutdown times, and a restart under load                    |
-| `all`       | All of the above                                                                                                |
-| `down`      | Removes the containers                                                                                          |
+| Command   | What it does                                                                                               |
+|-----------|------------------------------------------------------------------------------------------------------------|
+| `batch`   | For each batch shape, restarts the proxy, then produces and fetches one batch at a time                    |
+| `lagging` | Writes a backlog, then, for each consumer count, restarts the proxy and starts that many consumers at once |
+| `steady`  | Produces at a fixed rate with consumers that keep up                                                       |
+| `all`     | All three                                                                                                  |
+| `down`    | Removes the containers, and with them the graphs                                                           |
+
+Each run writes `build/loadtest/results/{run}/`. `summary.md` has a section for each step, with what the tools
+reported, the proxy's state, peak heap after a GC, time in GC pauses, and the filter counters above zero. The proxy
+logs, the metrics of each step, and the tools' full output (`raw/`) sit beside it.
 
 ## Rehearse locally
 
-This needs Docker with Compose v2 and JDK 21, and no AWS account. It takes a few minutes, and the containers' network
-has no route out:
+This needs Docker with Compose v2 and JDK 21, and no AWS account. It takes a few minutes. Apart from Grafana's port,
+the containers' network has no route out:
 
 ```sh
 deploy/loadtest/loadtest.sh deploy/loadtest/local.env all
@@ -41,43 +49,23 @@ deploy/loadtest/loadtest.sh deploy/loadtest/local.env down
 
 It ends with `DONE:` and the path of `summary.md`. Its figures show the shape of the output and nothing else.
 
-### Rehearse a slow store
-
-LocalStack answers almost at once, so a plain rehearsal says little about a slow store. To see how the proxy behaves
-then, set `S3_DELAY_MILLIS` in `local.env`, or in a copy of it, and run as above:
-
-```properties
-S3_DELAY_MILLIS=1500
-```
-
-| `S3_DELAY_MILLIS`     | Meaning                                                                          |
-|-----------------------|----------------------------------------------------------------------------------|
-| unset or `0`, default | No delay. The proxy talks to LocalStack directly                                 |
-| `1` to `60000`        | The `store-delay` container holds back the answer to each request by that long   |
-| anything else         | `loadtest.sh` stops before it starts a container                                 |
-
-A run against AWS cannot be delayed: with `STORE=aws`, a delay above 0 stops `loadtest.sh` before it starts a
-container, and the relay is defined only in the LocalStack Compose file. `summary.md` states the delay in its header.
-
-The delay is added once to each request, whatever its size, to S3 and to STS alike. It imitates latency only, not
-bandwidth, throttling, errors, or a spread of response times. A batch of `r` offloaded values takes at least `r / 8`,
-rounded up, times the delay, so 48 values at 1500 ms take at least 9 s, and at 2500 ms they cannot fit the 15 s budget:
-the batch fails, with **produce requests failed** and **store calls timed out**. A step that asks for a rate the delayed
-store cannot keep up with, such as `steady` or the load across a restart, sends less than asked, and its latencies
-include the time records waited in the producer.
-**No figure from a delayed run is a measurement of S3**, and none of them decides an issue.
+To see how the proxy behaves with a slow store, set `S3_DELAY_MILLIS`, from 1 to 60000, in `local.env` or in a copy of
+it. Toxiproxy then holds back every response from LocalStack by that long. An upload waits twice, for `100 Continue`
+and for the answer, and a download once. With 8 uploads at a time, a batch of 48 values takes at least 12 delays: in a
+rehearsal it was acknowledged after 14 s with `1000` and failed with `2500`. The script refuses a delay with
+`STORE=aws`, and **no figure from a delayed run is a measurement of S3**.
 
 ## What you supply
 
-| Item                              | Where it goes                                    |
-|-----------------------------------|--------------------------------------------------|
-| A region                          | `BUCKET_REGION`                                  |
-| An empty bucket in that region    | `BUCKET_NAME`, and `KEY_PREFIX` within it        |
-| A role the proxy assumes          | `ROLE_ARN`, and `EXTERNAL_ID`                    |
-| An identity for the proxy         | The load host's instance role                    |
-| A load host                       | See [Load host](#load-host)                      |
-| Production's proxy and traffic    | See [Settings](#settings)                        |
-| The decision inputs `N` and `H`   | See [Reading the results](#reading-the-results)  |
+| Item                            | Where it goes                                   |
+|---------------------------------|-------------------------------------------------|
+| A region                        | `BUCKET_REGION`                                 |
+| An empty bucket in that region  | `BUCKET_NAME`, and `KEY_PREFIX` within it       |
+| A role the proxy assumes        | `ROLE_ARN`, and `EXTERNAL_ID`                   |
+| An identity for the proxy       | The load host's instance role                   |
+| A load host                     | See [Load host](#load-host)                     |
+| Production's proxy and traffic  | See [Settings](#settings)                       |
+| The decision inputs `N` and `H` | See [Reading the results](#reading-the-results) |
 
 ### Bucket
 
@@ -151,10 +139,10 @@ prefix.
 ### Load host
 
 One Linux EC2 instance in the bucket's region, so that latency is close to production's and the data transfer stays in
-the region. A laptop gives latency and bandwidth figures of your internet line, and pays for the download.
+the region.
 
-- **Size:** the memory of `PROXY_MEMORY` plus `LOADGEN_HEAP` plus 2 GiB for Kafka, and some headroom. 8 vCPUs and
-  32 GiB fit the values in `aws.env.example`. Pick a type whose sustained network bandwidth is at least what one
+- **Size:** 8 vCPUs and 32 GiB fit the values in `aws.env.example`: the proxy's `PROXY_MEMORY`, Kafka, the producers,
+  and up to 50 consumers with `CONSUMER_HEAP` each. Pick a type whose sustained network bandwidth is at least what one
   production proxy node has, and record the type with the results.
 - **Software:** Git, Docker with the Compose v2 plugin, and JDK 21. Your user must be able to run `docker`.
 - **Disk:** 30 GiB free for images, the Gradle cache, and logs.
@@ -166,6 +154,9 @@ the region. A laptop gives latency and bandwidth figures of your internet line, 
   ```sh
   aws ec2 modify-instance-metadata-options --instance-id i-0123456789abcdef0 --http-put-response-hop-limit 2 --http-tokens required
   ```
+
+To see the graphs from your machine, forward the port, for example with `ssh -L 3000:127.0.0.1:3000`. Anyone who can
+reach that port on the host can read them.
 
 Without an instance role, `loadtest.sh` passes `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN`
 from its own shell to the proxy container, where `docker inspect` shows them. Use only short-lived credentials that way,
@@ -179,24 +170,25 @@ Copy the example and edit it. Git ignores `aws.env`:
 cp deploy/loadtest/aws.env.example deploy/loadtest/aws.env
 ```
 
-The test is only as good as how closely these match production:
+The script reads the file as shell, so quote a value that has spaces. The test is only as good as how closely these
+match production:
 
-| Setting                                                                             | Set it to                                                                                  |
-|-------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------|
-| `PROXY_CPUS`, `PROXY_MEMORY`                                                        | The proxy pod's limits                                                                     |
-| `PROXY_HEAP`                                                                        | The `-Xmx` of the production proxy. See the warning below                                  |
-| `THRESHOLD_BYTES`, `MAX_VALUE_BYTES`, `MAX_FETCH_RESTORED_BYTES`, `MAX_FETCH_RESTORED_RECORDS` | The filter and mapping configuration. Unset means the filter's default           |
-| `BATCH_SHAPES`                                                                      | `{records}x{bytes of one value}` for each kind of batch producers send, and the largest one |
-| `LAG_CONSUMERS`                                                                     | Counts up to and beyond the consumers that can catch up at once on one proxy               |
-| `LAG_SHAPE`, `LAG_PARTITIONS`                                                       | The shape and partition count of the busiest topic                                         |
-| `LAG_BACKLOG_MIB`                                                                   | Much more than the 64 MiB one response restores, so consumers stay behind together         |
-| `STEADY_SHAPE`, `STEADY_BATCHES_PER_SECOND`, `STEADY_SECONDS`                       | The peak write rate of one proxy                                                           |
-| `STEADY_PRODUCERS`, `STEADY_CONSUMERS`, `STEADY_PARTITIONS`                         | Its producer and consumer connections and partitions                                       |
-| `GRACE_SECONDS`                                                                     | The pod's `terminationGracePeriodSeconds`                                                  |
-| `LOADGEN_HEAP`                                                                      | About 128 MiB for each consumer of the largest `LAG_CONSUMERS` count, and at least 4 GiB   |
+| Setting                                                       | Set it to                                                  |
+|---------------------------------------------------------------|------------------------------------------------------------|
+| `PROXY_CPUS`, `PROXY_MEMORY`                                  | The proxy pod's limits                                     |
+| `PROXY_HEAP`                                                  | The `-Xmx` of the production proxy. See below              |
+| `THRESHOLD_BYTES`, `MAX_VALUE_BYTES`, `MAX_FETCH_RESTORED_BYTES`, `MAX_FETCH_RESTORED_RECORDS` | The filter and mapping configuration |
+| `BATCH_SHAPES`, `BATCH_SAMPLES`                               | `{records}x{bytes of one value}` for the batches producers send, and the largest one |
+| `LAG_CONSUMERS`                                               | Counts up to and beyond what can catch up at once on one proxy |
+| `LAG_SHAPE`, `LAG_PARTITIONS`                                 | The shape and partition count of the busiest topic         |
+| `LAG_BACKLOG_MIB`                                             | Much more than the 64 MiB one response restores            |
+| `LAG_TIMEOUT_SECONDS`                                         | How long a consumer may take to catch up                   |
+| `STEADY_SHAPE`, `STEADY_BATCHES_PER_SECOND`, `STEADY_SECONDS` | The peak write rate of one proxy                           |
+| `STEADY_PRODUCERS`, `STEADY_CONSUMERS`, `STEADY_PARTITIONS`   | Its producers, consumer groups, and partitions             |
+| `GRAFANA_PORT`                                                | A free port, if 3000 is taken                              |
 
-The [reference](../load-test-reference.md#settings) lists all settings and their defaults. The script reads the env
-file as shell, so quote a value that has spaces.
+The top of `loadtest.sh` lists every setting with its default. A value is offloaded only if the shape makes it larger
+than `THRESHOLD_BYTES`.
 
 > **The proxy image sets no heap size.** Unless the deployment sets one, the JVM takes a quarter of the container's
 > memory limit: 256 MiB of a 1 GiB pod. One fetch response can hold about 128 MiB at the default limits. Set the heap in
@@ -205,34 +197,22 @@ file as shell, so quote a value that has spaces.
 
 ## Run
 
-See what the settings cost first:
-
-```sh
-deploy/loadtest/loadtest.sh deploy/loadtest/aws.env plan
-```
-
-Then check the access with one small run of the first step. In `aws.env`, set `BATCH_SHAPES=1x1048577` and
+Read [Cost](#cost) first. Then check the access with one small batch. In `aws.env`, set `BATCH_SHAPES=1x1048577` and
 `BATCH_SAMPLES=3`, run this, and put your values back:
 
 ```sh
 deploy/loadtest/loadtest.sh deploy/loadtest/aws.env batch
 ```
 
-It stops with an exception if values are not offloaded, and the proxy log in the results directory says why. **batches
-ok** 3 and **failed store calls** 0 mean that the role, the trust policy, and the bucket work. All settings have to be in
-the env file, because the load generator reads that file and not your shell.
-
-Then run everything, in `tmux` or a similar session so that a lost connection does not end it:
+It stops with `FAIL:` if the proxy cannot offload a value and return it, and the proxy log says why. Then run
+everything, in `tmux` or a similar session so that a lost connection does not end it:
 
 ```sh
 deploy/loadtest/loadtest.sh deploy/loadtest/aws.env all
 ```
 
-`steady` runs for `STEADY_SECONDS`, 600 by default, and the load across the restart for `SHUTDOWN_SECONDS`. How long the
-other steps take depends on S3 and the network. Each invocation writes a new directory under `build/loadtest/results/`.
-`summary.md` holds the tables, and the proxy logs sit beside it. Run `all` at least twice, at different times of day.
-
-The logs and `config/` name your bucket, role, and external ID. Review them before you share the directory.
+Run `all` at least twice, at different times of day. The logs and `config/` name your bucket, role, and external ID, so
+review them before you share a results directory.
 
 ## Reading the results
 
@@ -242,140 +222,99 @@ Two numbers decide most of it. Write them down before you look:
   consumer group restarts.
 - **`H`**: the heap one production proxy can be given.
 
-The thresholds below (70% of the heap, 10% in GC, 7.5 s) are starting points that leave margin for slow S3 requests and
-uneven load, not limits the filter has. Change them if your deployment warrants it, and record what you used.
+The thresholds below (70% of the heap, 10% in GC, 7.5 s) are starting points that leave margin, not limits the filter
+has. Change them if your deployment warrants it, and record what you used.
 
-### Heap with many consumers lagging
+### #39: heap across connections
 
-Tables [**Consumers lagging at once**](../load-test-reference.md#consumers-lagging-at-once) and
-[**Proxy heap**](../load-test-reference.md#proxy-heap), rows `lagging-{count}`.
+Steps `lagging-{count}`, with `PROXY_HEAP` set to `H`.
 
-**#39 is necessary** if, for a count up to `N`, any of these happens with `PROXY_HEAP` set to `H`:
+**Necessary** if, for a count up to `N`: the proxy exits or ran out of heap, fewer consumers than the count caught up
+while smaller counts all did, the peak heap after a GC is above 70% of `H`, or more than 10% of the time was GC pauses.
+If `N` is above what you could measure, extend the growth of the peak per consumer between the two largest counts.
+**peak container memory** also counts what lies outside the heap: if it reaches `PROXY_MEMORY`, note it with the result.
+In a rehearsal, 4 consumers took a 1 GiB proxy with a 512 MiB heap to its limit, without a kill.
 
-- the proxy exits, or consumers do not catch up within `LAG_TIMEOUT_SECONDS` while the counts below it do,
-- the peak after a GC is above 70% of `H`, or
-- more than 10% of the time is GC pauses.
+**Not necessary** if every count up to `N` stays within those bounds. Then it closes by documenting the sizing in
+`docs/filter.md`. If the heap at `N` exceeds `H` but stops growing with the count, the proxy is limited by S3 or CPU
+rather than memory: check that before deciding.
 
-If `N` is above what you could measure, take the growth of the peak per consumer between the two largest counts, extend
-it to `N`, and apply the same 70%.
-
-**#39 is not necessary** if every count up to `N` stays within those bounds. Then it closes by documenting the sizing
-in `docs/filter.md`, which is its third option. If the heap at `N` exceeds `H` but stops growing with the count, the
-proxy is limited by S3 or CPU rather than by memory: check that before deciding.
-
-The worst case for the state the filter keeps for each batch is one record in each batch. Run `lagging` once more with
+The filter keeps the most state per byte with one record in each batch, so run `lagging` again with
 `LAG_SHAPE=1x{value bytes}` if producers send that way.
 
-### Latency per batch
+### #45: batches that exceed the 15 s budget
 
-Table [**Latency per batch**](../load-test-reference.md#latency-per-batch), one row for each shape, one batch in flight
-at a time. To extrapolate to a shape you did not run, count at least `r / 8` store calls one after another, rounded up,
-for a batch of `r` offloaded values.
+Steps `batch-{shape}`, one batch in flight. Each batch gets one attempt. **produce request ms** is the time of the
+produce request, and **fetch ms** is what the consumer tool took to read the batch. Together they are the batch's end
+to end time without queueing. To extrapolate to a shape you did not run, count at least `r / 8` store calls one after
+another, rounded up, for a batch of `r` values.
 
-**#45 is necessary** if, for a shape that producers can send:
+**Necessary** if, for a shape producers can send:
 
-- batches failed, or **batches fetched** is below **batches ok**, which means a batch never arrived, or
-- **produce ms** p99 or **fetch ms** p99 is above 7500, half the budget.
+- fewer batches were acknowledged or fetched back than sampled, with `produce_requests_failed_total` for
+  `REQUEST_TIMED_OUT` or store calls with outcome `timeout`,
+- the worst **produce request ms** or **fetch ms** is above 7500, half the budget, or
+- `fetch_partitions_failed_total` rises with `fetch_downloads_timed_out_total`, and the proxy log repeats
+  `First batch of a fetch response was not restored in time` for one topic and partition.
 
-**#45 is not necessary** if the largest shape stays well below that here and under `steady`, and no step shows the
-events in the next section.
+In `steady`, it is also necessary if `REQUEST_TIMED_OUT` keeps rising while store calls are far below 15 s: the store
+is fast enough for each value, and the request as a whole does not fit.
 
-### Fetch cuts and time-outs
+**Not necessary** if the largest shape stays well below that and none of these appears. Failed store calls that are not
+timeouts are S3's or IAM's, and the [troubleshooting table](set-up-claim-check.md#troubleshooting) says what to check.
 
-The [filter counter columns](../load-test-reference.md#filter-counter-columns) of each table.
-
-**#45 is necessary** if **fetch partitions failed** rises together with **downloads timed out**, every failed store call
-is a timeout, and the proxy log repeats `First batch of a fetch response was not restored in time` for the same topic and
-partition: S3 answers, and the batch does not fit. A single such line can be a stalled connection, which the next fetch
-gets past.
-
-Time-limit cuts with no failed partition mean the proxy is saturated but consumers progress. If they are frequent under
-`lagging`, look at the bandwidth of the host before the filter, and count them towards #39 if the heap peaks rise with
-them.
-
-For other causes, the proxy log names the reason, and the
-[troubleshooting table](set-up-claim-check.md#troubleshooting) says what to check. `THROTTLED_OR_UNAVAILABLE` under load
-is a finding about the bucket or the prefix, not one of the three issues.
-
-### Produce failures
-
-**batches failed**, **produce requests failed**, and **producer retries** in the tables **Latency per batch** and
-**Steady load**.
-
-A produce request that runs out of its 15 s fails its unfinished uploads as timeouts, so it shows as **produce requests
-failed** beside **store calls timed out**.
-
-**#45 is necessary** if a shape fails every time, or if **produce requests failed** keeps rising under `steady` while
-every failed store call is a timeout and **put s p99** is far below 15 s: the store is fast enough for each value, and
-the request as a whole does not fit. Each retry uploads all of it again. Failed store calls that are not timeouts are
-S3's or IAM's, and the producer's retry is the designed answer. A few timeouts that do not recur are stalled
-connections.
-
-Under `steady`, also compare **batches/s acknowledged** with the rate asked. If it is lower with no failures, the host,
-the producers, or S3 could not keep up, so the latencies are those of a saturated system.
-
-### Batches over the fetch limits
+### #36: batches over the fetch limits
 
 #36 is about one record batch that restores more than a response's limits, which the filter restores whole. Put the
-largest batch a producer can send in `BATCH_SHAPES` and run `batch` with that shape alone, then `lagging` with it as
-`LAG_SHAPE`.
+largest batch a producer can send in `BATCH_SHAPES`, and run `batch` with it, then `lagging` with it as `LAG_SHAPE`.
 
-**#36 is necessary** if producers can send a batch above `MAX_FETCH_RESTORED_BYTES` (64 MiB) and, with that shape, the
-proxy exits, the heap peak is above 70% of `H` at a consumer count up to `N`, or the fetch is above 7500 ms. The last is
-also #45, and splitting a batch would answer both.
+**Necessary** if producers can send a batch above `MAX_FETCH_RESTORED_BYTES` (64 MiB) and, with that shape, the proxy
+exits, the heap peak is above 70% of `H` at a consumer count up to `N`, or **fetch ms** is above 7500.
 
-**#36 is not necessary** for this reason if the largest batch is within the limits, or restores within those bounds.
-The test cannot say anything about the other half of #36, envelope-shaped values that reach the log without passing
-through the filter's produce side. That is a judgement about who can write to your topics.
-
-### Start-up and shutdown
-
-Tables **First use after a restart**, **Start-up and shutdown**, and **Clients across a proxy restart**. They are the
-evidence for the [accepted risks](measuring-accepted-risks.md), and **none of their results makes #39, #36, or #45
-necessary**.
-
-| Result                                                       | What it calls for                                                                  |
-|--------------------------------------------------------------|------------------------------------------------------------------------------------|
-| **small records ms, max during cold** far above the median   | The first use stalls an event loop. Decide it against your latency objectives       |
-| Exit code 137, or a shutdown time close to `GRACE_SECONDS`   | The clients did not close in time. Raise the grace period, or open an issue         |
-| **given up by the producer** above 0                         | A restart lost the producer's patience. Check `delivery.timeout.ms` and the restart |
-| Acknowledged records not all read back, or a wrong value     | A bug. Stop and report it                                                          |
-
-This measures a restart on Docker, not the pod deletion, endpoint removal, and replacement of a Kubernetes rollout. To
-measure those, use [measuring the accepted risks](measuring-accepted-risks.md) on the deployment.
+**Not necessary** for this reason if the largest batch is within the limits or restores within those bounds. The test
+says nothing about the other half of #36, envelope-shaped values that reach the log without passing through the
+filter's produce side. That is a judgement about who can write to your topics.
 
 ## What it does not cover
 
-One proxy and one broker on one host, plaintext, Java clients, and few topics and roles. See
-[the full list](../load-testing.md#what-the-load-tests-do-not-cover).
+- Start-up, first use, and shutdown cost. Use [measuring the accepted risks](measuring-accepted-risks.md), which
+  measures them on the deployment.
+- Whether restored values are correct. The filter's tests do that. This test counts records.
+- Exact batches under `lagging` and `steady`. The producer tool groups records itself, and the backlog line says how
+  many went into a request on average.
+- End-to-end latency under steady load. The producer tool's latencies there include the wait for its batch.
+- More than one proxy or broker, TLS or SASL between clients, non-Java clients, many topics or roles, and bucket
+  throttling.
+
+## When to run it
+
+This is a proposal, and today nothing runs it automatically. Run it before a release, and after a change to the fetch
+limits, the store concurrency or the 15 s budget, to the S3 client or its cache, to the Kroxylicious or AWS SDK version,
+or to production's CPU, memory, heap, or traffic.
 
 ## Cost
 
-The drivers, with what the values in `aws.env.example` cause. `plan` prints the counts for yours. Check them against
-current [S3](https://aws.amazon.com/s3/pricing/) and [EC2](https://aws.amazon.com/ec2/pricing/on-demand/) prices.
+Check these against current [S3](https://aws.amazon.com/s3/pricing/) and
+[EC2](https://aws.amazon.com/ec2/pricing/on-demand/) prices. The figures are the least one `all` causes with the values
+in `aws.env.example`. Retries, downloads after a cut, and repeated runs add to them.
 
 - **The load host**, for every hour it exists, and its disk.
-- **Data transfer**, about 18 GiB up and 120 GiB down with the example values. Within one region through a gateway
-  endpoint it is not charged. Through a NAT gateway, across regions, or to a machine outside AWS, it is, and is then the
-  largest item.
-- **PUT requests**, about 9,000, and **GET requests**, about 61,000. Most GETs come from `lagging`, which downloads the
-  backlog once for each consumer: 91 times with the counts `1 5 10 25 50`.
-- **Storage**, about 18 GiB for as long as you keep it.
-- **KMS requests**, if the bucket uses SSE-KMS, and **CloudTrail data events**, if the account records them for the
-  bucket.
-
-`plan` gives the least. Retries, cuts that download a value again, and repeated runs add to it. `sts:AssumeRole` is not
-charged.
+- **PUT requests**, about 8,100: every value of `batch`, the backlog, and `steady` once.
+- **GET requests**, about 54,000: the backlog once for each consumer (91 with the counts `1 5 10 25 50`), and the other
+  values once for each consumer group.
+- **Data transfer**, about 17 GiB up and 107 GiB down. Within one region through a gateway endpoint it is not charged.
+  Through a NAT gateway, across regions, or to a machine outside AWS, it is, and is then the largest item.
+- **Storage**, up to about 17 GiB for as long as you keep it. The producer tool seeds its values, so some repeat and
+  overwrite the same object.
+- **KMS requests**, if the bucket uses SSE-KMS, and **CloudTrail data events**, if the account records them.
 
 ## Cleanup
 
-Remove the containers:
+Remove the containers, then delete the uploaded values with your own identity and check that nothing is left:
 
 ```sh
 deploy/loadtest/loadtest.sh deploy/loadtest/aws.env down
 ```
-
-Delete the uploaded values with your own identity, and check that nothing is left:
 
 ```sh
 aws s3 rm s3://example-claim-checks-loadtest/claim-checks/loadtest/ --recursive

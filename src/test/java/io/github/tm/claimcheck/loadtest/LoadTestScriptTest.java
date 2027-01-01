@@ -10,10 +10,8 @@ package io.github.tm.claimcheck.loadtest;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.attribute.PosixFilePermissions;
-import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.TimeUnit;
+import java.util.Map;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -24,9 +22,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
-import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Runs {@code deploy/loadtest/loadtest.sh} against a stand-in for {@code docker}. */
@@ -38,7 +34,13 @@ class LoadTestScriptTest {
             BUCKET_REGION=eu-west-1
             ROLE_ARN=arn:aws:iam::111122223333:role/claim-check/loadtest
             EXTERNAL_ID=example-external-id-change-me
+            BATCH_SHAPES=1x1048577
             SKIP_BUILD=true
+            """;
+
+    private static final String HEALTHY_PROXY_LOG = """
+            [1.000s] GC(0) Pause Young (Allocation Failure) 30M->20M(64M) 10.000ms
+            [2.000s] GC(1) Pause Young (Allocation Failure) 40M->12M(64M) 5.000ms
             """;
 
     @TempDir
@@ -46,12 +48,13 @@ class LoadTestScriptTest {
 
     private Path results;
     private Path calls;
+    private Path proxyLog;
 
     @BeforeEach
     void installDocker() throws IOException {
         results = directory.resolve("results");
         calls = directory.resolve("docker-calls.log");
-        Files.createFile(Files.createDirectories(directory.resolve("lib")).resolve("load-generator.jar"));
+        proxyLog = Files.writeString(directory.resolve("proxy.log"), HEALTHY_PROXY_LOG, UTF_8);
         dockerThatFailsOn("nothing-fails");
     }
 
@@ -63,13 +66,14 @@ class LoadTestScriptTest {
             EXTERNAL_ID='two words'                   | EXTERNAL_ID has a character that is not allowed
             STORE=gcs                                 | STORE must be aws or localstack
             THRESHOLD_BYTES=0                         | THRESHOLD_BYTES must be a positive whole number
+            BATCH_SAMPLES=0                           | BATCH_SAMPLES must be a positive whole number
+            BATCH_SHAPES='1x1; true'                  | BATCH_SHAPES has a character that is not allowed
             S3_DELAY_MILLIS=-1                        | S3_DELAY_MILLIS has a character that is not allowed
-            S3_DELAY_MILLIS=1.5                       | S3_DELAY_MILLIS has a character that is not allowed
             S3_DELAY_MILLIS=60001                     | S3_DELAY_MILLIS must be at most 60000
             S3_DELAY_MILLIS=500                       | S3_DELAY_MILLIS needs STORE=localstack
             """)
     void anInvalidSettingIsRefusedBeforeAnyContainer(String override, String message) throws Exception {
-        var run = loadTest(SETTINGS + override + "\n", "batch");
+        var run = loadTest(SETTINGS + override + "\n");
 
         run.assertFailedWith(message);
         assertFalse(Files.exists(calls), "docker was called");
@@ -77,7 +81,7 @@ class LoadTestScriptTest {
 
     @Test
     void theAwsStoreKeepsTheEndpointsOfAws() throws Exception {
-        loadTest(SETTINGS, "batch").assertSucceeded();
+        loadTest(SETTINGS).assertSucceeded();
 
         assertFalse(generated("proxy-config.yaml").contains("endpointOverride"));
         assertFalse(dockerCalls().contains("compose.localstack.yaml"));
@@ -85,85 +89,92 @@ class LoadTestScriptTest {
     }
 
     @Test
-    void theLocalStackStoreAddsItsEndpointAndItsComposeFile() throws Exception {
-        loadTest(SETTINGS + "STORE=localstack\n", "batch").assertSucceeded();
+    void theLocalStackStoreIsReachedThroughToxiproxyWithoutADelay() throws Exception {
+        loadTest(SETTINGS + "STORE=localstack\n").assertSucceeded();
 
-        assertTrue(generated("proxy-config.yaml").contains("endpointOverride: http://localstack:4566"));
+        assertTrue(generated("proxy-config.yaml").contains("endpointOverride: http://toxiproxy:4566"));
         assertTrue(dockerCalls().contains("compose.localstack.yaml"));
-    }
-
-    @Test
-    void aRehearsalAddsNoDelayUnlessOneIsSet() throws Exception {
-        loadTest(SETTINGS + "STORE=localstack\n", "batch").assertSucceeded();
-
-        assertFalse(dockerCalls().contains("store-delay"), dockerCalls());
+        assertFalse(dockerCalls().contains("toxic add"), dockerCalls());
         assertTrue(summary().contains("- artificial S3 delay: none\n"), summary());
     }
 
     @Test
-    void aDelayedRehearsalGoesThroughTheRelayAndSaysSo() throws Exception {
-        loadTest(SETTINGS + "STORE=localstack\nS3_DELAY_MILLIS=500\n", "batch").assertSucceeded();
+    void aDelayedRehearsalAddsAToxicAndSaysSo() throws Exception {
+        loadTest(SETTINGS + "STORE=localstack\nS3_DELAY_MILLIS=500\n").assertSucceeded();
 
-        assertTrue(generated("proxy-config.yaml").contains("endpointOverride: http://store-delay:4566"));
-        assertTrue(dockerCalls().contains("up --detach --wait --force-recreate --no-deps store-delay"), dockerCalls());
-        assertTrue(summary().contains("artificial S3 delay: 500 ms added to each request"), summary());
+        assertTrue(dockerCalls().contains("toxic add --type latency --attribute latency=500 store"), dockerCalls());
+        assertTrue(summary().contains("artificial S3 delay: 500 ms on each response"), summary());
     }
 
-    @ParameterizedTest
-    @CsvSource(delimiter = '|', textBlock = """
-            nothing-fails | 2027-01-01T00:00:10Z
-            date -u       | 2027-01-01T00:00:07Z
-            """)
-    void aStepReportsItsHeapOverTheLifeOfTheProxy(String failingCall, String measuredUntil) throws Exception {
-        dockerThatFailsOn(failingCall);
+    @Test
+    void aStepReportsTheHeapFromTheGcLog() throws Exception {
+        loadTest(SETTINGS).assertSucceeded();
 
-        loadTest(SETTINGS, "batch").assertSucceeded();
+        assertSummaryContains("- peak heap after a GC: 20 MiB\n- GC pauses: 2, 15.0 ms, 0.15% of 10 s up\n");
+        assertSummaryContains("- proxy: running, peak container memory 1048576 bytes\n");
+        assertFalse(summary().contains("ran out of heap"), summary());
+    }
 
-        assertTrue(dockerCalls().contains("logs --since 2027-01-01T00:00:00Z"), dockerCalls());
-        assertTrue(dockerCalls().contains("2027-01-01T00:00:00Z " + measuredUntil), dockerCalls());
+    @Test
+    void aStepSaysWhenTheProxyRanOutOfHeap() throws Exception {
+        Files.writeString(proxyLog, "Terminating due to java.lang.OutOfMemoryError: Java heap space\n", UTF_8);
+
+        loadTest(SETTINGS).assertSucceeded();
+
+        assertSummaryContains("- **the proxy ran out of heap**\n");
+    }
+
+    @Test
+    void aStepWithoutAProxyToAskReportsWhatItCan() throws Exception {
+        dockerThatFailsOn("exec claim-check-proxy");
+
+        loadTest(SETTINGS).assertSucceeded();
+
+        assertSummaryContains("peak container memory unknown bytes");
+        assertSummaryContains("- GC pauses: 2, 15.0 ms, share unknown\n");
+    }
+
+    @Test
+    void aStepListsOnlyTheFilterCountersAboveZero() throws Exception {
+        loadTest(SETTINGS).assertSucceeded();
+
+        assertSummaryContains("claim_check_fetch_partitions_cut_total{cause=\"time_limit\"} 2.0\n");
+        assertFalse(summary().contains("fetch_limit"), summary());
     }
 
     @Test
     void aStepThatFailsStillReportsTheHeapAndIsNotDone() throws Exception {
-        dockerThatFailsOn("loadgen batch");
+        dockerThatFailsOn("client.sh batch");
 
-        var run = loadTest(SETTINGS, "batch");
+        var run = loadTest(SETTINGS);
 
-        run.assertFailedWith("step batch did not finish");
-        assertTrue(dockerCalls().contains("loadgen heap-report batch"), dockerCalls());
+        run.assertFailedWith("step batch-1x1048577 did not finish");
+        assertSummaryContains("- peak heap after a GC: 20 MiB\n");
         assertFalse(run.output().contains("DONE"), run.output());
     }
 
     private void dockerThatFailsOn(String argument) throws IOException {
-        var docker = Files.createDirectories(directory.resolve("bin")).resolve("docker");
-        Files.writeString(docker, """
-                #!/bin/sh
+        ShellScripts.standIn(directory.resolve("bin"), "docker", """
                 echo "$*" >> '%s'
                 case "$*" in *'%s'*) exit 1 ;; esac
-                case "$1 $*" in
-                    inspect*StartedAt*) echo 2027-01-01T00:00:00Z ;;
-                    inspect*FinishedAt*) echo 2027-01-01T00:00:07Z ;;
-                    exec*'date -u'*) echo 2027-01-01T00:00:10Z ;;
+                case "$*" in
+                    *'ps --all --quiet proxy') echo claim-check-proxy ;;
+                    logs*) cat '%s' ;;
+                    inspect*) echo running ;;
+                    *memory.peak) echo 1048576 ;;
+                    *VM.uptime*) echo '10.000 s' ;;
+                    *'client.sh metrics')
+                        echo 'claim_check_fetch_partitions_cut_total{cause="fetch_limit"} 0.0'
+                        echo 'claim_check_fetch_partitions_cut_total{cause="time_limit"} 2.0' ;;
                 esac
-                """.formatted(calls, argument), UTF_8);
-        Files.setPosixFilePermissions(docker, PosixFilePermissions.fromString("rwxr-xr-x"));
+                """.formatted(calls, argument, proxyLog));
     }
 
-    private ScriptRun loadTest(String settings, String command) throws IOException, InterruptedException {
+    private ShellScripts.Run loadTest(String settings) throws IOException, InterruptedException {
         var envFile = Files.writeString(directory.resolve("test.env"), settings, UTF_8);
-        var script = Path.of(System.getProperty("claimcheck.deployDirectory"), "loadtest", "loadtest.sh");
-        var output = directory.resolve("output.txt");
-        var builder = new ProcessBuilder(new ArrayList<>(List.of("sh", script.toString(), envFile.toString(), command)))
-                .redirectErrorStream(true)
-                .redirectOutput(output.toFile());
-        builder.environment().clear();
-        builder.environment().put("PATH", directory.resolve("bin") + ":/usr/bin:/bin");
-        builder.environment().put("RESULTS_ROOT", results.toString());
-        builder.environment().put("RUN_ID", "test");
-        builder.environment().put("JAR_DIR", directory.resolve("lib").toString());
-        var process = builder.start();
-        assertTrue(process.waitFor(60, TimeUnit.SECONDS), "the script did not finish");
-        return new ScriptRun(process.exitValue(), Files.readString(output, UTF_8));
+        return ShellScripts.run("loadtest.sh", directory.resolve("bin"),
+                Map.of("RESULTS_ROOT", results.toString(), "RUN_ID", "test"),
+                List.of(envFile.toString(), "batch"));
     }
 
     private String generated(String file) throws IOException {
@@ -174,19 +185,11 @@ class LoadTestScriptTest {
         return Files.readString(results.resolve("test/summary.md"), UTF_8);
     }
 
-    private String dockerCalls() throws IOException {
-        return Files.readString(calls, UTF_8);
+    private void assertSummaryContains(String text) throws IOException {
+        assertTrue(summary().contains(text), summary());
     }
 
-    private record ScriptRun(int exitCode, String output) {
-
-        void assertSucceeded() {
-            assertEquals(0, exitCode, output);
-        }
-
-        void assertFailedWith(String message) {
-            assertNotEquals(0, exitCode, output);
-            assertTrue(output.contains(message), output);
-        }
+    private String dockerCalls() throws IOException {
+        return Files.readString(calls, UTF_8);
     }
 }

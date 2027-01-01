@@ -1,0 +1,214 @@
+#!/bin/sh
+# Runs Kafka's performance tools against the proxy, inside the client container of loadtest.sh.
+set -eu
+
+kafka_bin=${KAFKA_BIN:-/opt/kafka/bin}
+raw=${RAW_DIR:-/results/raw}
+proxy=proxy:9192
+management=http://proxy:9190
+
+fail() {
+    echo "FAIL: $*" >&2
+    exit 1
+}
+
+records_of() {
+    echo "${1%x*}"
+}
+
+bytes_of() {
+    echo "${1#*x}"
+}
+
+produce() {
+    topic=$1
+    records=$2
+    value_bytes=$3
+    batch_bytes=$(($4 * ($3 + 100)))
+    linger=$5
+    rate=$6
+    output=$7
+    shift 7
+    KAFKA_HEAP_OPTS="-Xmx$PRODUCER_HEAP" "$kafka_bin/kafka-producer-perf-test.sh" \
+        --bootstrap-server "$proxy" --topic "$topic" --num-records "$records" --record-size "$value_bytes" \
+        --throughput "$rate" --print-metrics --command-property acks=all "linger.ms=$linger" "batch.size=$batch_bytes" \
+        "max.request.size=$((batch_bytes + 1048576))" "buffer.memory=$((batch_bytes * 4 + 134217728))" "$@" \
+        >"$output" 2>&1 || true
+}
+
+consume() {
+    topic=$1
+    group=$2
+    records=$3
+    limit_seconds=$4
+    output=$5
+    KAFKA_HEAP_OPTS="-Xmx$CONSUMER_HEAP" timeout "$limit_seconds" "$kafka_bin/kafka-consumer-perf-test.sh" \
+        --bootstrap-server "$proxy" --topic "$topic" --group "$group" --num-records "$records" \
+        --timeout "$CONSUMER_TIMEOUT_MILLIS" >"$output" 2>&1 || true
+}
+
+create_topic() {
+    "$kafka_bin/kafka-topics.sh" --bootstrap-server kafka:9092 --create --if-not-exists \
+        --topic "$1" --partitions "$2" >/dev/null
+}
+
+summary_line() {
+    grep '99.9th' "$1" | tail -n 1 || true
+}
+
+acknowledged() {
+    summary_line "$1" | awk '{ sent = $1 } END { print sent + 0 }'
+}
+
+producer_metric() {
+    awk -F' : ' -v name="producer-metrics:$1:" 'index($1, name) == 1 { print $2 + 0 }' "$2"
+}
+
+consumer_column() {
+    awk -F', ' -v column="$1" '/^[0-9][0-9][0-9][0-9]-/ { value = $column } END { print value + 0 }' "$2"
+}
+
+consumed() {
+    consumer_column 5 "$1"
+}
+
+fetch_millis() {
+    consumer_column 8 "$1"
+}
+
+median_and_worst() {
+    sort -n "$1" | awk '{ value[NR] = $1 }
+        END { if (NR) print "median " value[int((NR + 1) / 2)] ", worst " value[NR]; else print "none" }'
+}
+
+fewest() {
+    sort -n "$1" | awk 'NR == 1 { print; found = 1 } END { if (!found) print "none" }'
+}
+
+warm_up() {
+    topic=loadtest.warm-up-$RUN_ID
+    produce "$topic" 1 $((THRESHOLD_BYTES + 1)) 1 0 -1 "$raw/warm-up.produce"
+    [ "$(acknowledged "$raw/warm-up.produce")" -eq 1 ] ||
+        fail "the proxy did not acknowledge a value: see the proxy log"
+    metrics | grep 'store_call_duration_seconds_count' | grep 'operation="put"' | grep -q 'outcome="success"' ||
+        fail "the proxy did not offload a value: see the proxy log"
+    consume "$topic" "$topic" 1 120 "$raw/warm-up.consume"
+    [ "$(consumed "$raw/warm-up.consume")" -ge 1 ] || fail "the value did not come back: see the proxy log"
+}
+
+batch() {
+    shape=$1
+    records=$(records_of "$shape")
+    bytes=$(bytes_of "$shape")
+    produced=0
+    fetched=0
+    : >"$raw/batch-$shape.produce-ms"
+    : >"$raw/batch-$shape.fetch-ms"
+    : >"$raw/batch-$shape.per-request"
+    for sample in $(seq 1 "$BATCH_SAMPLES"); do
+        topic=loadtest.batch-$RUN_ID-$shape-$sample
+        out=$raw/batch-$shape-$sample
+        produce "$topic" "$records" "$bytes" "$records" 60000 -1 "$out.produce" retries=0 enable.idempotence=false
+        [ "$(acknowledged "$out.produce")" -eq "$records" ] || continue
+        produced=$((produced + 1))
+        producer_metric request-latency-max "$out.produce" >>"$raw/batch-$shape.produce-ms"
+        producer_metric records-per-request-avg "$out.produce" >>"$raw/batch-$shape.per-request"
+        consume "$topic" "$topic" "$records" 120 "$out.consume"
+        [ "$(consumed "$out.consume")" -ge "$records" ] || continue
+        fetched=$((fetched + 1))
+        fetch_millis "$out.consume" >>"$raw/batch-$shape.fetch-ms"
+    done
+    echo "- $shape: $produced of $BATCH_SAMPLES batches acknowledged, $fetched fetched back"
+    echo "  - produce request ms: $(median_and_worst "$raw/batch-$shape.produce-ms")"
+    echo "  - fetch ms: $(median_and_worst "$raw/batch-$shape.fetch-ms")"
+    echo "  - records in a produce request, fewest: $(fewest "$raw/batch-$shape.per-request")"
+}
+
+lag_records() {
+    echo $((LAG_BACKLOG_MIB * 1048576 / $(bytes_of "$LAG_SHAPE")))
+}
+
+backlog() {
+    topic=loadtest.lag-$RUN_ID
+    total=$(lag_records)
+    create_topic "$topic" "$LAG_PARTITIONS"
+    produce "$topic" "$total" "$(bytes_of "$LAG_SHAPE")" "$(records_of "$LAG_SHAPE")" 500 -1 "$raw/backlog.produce"
+    sent=$(acknowledged "$raw/backlog.produce")
+    echo "- backlog: $sent of $total records acknowledged," \
+        "$(producer_metric records-per-request-avg "$raw/backlog.produce") in a produce request on average"
+    [ "$sent" -eq "$total" ] || fail "the backlog is incomplete: see the proxy log"
+}
+
+lag() {
+    consumers=$1
+    total=$(lag_records)
+    for consumer in $(seq 1 "$consumers"); do
+        consume "loadtest.lag-$RUN_ID" "lag-$RUN_ID-$consumers-$consumer" "$total" "$LAG_TIMEOUT_SECONDS" \
+            "$raw/lag-$consumers-$consumer.consume" &
+    done
+    wait
+    caught_up=0
+    : >"$raw/lag-$consumers.fetch-ms"
+    for consumer in $(seq 1 "$consumers"); do
+        out=$raw/lag-$consumers-$consumer.consume
+        [ "$(consumed "$out")" -ge "$total" ] || continue
+        caught_up=$((caught_up + 1))
+        fetch_millis "$out" >>"$raw/lag-$consumers.fetch-ms"
+    done
+    echo "- $caught_up of $consumers consumers read all $total records within $LAG_TIMEOUT_SECONDS s"
+    echo "  - fetch ms: $(median_and_worst "$raw/lag-$consumers.fetch-ms")"
+}
+
+steady() {
+    topic=loadtest.steady-$RUN_ID
+    records=$(records_of "$STEADY_SHAPE")
+    per_second=$((STEADY_BATCHES_PER_SECOND * records))
+    per_producer=$((per_second * STEADY_SECONDS / STEADY_PRODUCERS))
+    total=$((per_producer * STEADY_PRODUCERS))
+    rate=$(awk "BEGIN { printf \"%.3f\", $per_second / $STEADY_PRODUCERS }")
+    create_topic "$topic" "$STEADY_PARTITIONS"
+    for group in $(seq 1 "$STEADY_CONSUMERS"); do
+        consume "$topic" "steady-$RUN_ID-$group" "$total" $((STEADY_SECONDS + 180)) "$raw/steady-$group.consume" &
+    done
+    for producer in $(seq 1 "$STEADY_PRODUCERS"); do
+        produce "$topic" "$per_producer" "$(bytes_of "$STEADY_SHAPE")" "$records" 500 "$rate" \
+            "$raw/steady-$producer.produce" &
+    done
+    wait
+    echo "- asked for $per_second records/s for $STEADY_SECONDS s"
+    for producer in $(seq 1 "$STEADY_PRODUCERS"); do
+        out=$raw/steady-$producer.produce
+        echo "- producer $producer, of $per_producer records: $(summary_line "$out")"
+        echo "  - produce request ms: average $(producer_metric request-latency-avg "$out")," \
+            "worst $(producer_metric request-latency-max "$out")"
+    done
+    for group in $(seq 1 "$STEADY_CONSUMERS"); do
+        echo "- consumer group $group: read $(consumed "$raw/steady-$group.consume") of $total records"
+    done
+}
+
+wait_live() {
+    for _ in $(seq 1 60); do
+        wget -qO /dev/null "$management/livez" 2>/dev/null && return 0
+        sleep 1
+    done
+    fail "the proxy did not come up"
+}
+
+metrics() {
+    wget -qO- "$management/metrics"
+}
+
+mkdir -p "$raw"
+command=$1
+shift
+case "$command" in
+    wait-live) wait_live ;;
+    warm-up) warm_up ;;
+    batch) batch "$1" ;;
+    backlog) backlog ;;
+    lag) lag "$1" ;;
+    steady) steady ;;
+    metrics) metrics ;;
+    *) fail "unknown command $command" ;;
+esac

@@ -40,21 +40,6 @@ java {
     }
 }
 
-val loadTest = sourceSets.create("loadTest")
-
-dependencies {
-    "loadTestImplementation"(libs.kafka.clients)
-    testImplementation(loadTest.output)
-}
-
-tasks.register<Jar>("loadTestJar") {
-    group = "distribution"
-    description = "Packages the load generator that deploy/loadtest/loadtest.sh runs on the Kafka image's classpath."
-    archiveFileName = "load-generator.jar"
-    destinationDirectory = layout.buildDirectory.dir("loadtest/lib")
-    from(loadTest.output)
-}
-
 val pluginName = "claim-check"
 
 val proxySupplied = configurations.create("proxySupplied") {
