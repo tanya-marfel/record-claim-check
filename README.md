@@ -41,6 +41,7 @@ Not done yet:
 | Look up fields, defaults, and error codes | [Filter reference](docs/filter.md) |
 | Run it locally | [Proxy image and kind environment](deploy/README.md) |
 | Load test it against S3 | [Load test runbook](docs/guides/load-test.md) |
+| Understand and interpret the load tests | [Load test design](docs/load-testing.md) and [reference](docs/load-test-reference.md) |
 | Understand the design | [Architecture](docs/architecture.md) and [decision records](docs/adr) |
 | Change the filter's code | [Implementation rules](docs/implementation-rules.md) |
 | See libraries and versions | [Tech stack](docs/tech-stack.md) |

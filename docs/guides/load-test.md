@@ -10,20 +10,11 @@ instance role. No figure in this repository says how the filter performs against
 
 ## How it works
 
-`deploy/loadtest/loadtest.sh` runs three containers on one host with Docker Compose. It uses no Kubernetes cluster.
+`deploy/loadtest/loadtest.sh` runs a broker, the proxy image with the plugin from your checkout, and a load generator on
+one host with Docker Compose. It uses no Kubernetes cluster.
 
-| Container | What it is                                                                                              |
-|-----------|---------------------------------------------------------------------------------------------------------|
-| `kafka`   | One Kafka 4.3.1 broker. It holds only envelopes                                                         |
-| `proxy`   | The proxy image with the plugin built from your checkout, under the CPU, memory, and heap limits you set |
-| `loadgen` | Java producers and consumers ([source](../../src/loadTest/java)) on the `apache/kafka` image             |
-
-A rehearsal adds `localstack` in place of S3 and STS, and `store-delay` if [a delay](#rehearse-a-slow-store) is set.
-
-Values are random, so they do not compress and every record is its own object. Each carries a checksum, and a consumer
-counts any value that was not restored unchanged. The load generator reads the proxy's `claim_check_*`
-[metrics](../filter.md#metrics) before and after each step. Throughput comes from the load generator, because the filter
-has no byte counters. Heap comes from the JVM's GC log, because the proxy exposes no JVM metrics.
+- [How the load tests are designed](../load-testing.md) says what each measurement answers and what it cannot show.
+- The [load test reference](../load-test-reference.md) defines every command, setting, metric, and report column.
 
 | Command     | What it does                                                                                                   |
 |-------------|----------------------------------------------------------------------------------------------------------------|
@@ -204,9 +195,8 @@ The test is only as good as how closely these match production:
 | `GRACE_SECONDS`                                                                     | The pod's `terminationGracePeriodSeconds`                                                  |
 | `LOADGEN_HEAP`                                                                      | About 128 MiB for each consumer of the largest `LAG_CONSUMERS` count, and at least 4 GiB   |
 
-The other settings and their defaults are in
-[`Settings`](../../src/loadTest/java/io/github/tm/claimcheck/loadtest/Settings.java). The script reads the env file as
-shell, so quote a value that has spaces.
+The [reference](../load-test-reference.md#settings) lists all settings and their defaults. The script reads the env
+file as shell, so quote a value that has spaces.
 
 > **The proxy image sets no heap size.** Unless the deployment sets one, the JVM takes a quarter of the container's
 > memory limit: 256 MiB of a 1 GiB pod. One fetch response can hold about 128 MiB at the default limits. Set the heap in
@@ -257,16 +247,8 @@ uneven load, not limits the filter has. Change them if your deployment warrants 
 
 ### Heap with many consumers lagging
 
-Tables **Consumers lagging at once** and **Proxy heap**, rows `lagging-{count}`.
-
-| Column                           | Meaning                                                                                                                    |
-|----------------------------------|----------------------------------------------------------------------------------------------------------------------------|
-| peak after a GC, after a full GC | Heap still in use after a collection. The first includes garbage the collection did not reach, the second is what was live |
-| time in GC pauses                | Over the life of that proxy process                                                                                        |
-| container memory peak            | Heap, direct buffers, and the rest of the JVM. The pod limit has to cover it                                               |
-| proxy at the end                 | `exited exit=3` is an `OutOfMemoryError`                                                                                   |
-| proxy stayed up                  | `unknown` means that the last probe failed, too few times to call the proxy gone. The counters of that row are then `-`    |
-| caught up, MiB/s                 | Consumers that read the whole backlog, and the rate of all of them together                                                |
+Tables [**Consumers lagging at once**](../load-test-reference.md#consumers-lagging-at-once) and
+[**Proxy heap**](../load-test-reference.md#proxy-heap), rows `lagging-{count}`.
 
 **#39 is necessary** if, for a count up to `N`, any of these happens with `PROXY_HEAP` set to `H`:
 
@@ -286,17 +268,9 @@ The worst case for the state the filter keeps for each batch is one record in ea
 
 ### Latency per batch
 
-Table **Latency per batch**, one row for each shape, one batch in flight at a time.
-
-- **produce ms**: from the first send of the batch to the acknowledgement of all of it.
-- **fetch ms**: between one batch arriving at the consumer and the next. The first of a shape includes connecting.
-- **put s, get s**: the filter's own store call times, which include the wait for credentials and the SDK's retries.
-  They are interpolated within coarse buckets (up to 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, and 15 s). The
-  **bound** column is the smallest bucket that held every call. `> 15.00` there means that some call took longer than
-  the largest bucket, and a percentile that falls beyond it reads 15.
-
-The filter runs 8 store calls at a time, so a batch of `r` offloaded values takes at least `r / 8`, rounded up, store
-calls one after another. Use that to extrapolate to a shape you did not run.
+Table [**Latency per batch**](../load-test-reference.md#latency-per-batch), one row for each shape, one batch in flight
+at a time. To extrapolate to a shape you did not run, count at least `r / 8` store calls one after another, rounded up,
+for a batch of `r` offloaded values.
 
 **#45 is necessary** if, for a shape that producers can send:
 
@@ -308,15 +282,7 @@ events in the next section.
 
 ### Fetch cuts and time-outs
 
-The counter columns of each table.
-
-| Column                                         | What it says                                                                     |
-|------------------------------------------------|----------------------------------------------------------------------------------|
-| cut: fetch limit                               | Expected with a backlog: the response was full and the consumer fetched the rest |
-| cut: time limit, downloads timed out           | A response ran out of its 15 s. The consumer fetched the rest later              |
-| fetch partitions failed                        | With downloads timed out, a first batch did not fit in the 15 s                  |
-| failed store calls, store calls timed out      | Store calls that did not succeed, and those of them that ran out of time         |
-| credential lookups rejected                    | The filter refused to queue more work for STS                                    |
+The [filter counter columns](../load-test-reference.md#filter-counter-columns) of each table.
 
 **#45 is necessary** if **fetch partitions failed** rises together with **downloads timed out**, every failed store call
 is a timeout, and the proxy log repeats `First batch of a fetch response was not restored in time` for the same topic and
@@ -380,14 +346,8 @@ measure those, use [measuring the accepted risks](measuring-accepted-risks.md) o
 
 ## What it does not cover
 
-- One proxy, one broker, both on one host with the load generator. Kafka and the load generator compete for its CPU and
-  network.
-- Plaintext between clients, proxy, and broker, and no other filter in the chain. TLS and record encryption add CPU and
-  memory.
-- Java clients only.
-- Few topics, one role, and one region, so nothing about client eviction.
-- Envelope-shaped values written directly to the broker, and compressed batches of equal values, which pack the most
-  envelopes into a byte.
+One proxy and one broker on one host, plaintext, Java clients, and few topics and roles. See
+[the full list](../load-testing.md#what-the-load-tests-do-not-cover).
 
 ## Cost
 
