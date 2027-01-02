@@ -43,11 +43,11 @@ set -a
 : "${KEY_PREFIX=claim-checks/loadtest/}"
 : "${THRESHOLD_BYTES=1048576}"
 : "${S3_DELAY_MILLIS=0}"
-: "${PROXY_IMAGE:=claim-check-proxy:loadtest}"
-: "${PROXY_CPUS:=2}"
-: "${PROXY_MEMORY:=4g}"
-: "${PRODUCER_HEAP:=1g}"
-: "${CONSUMER_HEAP:=256m}"
+: "${PROXY_IMAGE=claim-check-proxy:loadtest}"
+: "${PROXY_CPUS=2}"
+: "${PROXY_MEMORY=4g}"
+: "${PRODUCER_HEAP=1g}"
+: "${CONSUMER_HEAP=256m}"
 : "${CONSUMER_TIMEOUT_MILLIS=60000}"
 : "${BATCH_SHAPES=1x1048577 8x1048577 32x2097152 4x16777216 48x2097152}"
 : "${BATCH_SAMPLES=30}"
@@ -62,7 +62,7 @@ set -a
 : "${STEADY_PRODUCERS=4}"
 : "${STEADY_CONSUMERS=1}"
 : "${STEADY_PARTITIONS=12}"
-: "${GRAFANA_PORT:=3000}"
+: "${GRAFANA_PORT=3000}"
 set +a
 
 require_only() {
@@ -100,6 +100,11 @@ require_offloaded_shape() {
         fail "$1 has values of ${2#*x} bytes, which the filter rejects with MAX_VALUE_BYTES=$largest"
 }
 
+for setting in PROXY_IMAGE PROXY_CPUS PROXY_MEMORY PROXY_HEAP PRODUCER_HEAP CONSUMER_HEAP GRAFANA_PORT \
+    MAX_VALUE_BYTES MAX_FETCH_RESTORED_BYTES MAX_FETCH_RESTORED_RECORDS; do
+    eval "value=\${$setting-unset}"
+    [ -n "$value" ] || fail "$setting is empty: remove the line to use its default"
+done
 case "$STORE" in
     aws | localstack) ;;
     *) fail "STORE must be aws or localstack, not '$STORE'" ;;

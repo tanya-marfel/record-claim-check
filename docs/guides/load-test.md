@@ -189,8 +189,8 @@ closely these match production:
 | `STEADY_PRODUCERS`, `STEADY_CONSUMERS`, `STEADY_PARTITIONS`   | Its producers, consumer groups, and partitions             |
 | `GRAFANA_PORT`                                                | A free port, if 3000 is taken                              |
 
-The top of `loadtest.sh` lists every setting with its default. Remove a line to get the default: a setting that the
-script checks is refused when it is empty.
+The top of `loadtest.sh` lists every setting with its default. Remove a line to get the default: an empty one is refused,
+except `EXTERNAL_ID` and `PROXY_EXTRA_JAVA_OPTIONS`, which may stay empty.
 
 > **The proxy image sets no heap size.** Unless the deployment sets one, the JVM takes a quarter of the container's
 > memory limit: 256 MiB of a 1 GiB pod. One fetch response can hold about 128 MiB at the default limits. Set the heap in

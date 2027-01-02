@@ -90,6 +90,13 @@ class LoadTestScriptTest {
             STEADY_SECONDS=                           | STEADY_SECONDS is not set
             BATCH_SHAPES=1x16777217                   | BATCH_SHAPES has values of 16777217 bytes, which the filter rejects
             MAX_VALUE_BYTES=2000000                   | LAG_SHAPE has values of 2097152 bytes, which the filter rejects
+            MAX_VALUE_BYTES=                          | MAX_VALUE_BYTES is empty
+            MAX_FETCH_RESTORED_BYTES=                 | MAX_FETCH_RESTORED_BYTES is empty
+            MAX_FETCH_RESTORED_RECORDS=""             | MAX_FETCH_RESTORED_RECORDS is empty
+            PROXY_CPUS=                               | PROXY_CPUS is empty
+            PROXY_MEMORY=                             | PROXY_MEMORY is empty
+            PROXY_HEAP=                               | PROXY_HEAP is empty
+            PRODUCER_HEAP=                            | PRODUCER_HEAP is empty
             S3_DELAY_MILLIS=-1                        | S3_DELAY_MILLIS has a character that is not allowed
             S3_DELAY_MILLIS=60001                     | S3_DELAY_MILLIS must be at most 60000
             S3_DELAY_MILLIS=500                       | S3_DELAY_MILLIS needs STORE=localstack
