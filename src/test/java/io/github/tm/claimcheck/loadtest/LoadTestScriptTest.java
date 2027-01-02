@@ -70,6 +70,7 @@ class LoadTestScriptTest {
             EXTERNAL_ID='two words'                   | EXTERNAL_ID has a character that is not allowed
             STORE=gcs                                 | STORE must be aws or localstack
             THRESHOLD_BYTES=0                         | THRESHOLD_BYTES must be a positive whole number
+            THRESHOLD_BYTES=1023                      | THRESHOLD_BYTES must be at least 1024
             BATCH_SAMPLES=0                           | BATCH_SAMPLES must be a positive whole number
             BATCH_SHAPES='1x1; true'                  | BATCH_SHAPES has a character that is not allowed
             BATCH_SHAPES=1048577                      | BATCH_SHAPES must be {records}x{bytes}

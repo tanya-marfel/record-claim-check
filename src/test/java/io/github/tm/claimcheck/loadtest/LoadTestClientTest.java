@@ -108,12 +108,17 @@ class LoadTestClientTest {
         run.assertPrinted(counts);
     }
 
-    @Test
-    void aValueThatCameBackShorterThanItWasSentFailsTheWarmUp() throws Exception {
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', textBlock = """
+            1048576 | 0.0002
+            199     | 0.0001
+            """)
+    void aValueThatCameBackShorterThanItWasSentFailsTheWarmUp(String thresholdBytes, String megabytes)
+            throws Exception {
         produceWithRequestMillis("20", 1);
-        consume(1, "0.0002");
+        consume(1, megabytes);
 
-        var run = client("warm-up");
+        var run = client(Map.of("THRESHOLD_BYTES", thresholdBytes), "warm-up");
 
         run.assertFailedWith("the value did not come back");
     }

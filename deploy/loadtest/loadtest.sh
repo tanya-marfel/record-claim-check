@@ -113,6 +113,8 @@ for number in THRESHOLD_BYTES CONSUMER_TIMEOUT_MILLIS BATCH_SAMPLES LAG_PARTITIO
     STEADY_BATCHES_PER_SECOND STEADY_SECONDS STEADY_PRODUCERS STEADY_CONSUMERS STEADY_PARTITIONS; do
     require_positive "$number"
 done
+[ "$THRESHOLD_BYTES" -ge 1024 ] ||
+    fail "THRESHOLD_BYTES must be at least 1024: the consumer tool cannot size smaller values"
 require_only BATCH_SHAPES '0-9x '
 require_only LAG_SHAPE '0-9x'
 require_only STEADY_SHAPE '0-9x'

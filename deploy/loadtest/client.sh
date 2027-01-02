@@ -77,7 +77,7 @@ consumed() {
 
 read_in_full() {
     awk -F', ' -v records="$2" -v bytes="$3" '/^[0-9][0-9][0-9][0-9]-/ { megabytes = $3; count = $5 }
-        END { exit !(count + 0 >= records && megabytes + 0 >= records * bytes / 1048576 - 0.0001) }' "$1"
+        END { exit !(count + 0 >= records && megabytes + 0 >= sprintf("%.4f", records * bytes / 1048576) + 0) }' "$1"
 }
 
 fetch_millis() {

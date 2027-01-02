@@ -171,8 +171,9 @@ cp deploy/loadtest/aws.env.example deploy/loadtest/aws.env
 ```
 
 The script reads the file as shell, so quote a value that has spaces. It refuses a shape whose values are not larger
-than `THRESHOLD_BYTES`, because they would never be offloaded. The test is only as good as how closely these match
-production:
+than `THRESHOLD_BYTES`, because they would never be offloaded, and a `THRESHOLD_BYTES` below 1024, because the
+consumer tool rounds sizes too coarsely to tell smaller values from their references. The test is only as good as how
+closely these match production:
 
 | Setting                                                       | Set it to                                                  |
 |---------------------------------------------------------------|------------------------------------------------------------|
