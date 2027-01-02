@@ -24,6 +24,8 @@ Before production traffic:
   [Accepted Risks Requiring Deployment Review](docs/architecture.md#accepted-risks-requiring-deployment-review).
 - **Measure start-up and shutdown cost.** No test asserts it. Use the
   [measurement runbook](docs/guides/measuring-accepted-risks.md).
+- **Load test against S3.** It has not been done. The [load test runbook](docs/guides/load-test.md) measures heap,
+  latency, and failures, and says what results call for more work.
 
 Not done yet:
 
@@ -38,6 +40,7 @@ Not done yet:
 | Set up claim check for a team's topics | [Setup guide](docs/guides/set-up-claim-check.md) |
 | Look up fields, defaults, and error codes | [Filter reference](docs/filter.md) |
 | Run it locally | [Proxy image and kind environment](deploy/README.md) |
+| Load test it against S3 | [Load test runbook](docs/guides/load-test.md) |
 | Understand the design | [Architecture](docs/architecture.md) and [decision records](docs/adr) |
 | Change the filter's code | [Implementation rules](docs/implementation-rules.md) |
 | See libraries and versions | [Tech stack](docs/tech-stack.md) |

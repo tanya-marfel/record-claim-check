@@ -1,0 +1,35 @@
+services:
+  localstack:
+    image: localstack/localstack:4.9
+    environment:
+      SERVICES: s3,sts
+      BUCKET_NAME: ${BUCKET_NAME}
+    volumes:
+      - ./localstack-init.sh:/etc/localstack/init/ready.d/create-bucket.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "awslocal s3api head-bucket --bucket \"$$BUCKET_NAME\""]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.13.0
+    command: ["-host=0.0.0.0", "-config=/config/toxiproxy.json"]
+    volumes:
+      - ./toxiproxy.json:/config/toxiproxy.json:ro
+    healthcheck:
+      test: ["CMD", "/toxiproxy-cli", "inspect", "store"]
+      interval: 1s
+      timeout: 5s
+      retries: 30
+
+  proxy:
+    environment:
+      - AWS_ACCESS_KEY_ID=test
+      - AWS_SECRET_ACCESS_KEY=test
+      - AWS_SESSION_TOKEN=
+      - AWS_EC2_METADATA_DISABLED=true
+
+networks:
+  default:
+    internal: true

@@ -562,6 +562,7 @@ nor can make it.
 - [Filter behavior reference](filter.md)
 - [Filter implementation rules](implementation-rules.md)
 - [Set up claim check for a team's topics](guides/set-up-claim-check.md)
+- [Load test against S3](guides/load-test.md)
 - [Technology stack and dependencies](tech-stack.md)
 - [Architecture Decision Records (0001-0012)](adr)
 - [Binary arithmetic guide for the envelope codec](guides/binary-arithmetic.md)

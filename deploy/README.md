@@ -139,6 +139,18 @@ export KUBECONFIG=build/kind/kubeconfig
 kubectl --context kind-claim-check --namespace claim-check get pods
 ```
 
+## Load test
+
+`deploy/loadtest` runs the proxy image, one broker, Kafka's performance tools, Prometheus, and Grafana in Docker
+Compose, without kind. It runs against LocalStack as a rehearsal or against S3, as
+[the load test runbook](../docs/guides/load-test.md) describes:
+
+```sh
+deploy/loadtest/loadtest.sh deploy/loadtest/local.env all
+```
+
+`S3_DELAY_MILLIS` in the env file [slows the rehearsal's store](../docs/guides/load-test.md#rehearse-locally).
+
 ## What is deployed
 
 | Deployment          | Image                       | Role                                                                                                                          |

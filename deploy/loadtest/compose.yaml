@@ -1,0 +1,90 @@
+name: claim-check-loadtest
+
+services:
+  kafka:
+    image: apache/kafka:4.3.1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_HEAP_OPTS: -Xms1g -Xmx1g
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:9092"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+  proxy:
+    image: ${PROXY_IMAGE}
+    command: ["--config", "/etc/claim-check/proxy-config.yaml"]
+    cpus: ${PROXY_CPUS}
+    mem_limit: ${PROXY_MEMORY}
+    environment:
+      - JAVA_OPTIONS=${PROXY_JAVA_OPTIONS}
+      - KROXYLICIOUS_ROOT_LOG_LEVEL=INFO
+      - AWS_ACCESS_KEY_ID
+      - AWS_SECRET_ACCESS_KEY
+      - AWS_SESSION_TOKEN
+    volumes:
+      - ${CONFIG_DIR}/proxy-config.yaml:/etc/claim-check/proxy-config.yaml:ro
+      - ${CONFIG_DIR}/mappings.yaml:/etc/claim-check/mappings.yaml:ro
+
+  client:
+    image: apache/kafka:4.3.1
+    entrypoint: ["sleep", "infinity"]
+    init: true
+    user: "${HOST_UID}:${HOST_GID}"
+    environment:
+      - LOG_DIR=/tmp
+      - RUN_ID
+      - THRESHOLD_BYTES
+      - PRODUCER_HEAP
+      - CONSUMER_HEAP
+      - CONSUMER_TIMEOUT_MILLIS
+      - BATCH_SAMPLES
+      - LAG_SHAPE
+      - LAG_PARTITIONS
+      - LAG_BACKLOG_MIB
+      - LAG_TIMEOUT_SECONDS
+      - STEADY_SHAPE
+      - STEADY_BATCHES_PER_SECOND
+      - STEADY_SECONDS
+      - STEADY_PRODUCERS
+      - STEADY_CONSUMERS
+      - STEADY_PARTITIONS
+    volumes:
+      - ./client.sh:/loadtest/client.sh:ro
+      - ${RESULTS_DIR}:/results
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+  grafana:
+    image: grafana/grafana:13.4.1
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT}:3000"
+    networks: [default, viewer]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_AUTH_BASIC_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/provisioning/dashboards/claim-check.json
+    volumes:
+      - ./grafana:/etc/grafana/provisioning:ro
+
+networks:
+  viewer: {}
